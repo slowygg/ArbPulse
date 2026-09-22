@@ -72,7 +72,7 @@ function cardTemplate(item) {
     <div class="stake-row"><div><small>POTENTIAL PROFIT</small><b class="${item.potentialProfitRub >= 0 ? 'pnl' : ''}">${item.potentialProfitRub == null ? '—' : signedRub(item.potentialProfitRub)}</b></div><div><small>MAX EXECUTABLE</small><b>${item.maxExecutableRub ? rub.format(item.maxExecutableRub) : '—'}</b></div></div>
     <div class="detail-grid"><div><small>VWAP</small><b>${item.vwap ? decimal.format(item.vwap) : '—'}</b></div><div><small>SLIPPAGE</small><b>${item.slippage == null ? '—' : decimal.format(item.slippage)}</b></div><div><small>LIQUIDITY</small><b>${item.availableLiquidityUsdc ? `$${decimal.format(item.availableLiquidityUsdc)}` : '—'}</b></div><div><small>QUOTE AGE</small><b>${item.quoteAgeMs == null ? '—' : `${Math.round(item.quoteAgeMs)} ms`}</b></div><div><small>LATENCY</small><b>${item.latencyMs == null ? '—' : `${Math.round(item.latencyMs)} ms`}</b></div><div><small>FEES</small><b>${item.feesRub == null ? '—' : rub.format(item.feesRub)}</b></div></div>
     ${item.reason ? `<div class="card-reason">${escapeHtml(item.reason)}</div>` : ''}
-    <div class="card-actions"><button class="execute-button" data-action="execute" data-id="${escapeHtml(item.id)}" ${executable ? '' : 'disabled'}>EXECUTE</button><button class="link-button" data-action="bookmaker" data-id="${escapeHtml(item.id)}">OPEN BOOKMAKER</button></div>
+    <div class="card-actions"><button class="execute-button" data-action="execute" data-id="${escapeHtml(item.id)}" ${executable ? '' : 'disabled'}>ПОДГОТОВИТЬ</button><button class="link-button" data-action="bookmaker" data-id="${escapeHtml(item.id)}">ОТКРЫТЬ БУКМЕКЕРА</button></div>
   </article>`;
 }
 
