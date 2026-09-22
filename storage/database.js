@@ -7,6 +7,7 @@ export function openDatabase(file = resolve('data', 'arbpulse.sqlite')) {
   const database = new DatabaseSync(file);
   database.exec(`
     PRAGMA journal_mode = WAL;
+    PRAGMA busy_timeout = 5000;
     CREATE TABLE IF NOT EXISTS opportunities (
       id TEXT PRIMARY KEY,
       match_key TEXT NOT NULL UNIQUE,

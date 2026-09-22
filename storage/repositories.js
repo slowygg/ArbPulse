@@ -45,7 +45,7 @@ export class Repository {
       .run(orderbook.id, orderbook.timestamp, JSON.stringify(orderbook));
   }
 
-  syncOpportunities(drafts, now) {
+  syncOpportunities(drafts, now, { disappearanceGraceMs = 0 } = {}) {
     const seen = new Set();
     const getByKey = this.database.prepare('SELECT * FROM opportunities WHERE match_key = ?');
     const insert = this.database.prepare(`INSERT INTO opportunities
@@ -80,15 +80,25 @@ export class Repository {
     });
 
     const active = this.database.prepare("SELECT * FROM opportunities WHERE lifecycle_status != 'DISAPPEARED'").all();
+    const deferDisappearance = this.database.prepare("UPDATE opportunities SET status = 'STALE', lifecycle_status = 'ACTIVE', snapshot = ? WHERE id = ?");
     const disappear = this.database.prepare("UPDATE opportunities SET lifecycle_status = 'DISAPPEARED', executable_lifetime = ?, reason_disappeared = ?, snapshot = ? WHERE id = ?");
     for (const row of active) {
       if (seen.has(row.match_key)) continue;
       const opportunity = parseOpportunity(row);
+      if (now - opportunity.lastSeen < disappearanceGraceMs) {
+        deferDisappearance.run(JSON.stringify({
+          ...opportunity,
+          status: 'STALE',
+          lifecycleStatus: 'ACTIVE',
+          reason: 'Awaiting a fresh source update.'
+        }), row.id);
+        continue;
+      }
       const reason = 'Market no longer matched or was unavailable.';
       const executableLifetimeMs = opportunity.executableLifetimeMs + (opportunity.status === 'EXECUTABLE' ? Math.max(0, now - opportunity.lastSeen) : 0);
       disappear.run(executableLifetimeMs, reason, JSON.stringify({ ...opportunity, lifecycleStatus: 'DISAPPEARED', executableLifetimeMs, reasonDisappeared: reason }), row.id);
     }
-    return persisted;
+    return this.listOpportunities();
   }
 
   listOpportunities({ includeDisappeared = false } = {}) {

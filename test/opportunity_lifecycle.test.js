@@ -39,11 +39,16 @@ test('opportunity lifecycle tracks new, active, updated, and disappeared states'
   assert.equal(updated.maxExecutableStakeRub, 12_000);
   assert.equal(updated.executableLifetimeMs, 200);
 
-  repository.syncOpportunities([], 1_300);
+  const [temporarilyStale] = repository.syncOpportunities([], 1_300, { disappearanceGraceMs: 500 });
+  assert.equal(temporarilyStale.status, 'STALE');
+  assert.equal(temporarilyStale.lifecycleStatus, 'ACTIVE');
+  assert.match(temporarilyStale.reason, /fresh source update/i);
+
+  repository.syncOpportunities([], 1_800, { disappearanceGraceMs: 500 });
   assert.equal(repository.listOpportunities().length, 0);
   const [disappeared] = repository.listOpportunities({ includeDisappeared: true });
   assert.equal(disappeared.lifecycleStatus, 'DISAPPEARED');
-  assert.equal(disappeared.executableLifetimeMs, 300);
+  assert.equal(disappeared.executableLifetimeMs, 200);
   assert.match(disappeared.reasonDisappeared, /no longer matched/i);
 
   database.close();

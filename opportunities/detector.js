@@ -64,7 +64,8 @@ export class OpportunityDetector {
         });
       }
     }
-    const opportunities = this.repository.syncOpportunities(drafts, now);
+    const disappearanceGraceMs = Math.max(settings.maxQuoteAgeMs * 3, 3_000);
+    const opportunities = this.repository.syncOpportunities(drafts, now, { disappearanceGraceMs });
     this.current = new Map(opportunities.map((opportunity) => [opportunity.id, opportunity]));
     return opportunities;
   }
