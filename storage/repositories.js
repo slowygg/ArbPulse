@@ -7,6 +7,10 @@ const parseOpportunity = (row) => row && ({
   averageEdge: row.average_edge,
   updateCount: row.update_count,
   status: row.status,
+  lifecycleStatus: row.lifecycle_status ?? 'NEW',
+  maxExecutableStakeRub: row.max_executable ?? 0,
+  executableLifetimeMs: row.executable_lifetime ?? 0,
+  reasonDisappeared: row.reason_disappeared ?? null,
   lifetimeMs: row.last_seen - row.first_seen
 });
 
@@ -45,9 +49,9 @@ export class Repository {
     const seen = new Set();
     const getByKey = this.database.prepare('SELECT * FROM opportunities WHERE match_key = ?');
     const insert = this.database.prepare(`INSERT INTO opportunities
-      (id, match_key, event_id, market_id, status, first_seen, last_seen, peak_edge, average_edge, update_count, snapshot)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
-    const update = this.database.prepare(`UPDATE opportunities SET status = ?, last_seen = ?, peak_edge = ?, average_edge = ?, update_count = ?, snapshot = ?
+      (id, match_key, event_id, market_id, status, lifecycle_status, first_seen, last_seen, peak_edge, average_edge, update_count, max_executable, executable_lifetime, reason_disappeared, snapshot)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+    const update = this.database.prepare(`UPDATE opportunities SET status = ?, lifecycle_status = ?, last_seen = ?, peak_edge = ?, average_edge = ?, update_count = ?, max_executable = ?, executable_lifetime = ?, reason_disappeared = NULL, snapshot = ?
       WHERE id = ?`);
 
     const persisted = drafts.map((draft) => {
@@ -57,24 +61,32 @@ export class Repository {
         const sequence = this.database.prepare("SELECT count(*) AS count FROM opportunities WHERE id LIKE ?").get(`ARB-${datePart(now)}-%`).count + 1;
         const id = `ARB-${datePart(now)}-${String(sequence).padStart(6, '0')}`;
         const snapshot = JSON.stringify(draft);
-        insert.run(id, draft.matchKey, draft.eventId, draft.marketId, draft.status, now, now, draft.executableEdge ?? 0, draft.executableEdge ?? 0, 1, snapshot);
-        return parseOpportunity({ id, first_seen: now, last_seen: now, peak_edge: draft.executableEdge ?? 0, average_edge: draft.executableEdge ?? 0, update_count: 1, status: draft.status, snapshot });
+        const maxExecutable = draft.maxExecutableRub ?? 0;
+        insert.run(id, draft.matchKey, draft.eventId, draft.marketId, draft.status, 'NEW', now, now, draft.executableEdge ?? 0, draft.executableEdge ?? 0, 1, maxExecutable, 0, null, snapshot);
+        return parseOpportunity({ id, first_seen: now, last_seen: now, peak_edge: draft.executableEdge ?? 0, average_edge: draft.executableEdge ?? 0, update_count: 1, max_executable: maxExecutable, executable_lifetime: 0, lifecycle_status: 'NEW', reason_disappeared: null, status: draft.status, snapshot });
       }
       const old = parseOpportunity(existing);
       const updateCount = old.updateCount + 1;
       const executableEdge = draft.executableEdge ?? 0;
       const peakEdge = Math.max(old.peakEdge, executableEdge);
       const averageEdge = (old.averageEdge * old.updateCount + executableEdge) / updateCount;
-      update.run(draft.status, now, peakEdge, averageEdge, updateCount, JSON.stringify(draft), old.id);
-      return { ...draft, id: old.id, firstSeen: old.firstSeen, lastSeen: now, peakEdge, averageEdge, updateCount, status: draft.status, lifetimeMs: now - old.firstSeen };
+      const maxExecutableStakeRub = Math.max(old.maxExecutableStakeRub, draft.maxExecutableRub ?? 0);
+      const executableLifetimeMs = old.executableLifetimeMs + (old.status === 'EXECUTABLE' ? Math.max(0, now - old.lastSeen) : 0);
+      const lifecycleStatus = old.lifecycleStatus === 'DISAPPEARED'
+        ? 'NEW'
+        : materialSignature(old) === materialSignature(draft) ? 'ACTIVE' : 'UPDATED';
+      update.run(draft.status, lifecycleStatus, now, peakEdge, averageEdge, updateCount, maxExecutableStakeRub, executableLifetimeMs, JSON.stringify(draft), old.id);
+      return { ...draft, id: old.id, firstSeen: old.firstSeen, lastSeen: now, peakEdge, averageEdge, updateCount, maxExecutableStakeRub, executableLifetimeMs, lifecycleStatus, reasonDisappeared: null, status: draft.status, lifetimeMs: now - old.firstSeen };
     });
 
-    const active = this.database.prepare("SELECT * FROM opportunities WHERE status IN ('THEORETICAL', 'VERIFIED', 'EXECUTABLE', 'STALE')").all();
-    const disappear = this.database.prepare("UPDATE opportunities SET status = 'DISAPPEARED', snapshot = ? WHERE id = ?");
+    const active = this.database.prepare("SELECT * FROM opportunities WHERE lifecycle_status != 'DISAPPEARED'").all();
+    const disappear = this.database.prepare("UPDATE opportunities SET lifecycle_status = 'DISAPPEARED', executable_lifetime = ?, reason_disappeared = ?, snapshot = ? WHERE id = ?");
     for (const row of active) {
       if (seen.has(row.match_key)) continue;
       const opportunity = parseOpportunity(row);
-      disappear.run(JSON.stringify({ ...opportunity, status: 'DISAPPEARED', reasonDisappeared: 'Market no longer matched or was unavailable.' }), row.id);
+      const reason = 'Market no longer matched or was unavailable.';
+      const executableLifetimeMs = opportunity.executableLifetimeMs + (opportunity.status === 'EXECUTABLE' ? Math.max(0, now - opportunity.lastSeen) : 0);
+      disappear.run(executableLifetimeMs, reason, JSON.stringify({ ...opportunity, lifecycleStatus: 'DISAPPEARED', executableLifetimeMs, reasonDisappeared: reason }), row.id);
     }
     return persisted;
   }
@@ -82,7 +94,7 @@ export class Repository {
   listOpportunities({ includeDisappeared = false } = {}) {
     const sql = includeDisappeared
       ? 'SELECT * FROM opportunities ORDER BY last_seen DESC'
-      : "SELECT * FROM opportunities WHERE status != 'DISAPPEARED' ORDER BY json_extract(snapshot, '$.executableEdge') DESC, last_seen DESC";
+      : "SELECT * FROM opportunities WHERE lifecycle_status != 'DISAPPEARED' ORDER BY json_extract(snapshot, '$.executableEdge') DESC, last_seen DESC";
     return this.database.prepare(sql).all().map(parseOpportunity);
   }
 
@@ -118,4 +130,19 @@ export class Repository {
 
 function datePart(timestamp) {
   return new Date(timestamp).toISOString().slice(0, 10).replaceAll('-', '');
+}
+
+function materialSignature(opportunity) {
+  const rounded = (value) => Number.isFinite(value) ? Number(value.toFixed(6)) : null;
+  return JSON.stringify([
+    opportunity.status,
+    rounded(opportunity.bookmaker?.odds),
+    rounded(opportunity.bestAsk),
+    rounded(opportunity.vwap),
+    rounded(opportunity.executableEdge),
+    rounded(opportunity.potentialProfitRub),
+    rounded(opportunity.maxExecutableRub),
+    rounded(opportunity.bookmakerStakeRub),
+    rounded(opportunity.polymarketCostUsdc)
+  ]);
 }

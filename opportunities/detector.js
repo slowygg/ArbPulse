@@ -73,7 +73,7 @@ export class OpportunityDetector {
     return this.current.get(id) ?? this.repository.getOpportunity(id);
   }
 
-  list() {
-    return this.repository.listOpportunities();
+  list(options) {
+    return this.repository.listOpportunities(options);
   }
 }

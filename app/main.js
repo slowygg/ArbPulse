@@ -44,10 +44,17 @@ async function refreshAndBroadcast() {
 }
 
 function getStats(opportunities = detector.list()) {
-  const executable = opportunities.filter((item) => item.status === 'EXECUTABLE');
+  const active = opportunities.filter((item) => item.lifecycleStatus !== 'DISAPPEARED');
+  const executable = active.filter((item) => item.status === 'EXECUTABLE');
+  const lifecycle = Object.fromEntries(['NEW', 'ACTIVE', 'UPDATED'].map((status) => [status.toLowerCase(), active.filter((item) => item.lifecycleStatus === status).length]));
   return {
-    opportunities: opportunities.length,
+    opportunities: active.length,
     executable: executable.length,
+    lifecycle,
+    peakExecutableEdge: active.reduce((peak, item) => Math.max(peak, item.peakEdge ?? 0), 0),
+    averageLifetimeMs: active.length
+      ? active.reduce((total, item) => total + (item.lifetimeMs ?? 0), 0) / active.length
+      : 0,
     connected: { bookmaker: true, polymarket: polymarketConnector.getStatus?.().connected ?? false },
     sources: { bookmaker: 'mock', polymarket: polymarketConnector.getStatus?.().source ?? 'unknown' },
     paperPnlRub: repository.listExecutions()
@@ -118,7 +125,8 @@ async function handleApi(request, response, url) {
     return json(response, 200, detector.list().map((item) => ({ id: item.id, bookmaker: item.bookmaker, polymarket: item.polymarket, quoteAgeMs: item.quoteAgeMs })));
   }
   if (request.method === 'GET' && pathname === '/api/opportunities') {
-    return json(response, 200, { opportunities: detector.list(), stats: getStats() });
+    const opportunities = detector.list({ includeDisappeared: url.searchParams.get('includeDisappeared') === 'true' });
+    return json(response, 200, { opportunities, stats: getStats(opportunities) });
   }
   const opportunityMatch = pathname.match(/^\/api\/opportunities\/([^/]+)$/);
   if (request.method === 'GET' && opportunityMatch) {

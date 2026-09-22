@@ -28,6 +28,7 @@ Invoke-RestMethod http://localhost:8787/api/health
 - официальный Polymarket market WebSocket с `PING/PONG`, полными `book`-снимками и применением `price_change` к локальному стакану;
 - real-time обновления интерфейса через WebSocket (`/ws/opportunities`);
 - SQLite-хранилище возможностей и execution-планов;
+- жизненный цикл возможностей `NEW → ACTIVE / UPDATED → DISAPPEARED` с lifetime, peak/average edge, максимальным исполнимым объёмом и временем в состоянии `EXECUTABLE`;
 - двухфазный `prepare → confirm` с TTL 500 мс, повторной проверкой и симуляцией partial fill;
 - терминальный интерфейс, фильтры, настройка банка, рисковые лимиты и история paper P&L.
 

@@ -63,14 +63,14 @@ function renderCards() {
 function cardTemplate(item) {
   const executable = item.status === 'EXECUTABLE';
   return `<article class="opportunity-card ${executable ? 'executable' : ''}">
-    <div class="card-head"><span class="sport">${escapeHtml(item.sport)} · ${escapeHtml(item.league)}</span><span class="status ${escapeHtml(item.status)}">${escapeHtml(item.status)}</span></div>
+    <div class="card-head"><span class="sport">${escapeHtml(item.sport)} · ${escapeHtml(item.league)}</span><div class="card-badges"><span class="lifecycle ${escapeHtml(item.lifecycleStatus)}">${escapeHtml(item.lifecycleStatus)}</span><span class="status ${escapeHtml(item.status)}">${escapeHtml(item.status)}</span></div></div>
     <div class="match-line"><b>${escapeHtml(item.homeTeam)}</b><span>vs</span><b>${escapeHtml(item.awayTeam)}</b></div>
     <div class="leg-row"><div><small>${escapeHtml(item.bookmaker.name)}</small><b>${escapeHtml(item.bookmaker.outcome)}</b></div><b class="leg-price">@ ${decimal.format(item.bookmaker.odds)}</b></div>
     <div class="leg-row"><div><small>POLYMARKET · YES</small><b>Buy shares</b></div><b class="leg-price">${item.bestAsk ? decimal.format(item.bestAsk) : '—'}</b></div>
     <div class="edge-panel"><div class="edge-box"><small>THEORETICAL EDGE</small><strong>${item.theoreticalEdge == null ? '—' : percent(item.theoreticalEdge)}</strong></div><div class="edge-box primary"><small>EXECUTABLE EDGE</small><strong>${item.executableEdge == null ? '—' : percent(item.executableEdge)}</strong></div></div>
     <div class="stake-row"><div><small>BETBOOM STAKE</small><b>${item.bookmakerStakeRub ? rub.format(item.bookmakerStakeRub) : '—'}</b></div><div><small>POLYMARKET</small><b>${item.polymarketCostUsdc ? `${decimal.format(item.polymarketCostUsdc)} USDC` : '—'}</b></div></div>
     <div class="stake-row"><div><small>POTENTIAL PROFIT</small><b class="${item.potentialProfitRub >= 0 ? 'pnl' : ''}">${item.potentialProfitRub == null ? '—' : signedRub(item.potentialProfitRub)}</b></div><div><small>MAX EXECUTABLE</small><b>${item.maxExecutableRub ? rub.format(item.maxExecutableRub) : '—'}</b></div></div>
-    <div class="detail-grid"><div><small>VWAP</small><b>${item.vwap ? decimal.format(item.vwap) : '—'}</b></div><div><small>SLIPPAGE</small><b>${item.slippage == null ? '—' : decimal.format(item.slippage)}</b></div><div><small>LIQUIDITY</small><b>${item.availableLiquidityUsdc ? `$${decimal.format(item.availableLiquidityUsdc)}` : '—'}</b></div><div><small>QUOTE AGE</small><b>${item.quoteAgeMs == null ? '—' : `${Math.round(item.quoteAgeMs)} ms`}</b></div><div><small>LATENCY</small><b>${item.latencyMs == null ? '—' : `${Math.round(item.latencyMs)} ms`}</b></div><div><small>FEES</small><b>${item.feesRub == null ? '—' : rub.format(item.feesRub)}</b></div></div>
+    <div class="detail-grid"><div><small>VWAP</small><b>${item.vwap ? decimal.format(item.vwap) : '—'}</b></div><div><small>SLIPPAGE</small><b>${item.slippage == null ? '—' : decimal.format(item.slippage)}</b></div><div><small>LIQUIDITY</small><b>${item.availableLiquidityUsdc ? `$${decimal.format(item.availableLiquidityUsdc)}` : '—'}</b></div><div><small>QUOTE AGE</small><b>${item.quoteAgeMs == null ? '—' : `${Math.round(item.quoteAgeMs)} ms`}</b></div><div><small>LATENCY</small><b>${item.latencyMs == null ? '—' : `${Math.round(item.latencyMs)} ms`}</b></div><div><small>FEES</small><b>${item.feesRub == null ? '—' : rub.format(item.feesRub)}</b></div><div><small>LIFETIME</small><b>${formatDuration(item.lifetimeMs)}</b></div><div><small>EXECUTABLE TIME</small><b>${formatDuration(item.executableLifetimeMs)}</b></div><div><small>PEAK EDGE</small><b>${item.peakEdge == null ? '—' : percent(item.peakEdge)}</b></div></div>
     ${item.reason ? `<div class="card-reason">${escapeHtml(item.reason)}</div>` : ''}
     <div class="card-actions"><button class="execute-button" data-action="execute" data-id="${escapeHtml(item.id)}" ${executable ? '' : 'disabled'}>EXECUTE</button><button class="link-button" data-action="bookmaker" data-id="${escapeHtml(item.id)}">OPEN BOOKMAKER</button></div>
   </article>`;
@@ -158,6 +158,12 @@ function connectWebSocket() {
 }
 
 function signedRub(value) { return `${value >= 0 ? '+' : ''}${rub.format(value)}`; }
+function formatDuration(value) {
+  if (!Number.isFinite(value)) return '—';
+  if (value < 1_000) return `${Math.round(value)} ms`;
+  if (value < 60_000) return `${(value / 1_000).toFixed(1)} s`;
+  return `${Math.floor(value / 60_000)}m ${Math.floor((value % 60_000) / 1_000)}s`;
+}
 function escapeHtml(value) { return String(value ?? '').replace(/[&<>'"]/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#039;', '"': '&quot;' }[char])); }
 let toastTimer;
 function showToast(message, error = false) { const toast = $('#toast'); toast.textContent = message; toast.className = `toast show${error ? ' error' : ''}`; clearTimeout(toastTimer); toastTimer = setTimeout(() => { toast.className = 'toast'; }, 4_000); }

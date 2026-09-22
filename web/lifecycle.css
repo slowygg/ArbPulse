@@ -1,0 +1,43 @@
+.card-badges {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.lifecycle {
+  border: 1px solid #2c4961;
+  border-radius: 99px;
+  padding: 3px 7px;
+  color: #91a7ba;
+  background: #102234;
+  font-size: 9px;
+  font-weight: 800;
+  letter-spacing: .55px;
+}
+
+.lifecycle.NEW {
+  color: #72d9ff;
+  border-color: rgba(114, 217, 255, .35);
+  background: rgba(66, 167, 207, .12);
+}
+
+.lifecycle.UPDATED {
+  color: #ffcf66;
+  border-color: rgba(255, 207, 102, .3);
+  background: rgba(255, 207, 102, .09);
+}
+
+.lifecycle.ACTIVE {
+  color: #8fa5b8;
+}
+
+@media (max-width: 560px) {
+  .card-head {
+    align-items: flex-start;
+  }
+
+  .card-badges {
+    flex-wrap: wrap;
+  }
+}

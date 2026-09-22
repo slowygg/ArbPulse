@@ -49,5 +49,19 @@ export function openDatabase(file = resolve('data', 'arbpulse.sqlite')) {
       plan TEXT NOT NULL
     );
   `);
+  ensureOpportunityLifecycleColumns(database);
   return database;
+}
+
+function ensureOpportunityLifecycleColumns(database) {
+  const columns = new Set(database.prepare('PRAGMA table_info(opportunities)').all().map((column) => column.name));
+  const additions = [
+    ['lifecycle_status', "TEXT NOT NULL DEFAULT 'NEW'"],
+    ['max_executable', 'REAL NOT NULL DEFAULT 0'],
+    ['executable_lifetime', 'INTEGER NOT NULL DEFAULT 0'],
+    ['reason_disappeared', 'TEXT']
+  ];
+  for (const [name, definition] of additions) {
+    if (!columns.has(name)) database.exec(`ALTER TABLE opportunities ADD COLUMN ${name} ${definition}`);
+  }
 }
