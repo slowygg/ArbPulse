@@ -1,0 +1,8 @@
+/* Narrow screens keep navigation scrollable within its own bar, not the page. */
+@media (max-width: 900px) {
+  body { overflow-x: hidden; }
+  .sidebar { max-width: 100vw; overflow: hidden; }
+  .sidebar nav { max-width: 100%; overflow-x: auto; overflow-y: hidden; }
+  .sidebar .nav-link { flex: 0 0 auto; }
+  .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}

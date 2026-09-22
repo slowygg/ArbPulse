@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#07111d" />
+    <title>ArbPulse — Live Arbitrage</title>
+    <link rel="stylesheet" href="/style.css" />
+    <link rel="stylesheet" href="/responsive.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <aside class="sidebar">
+        <a class="brand" href="#top" aria-label="ArbPulse dashboard"><span class="brand-mark">A</span><span>ARBPULSE</span></a>
+        <nav aria-label="Навигация">
+          <a class="nav-link active" href="#top"><span>▦</span> Dashboard</a>
+          <a class="nav-link" href="#opportunities"><span>◉</span> Live Opportunities</a>
+          <a class="nav-link" href="#opportunities"><span>⌘</span> Events</a>
+          <a class="nav-link" href="#opportunities"><span>◇</span> Markets</a>
+          <a class="nav-link" href="#connections"><span>↗</span> Bookmakers</a>
+          <a class="nav-link" href="#history"><span>↻</span> Execution</a>
+          <a class="nav-link" href="#history"><span>◷</span> History</a>
+          <button class="nav-link button-link" id="open-settings"><span>⚙</span> Settings</button>
+        </nav>
+        <div class="sidebar-bottom">
+          <div class="mode-label"><span class="pulse"></span> PAPER MODE</div>
+          <p>Только симуляция.<br />Реальные ордера отключены.</p>
+        </div>
+      </aside>
+
+      <main id="top">
+        <header class="topbar">
+          <div class="live-status"><span class="pulse"></span><b>LIVE</b><span id="connection-label">Подключение…</span></div>
+          <div class="topbar-meta"><span>Обновлено <b id="updated-at">—</b></span><button id="refresh-button" class="icon-button" title="Обновить">↻</button></div>
+        </header>
+
+        <section class="content">
+          <div class="hero">
+            <div>
+              <p class="eyebrow">REAL-TIME ARBITRAGE TERMINAL</p>
+              <h1>LIVE <span>ARBITRAGE</span></h1>
+              <p class="subtitle">Исполнимые возможности после проверки стакана, лимитов и свежести котировок.</p>
+            </div>
+            <div class="risk-note"><span>⊘</span><div><b>Paper mode включён</b><small>EXECUTE моделирует частичное и полное исполнение.</small></div></div>
+          </div>
+
+          <section class="metrics" aria-label="Основные показатели">
+            <article class="metric"><span>БАНК</span><strong id="bank-value">—</strong><small>RUB-equivalent</small></article>
+            <article class="metric"><span>OPPORTUNITIES</span><strong id="opportunity-count">—</strong><small>активных сопоставлений</small></article>
+            <article class="metric metric-highlight"><span>EXECUTABLE</span><strong id="executable-count">—</strong><small>готовы к preflight</small></article>
+            <article class="metric"><span>PAPER P&amp;L</span><strong id="paper-pnl">—</strong><small>только заполненные планы</small></article>
+          </section>
+
+          <section class="connection-row" id="connections">
+            <div><span class="source-dot"></span><b>BetBoom</b><small>Mock connector · quotes + limits</small></div>
+            <div><span class="source-dot"></span><b>Polymarket</b><small>Gamma + CLOB WebSocket · read-only</small></div>
+            <div><span class="latency-dot"></span><b id="latency-value">LATENCY —</b><small>source → processing</small></div>
+          </section>
+
+          <section class="toolbar" aria-label="Фильтры возможностей">
+            <div class="toolbar-title"><h2>Opportunities</h2><span id="visible-count">—</span></div>
+            <label class="toggle"><input id="only-executable" type="checkbox" checked /><span></span> Только executable</label>
+            <label>Сортировка<select id="sort-by"><option value="edge">Executable edge</option><option value="profit">Profit</option><option value="liquidity">Liquidity</option><option value="freshness">Freshness</option><option value="time">Time</option></select></label>
+            <button class="secondary-button" id="filter-settings">Фильтры</button>
+          </section>
+
+          <section id="opportunities" class="opportunity-grid" aria-live="polite"></section>
+
+          <section class="history-section" id="history">
+            <div class="section-heading"><div><p class="eyebrow">PAPER EXECUTION</p><h2>Execution history</h2></div><span class="subtle">Фактический P&amp;L появляется только после FILLED</span></div>
+            <div class="history-table-wrap"><table><thead><tr><th>ID</th><th>Opportunity</th><th>Status</th><th>План</th><th>Заполнено</th><th>Realized P&amp;L</th></tr></thead><tbody id="history-body"><tr><td colspan="6" class="empty-state">Исполнений пока нет.</td></tr></tbody></table></div>
+          </section>
+        </section>
+      </main>
+    </div>
+
+    <dialog id="execution-dialog" class="dialog">
+      <form method="dialog" class="dialog-content">
+        <button class="dialog-close" value="cancel" aria-label="Закрыть">×</button>
+        <p class="eyebrow">FRESH EXECUTION PLAN</p>
+        <h2 id="plan-title">Проверяем возможность…</h2>
+        <div id="plan-content"></div>
+        <div class="dialog-actions"><button value="cancel" class="secondary-button">Отмена</button><button type="button" id="confirm-execution" class="execute-button">CONFIRM PAPER EXECUTION</button></div>
+      </form>
+    </dialog>
+
+    <aside id="settings-panel" class="settings-panel" aria-label="Настройки">
+      <div class="settings-heading"><div><p class="eyebrow">RISK &amp; FILTERS</p><h2>Settings</h2></div><button id="close-settings" class="icon-button">×</button></div>
+      <form id="settings-form">
+        <label>Банк, ₽<input required min="1" name="bankRub" type="number" step="100" /></label>
+        <label>Мин. executable edge, %<input required min="0" name="minExecutableEdge" type="number" step="0.1" /></label>
+        <label>Мин. profit, ₽<input required min="0" name="minPotentialProfitRub" type="number" step="50" /></label>
+        <label>Мин. executable stake, ₽<input required min="0" name="minExecutableStakeRub" type="number" step="100" /></label>
+        <label>Макс. возраст котировки, ms<input required min="0" name="maxQuoteAgeMs" type="number" step="100" /></label>
+        <label>Макс. на возможность, ₽<input required min="1" name="maxBankPerOpportunityRub" type="number" step="100" /></label>
+        <label>Курс USDC/RUB<input required min="1" name="usdcRubRate" type="number" step="0.1" /></label>
+        <p class="settings-warning">Реальное размещение ордеров в этом прототипе недоступно. Секреты не запрашиваются и не сохраняются.</p>
+        <button class="execute-button" type="submit">СОХРАНИТЬ</button>
+      </form>
+    </aside>
+    <div id="toast" class="toast" role="status"></div>
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

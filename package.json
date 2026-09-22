@@ -1,0 +1,15 @@
+{
+  "name": "arbpulse",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Paper-mode live arbitrage terminal prototype",
+  "type": "module",
+  "scripts": {
+    "start": "node app/main.js",
+    "dev": "node --watch app/main.js",
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=22.5.0"
+  }
+}

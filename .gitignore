@@ -1,0 +1,26 @@
+# Dependencies and generated output
+node_modules/
+coverage/
+*.log
+
+# Local runtime data and databases
+data/
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+
+# Environment files and local secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+
+# OS metadata
+.DS_Store
+Thumbs.db
