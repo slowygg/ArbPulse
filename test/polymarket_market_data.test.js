@@ -78,3 +78,20 @@ test('public connector limits concurrent CLOB book requests', async () => {
   await connector.getOrderBooks();
   assert.ok(peakInFlight <= 2);
 });
+
+test('public connector retries empty cached books instead of dropping the market indefinitely', async () => {
+  let bookCalls = 0;
+  const fetchJson = async (url) => {
+    if (url.includes('/markets?')) return [{
+      id: '1', conditionId: '0x1', outcomes: '["Alpha","Beta"]', clobTokenIds: '["alpha","beta"]',
+      sportsMarketType: 'moneyline', sports: { sport: 'esports', league: 'CS2', homeTeam: 'Alpha', awayTeam: 'Beta' }
+    }];
+    bookCalls += 1;
+    const tokenId = new URL(url).searchParams.get('token_id');
+    return { asset_id: tokenId, asks: bookCalls <= 2 ? [] : [{ price: '0.4', size: '20' }] };
+  };
+  const connector = new PolymarketPublicMarketDataConnector({ fetchJson, emptyBookRetryMs: 0, webSocketFactory: null });
+  assert.equal((await connector.getOrderBooks()).length, 0);
+  assert.equal((await connector.getOrderBooks()).length, 2);
+  assert.equal(bookCalls, 4);
+});

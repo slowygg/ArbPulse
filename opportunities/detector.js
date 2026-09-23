@@ -58,7 +58,7 @@ export class OpportunityDetector {
           marketType: normalizeMarketType(quote.market),
           bookmaker: { name: this.bookmakerConnector.name, outcome: quote.outcome, odds: quote.odds, url: quote.url },
           polymarket: { outcome: orderbook.outcome, tokenId: orderbook.tokenId, asks: orderbook.asks },
-          sourceTimestamps: { bookmaker: quote.timestamp, polymarket: orderbook.timestamp },
+          sourceTimestamps: { bookmaker: quote.timestamp, polymarket: orderbook.sourceTimestamp ?? orderbook.timestamp },
           status: calculation.state,
           ...calculation
         });

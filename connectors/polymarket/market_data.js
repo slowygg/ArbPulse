@@ -95,15 +95,17 @@ async function mapWithConcurrency(items, limit, mapper) {
 
 /** Public Gamma/CLOB adapter. It never uses a wallet, API key, cookie, or trading endpoint. */
 export class PolymarketPublicMarketDataConnector {
-  constructor({ fetchJson = defaultFetchJson, marketLimit = 12, marketCacheMs = 30_000, bookConcurrency = 4, webSocketFactory = null } = {}) {
+  constructor({ fetchJson = defaultFetchJson, marketLimit = 12, marketCacheMs = 30_000, bookConcurrency = 4, emptyBookRetryMs = 1_000, webSocketFactory = null } = {}) {
     this.fetchJson = fetchJson;
     this.marketLimit = marketLimit;
     this.marketCacheMs = marketCacheMs;
     this.bookConcurrency = bookConcurrency;
+    this.emptyBookRetryMs = emptyBookRetryMs;
     this.webSocketFactory = webSocketFactory;
     this.markets = [];
     this.marketsLoadedAt = 0;
     this.bookCache = new Map();
+    this.bookFetchedAt = new Map();
     this.streamSocket = null;
     this.streamTokenSignature = '';
     this.streamConnected = false;
@@ -132,8 +134,15 @@ export class PolymarketPublicMarketDataConnector {
 
   async getOrderBooks() {
     const markets = await this.getMarkets();
-    if (!this.bookCache.size) {
-      const results = await mapWithConcurrency(markets, this.bookConcurrency, async (market) => {
+    const now = Date.now();
+    const refreshTargets = markets.filter((market) => {
+      const cached = this.bookCache.get(market.tokenId);
+      const lastFetch = this.bookFetchedAt.get(market.tokenId) ?? 0;
+      return !cached?.asks.length && now - lastFetch >= this.emptyBookRetryMs;
+    });
+    if (refreshTargets.length) {
+      const results = await mapWithConcurrency(refreshTargets, this.bookConcurrency, async (market) => {
+        this.bookFetchedAt.set(market.tokenId, now);
         const url = new URL('/book', CLOB_API);
         url.searchParams.set('token_id', market.tokenId);
         const book = mapClobOrderBook(await this.fetchJson(url.toString()), Date.now());
@@ -145,9 +154,18 @@ export class PolymarketPublicMarketDataConnector {
       this.lastError = fulfilled.length ? null : rejected?.reason?.message ?? null;
     }
     this.ensureMarketStream(markets);
+    const observedAt = Date.now();
     return markets.flatMap((market) => {
       const book = this.bookCache.get(market.tokenId);
-      return book?.asks.length ? [{ ...market, ...book, id: market.id, tokenId: market.tokenId }] : [];
+      return book?.asks.length ? [{
+        ...market,
+        ...book,
+        id: market.id,
+        tokenId: market.tokenId,
+        sourceTimestamp: book.timestamp,
+        timestamp: this.streamConnected ? observedAt : book.timestamp,
+        receivedTimestamp: this.streamConnected ? observedAt : book.receivedTimestamp
+      }] : [];
     });
   }
 

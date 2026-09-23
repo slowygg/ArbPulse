@@ -55,7 +55,10 @@ function renderCards() {
   };
   rows.sort(sorters[sort]);
   $('#visible-count').textContent = rows.length;
-  $('#opportunities').innerHTML = rows.length ? rows.map(cardTemplate).join('') : '<div class="empty-cards">С подходящими фильтрами возможностей нет. Попробуйте изменить порог edge или включить VERIFIED.</div>';
+  const emptyMessage = onlyExecutable
+    ? 'Сейчас нет свежих EXECUTABLE-возможностей. Выключите «Только executable», чтобы увидеть VERIFIED и STALE карточки.'
+    : 'Активных сопоставлений сейчас нет. Дождитесь обновления источников или измените настройки фильтров.';
+  $('#opportunities').innerHTML = rows.length ? rows.map(cardTemplate).join('') : `<div class="empty-cards">${emptyMessage}</div>`;
   document.querySelectorAll('[data-action="execute"]').forEach((button) => button.addEventListener('click', () => prepare(button.dataset.id)));
   document.querySelectorAll('[data-action="bookmaker"]').forEach((button) => button.addEventListener('click', () => openBookmaker(button.dataset.id)));
 }
