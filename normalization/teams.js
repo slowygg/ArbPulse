@@ -16,6 +16,9 @@ export function normalizeTeamName(value) {
     .toLowerCase()
     .replace(/[^\p{L}\p{N}]+/gu, ' ')
     .trim()
-    .replace(/\s+/g, ' ');
+    .replace(/\s+/g, ' ')
+    .split(' ')
+    .filter((part) => !['team', 'esport', 'esports', 'gaming'].includes(part))
+    .join(' ');
   return aliases.get(normalized) ?? normalized;
 }

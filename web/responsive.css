@@ -1,8 +1,24 @@
 /* Narrow screens keep navigation scrollable within its own bar, not the page. */
+.source-dot.off {
+  background: var(--danger);
+  box-shadow: 0 0 0 4px rgba(240, 127, 140, .1);
+}
+
+main, .content { min-width: 0; }
+.connection-row small { overflow-wrap: anywhere; }
+
 @media (max-width: 900px) {
   body { overflow-x: hidden; }
+  .app-shell { grid-template-columns: minmax(0, 1fr); }
   .sidebar { max-width: 100vw; overflow: hidden; }
   .sidebar nav { max-width: 100%; overflow-x: auto; overflow-y: hidden; }
   .sidebar .nav-link { flex: 0 0 auto; }
   .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+@media (max-width: 560px) {
+  .metrics { grid-template-columns: minmax(0, 1fr); }
+  .topbar { height: auto; min-height: 68px; padding-block: 12px; flex-wrap: wrap; gap: 12px; }
+  .topbar-meta { flex-wrap: wrap; gap: 10px; }
+  .section-heading { flex-wrap: wrap; gap: 8px; }
 }

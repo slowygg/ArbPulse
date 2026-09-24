@@ -8,6 +8,7 @@ const draft = (changes = {}) => ({
   eventId: 'bookmaker-event',
   marketId: 'polymarket-market',
   status: 'EXECUTABLE',
+  sourceMode: 'live',
   bookmaker: { name: 'Mock', odds: 1.8 },
   bestAsk: 0.4,
   vwap: 0.405,
@@ -27,6 +28,8 @@ test('opportunity lifecycle tracks new, active, updated, and disappeared states'
   assert.equal(created.lifecycleStatus, 'NEW');
   assert.equal(created.peakEdge, 0.04);
   assert.equal(created.maxExecutableStakeRub, 10_000);
+  assert.equal(created.everExecutable, true);
+  assert.equal(created.peakPotentialProfitRub, 400);
 
   const [active] = repository.syncOpportunities([draft()], 1_100);
   assert.equal(active.lifecycleStatus, 'ACTIVE');
@@ -43,6 +46,8 @@ test('opportunity lifecycle tracks new, active, updated, and disappeared states'
   assert.equal(temporarilyStale.status, 'STALE');
   assert.equal(temporarilyStale.lifecycleStatus, 'ACTIVE');
   assert.match(temporarilyStale.reason, /fresh source update/i);
+  assert.equal(repository.listOpportunities().length, 0);
+  assert.equal(repository.listOpportunities({ includeStale: true }).length, 1);
 
   repository.syncOpportunities([], 1_800, { disappearanceGraceMs: 500 });
   assert.equal(repository.listOpportunities().length, 0);
@@ -51,5 +56,55 @@ test('opportunity lifecycle tracks new, active, updated, and disappeared states'
   assert.equal(disappeared.executableLifetimeMs, 200);
   assert.match(disappeared.reasonDisappeared, /no longer matched/i);
 
+  const quality = repository.listOpportunityQuality();
+  assert.equal(quality.stats.observed, 1);
+  assert.equal(quality.stats.everExecutable, 1);
+  assert.equal(quality.stats.fleeting, 1);
+  assert.equal(quality.records[0].qualityOutcome, 'FLEETING');
+  assert.equal(quality.records[0].estimatedPnlRub, 400);
+
+  database.close();
+});
+
+test('unobserved outages and disappeared periods never add executable lifetime', () => {
+  const database = openDatabase(':memory:');
+  const repository = new Repository(database);
+  const [first] = repository.syncOpportunities([draft()], 1_000);
+  repository.syncOpportunities([draft()], 2_000);
+  repository.syncOpportunities([draft()], 100_000);
+  assert.equal(repository.getOpportunity(first.id).executableLifetimeMs, 1_000);
+  repository.syncOpportunities([], 200_000);
+  assert.equal(repository.getOpportunity(first.id).executableLifetimeMs, 1_000);
+  repository.syncOpportunities([draft()], 300_000);
+  assert.equal(repository.getOpportunity(first.id).executableLifetimeMs, 1_000);
+  database.close();
+});
+
+test('demo and legacy records do not count as real actionable windows', () => {
+  const database = openDatabase(':memory:');
+  const repository = new Repository(database);
+  repository.syncOpportunities([draft({ sourceMode: 'mock' })], 1_000);
+  repository.syncOpportunities([draft({ sourceMode: 'mock' })], 5_000);
+  repository.syncOpportunities([], 6_000);
+  const quality = repository.listOpportunityQuality();
+  assert.equal(quality.stats.actionableWindows, 0);
+  assert.equal(quality.stats.mockObserved, 1);
+  assert.equal(quality.records[0].qualityOutcome, 'DEMO_ONLY');
+  database.close();
+});
+
+test('identical cached source records do not grow SQLite on every scan tick', () => {
+  const database = openDatabase(':memory:');
+  const repository = new Repository(database);
+  const quote = { id: 'q', timestamp: 1_000, receivedTimestamp: 1_000, processedTimestamp: 1_005, odds: 2 };
+  const book = { id: 'b', timestamp: 1_000, receivedTimestamp: 1_000, asks: [{ price: 0.4, shares: 5 }] };
+  repository.recordQuote('test', quote);
+  repository.recordQuote('test', { ...quote, processedTimestamp: 2_000 });
+  repository.recordOrderBook(book);
+  repository.recordOrderBook({ ...book, processedTimestamp: 2_000 });
+  assert.equal(database.prepare('SELECT count(*) AS n FROM quotes').get().n, 1);
+  assert.equal(database.prepare('SELECT count(*) AS n FROM orderbooks').get().n, 1);
+  repository.recordQuote('test', { ...quote, odds: 2.1 });
+  assert.equal(database.prepare('SELECT count(*) AS n FROM quotes').get().n, 2);
   database.close();
 });

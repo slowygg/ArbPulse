@@ -1,0 +1,6 @@
+.icon-button.active {
+  color: #07111d;
+  background: var(--cyan);
+  border-color: #71f5dc;
+  box-shadow: 0 0 0 4px rgba(56, 221, 193, 0.1);
+}

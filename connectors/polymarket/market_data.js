@@ -1,10 +1,12 @@
+import { matchEvents } from '../../matching/event_matcher.js';
+
 const GAMMA_API = 'https://gamma-api.polymarket.com';
 const CLOB_API = 'https://clob.polymarket.com';
 
 const mockMarkets = [
-  { id: 'pm-spirit-navi', sport: 'esports', league: 'cs2', homeTeam: 'Spirit', awayTeam: 'Natus Vincere', startsAt: '2026-09-22T18:00:00.000Z', market: 'match winner', outcome: 'YES', tokenId: 'mock-token-spirit', baseAsk: 0.342 },
-  { id: 'pm-g2-vitality', sport: 'esports', league: 'cs2', homeTeam: 'G2 Esports', awayTeam: 'Team Vitality', startsAt: '2026-09-22T19:00:00.000Z', market: 'moneyline', outcome: 'YES', tokenId: 'mock-token-g2', baseAsk: 0.305 },
-  { id: 'pm-spirit-falcons', sport: 'esports', league: 'dota 2', homeTeam: 'Spirit', awayTeam: 'Team Falcons', startsAt: '2026-09-22T20:00:00.000Z', market: 'winner', outcome: 'YES', tokenId: 'mock-token-dota-spirit', baseAsk: 0.374 }
+  { id: 'pm-spirit-navi', sport: 'esports', league: 'cs2', homeTeam: 'Spirit', awayTeam: 'Natus Vincere', startsAt: '2026-09-22T18:00:00.000Z', market: 'match winner', outcome: 'Natus Vincere', tokenId: 'mock-token-navi', baseAsk: 0.342 },
+  { id: 'pm-g2-vitality', sport: 'esports', league: 'cs2', homeTeam: 'G2 Esports', awayTeam: 'Team Vitality', startsAt: '2026-09-22T19:00:00.000Z', market: 'moneyline', outcome: 'Team Vitality', tokenId: 'mock-token-vitality', baseAsk: 0.305 },
+  { id: 'pm-spirit-falcons', sport: 'esports', league: 'dota 2', homeTeam: 'Spirit', awayTeam: 'Team Falcons', startsAt: '2026-09-22T20:00:00.000Z', market: 'winner', outcome: 'Team Falcons', tokenId: 'mock-token-falcons', baseAsk: 0.374 }
 ];
 
 function parseList(value) {
@@ -21,7 +23,8 @@ function sourceTimestamp(value, fallback) { const parsed = numeric(value); retur
 export function mapGammaMarket(market) {
   const outcomes = parseList(market.outcomes);
   const tokenIds = parseList(market.clobTokenIds ?? market.clob_token_ids);
-  if (!market?.id || !market?.conditionId || outcomes.length !== tokenIds.length || !outcomes.length) return [];
+  if (!market?.id || !market?.conditionId || outcomes.length !== tokenIds.length || outcomes.length !== 2
+    || market.closed === true || market.active === false || market.acceptingOrders === false) return [];
   const sports = market.sports ?? {};
   const event = market.event ?? market.events?.[0] ?? {};
   const homeTeam = sports.homeTeam ?? sports.home_team ?? event.homeTeam ?? event.home_team ?? market.homeTeam ?? outcomes[0] ?? '';
@@ -54,15 +57,20 @@ export function applyMarketStreamEvent(cache, event, receivedTimestamp = Date.no
   }
   if (event?.event_type !== 'price_change' || !Array.isArray(event.price_changes)) return;
   for (const change of event.price_changes) {
-    if (String(change.side).toUpperCase() !== 'SELL') continue;
     const tokenId = String(change.asset_id ?? '');
     if (!tokenId) continue;
-    const existing = cache.get(tokenId) ?? { tokenId, conditionId: event.market ?? null, timestamp: receivedTimestamp, receivedTimestamp, processedTimestamp: receivedTimestamp, asks: [] };
+    const existing = cache.get(tokenId);
+    // A delta is not a complete book. Wait for a REST or stream snapshot first.
+    if (!existing) continue;
+    const side = String(change.side).toUpperCase();
+    if (!['BUY', 'SELL'].includes(side)) continue;
     const levels = new Map(existing.asks.map((level) => [level.price, level.shares]));
     const price = numeric(change.price);
     const shares = numeric(change.size);
-    if (price === null || shares === null) continue;
-    if (shares <= 0) levels.delete(price); else levels.set(price, shares);
+    if (price === null || price <= 0 || price >= 1 || shares === null || shares < 0) continue;
+    if (side === 'SELL') {
+      if (shares === 0) levels.delete(price); else levels.set(price, shares);
+    }
     cache.set(tokenId, {
       ...existing,
       timestamp: sourceTimestamp(event.timestamp, existing.timestamp),
@@ -95,12 +103,13 @@ async function mapWithConcurrency(items, limit, mapper) {
 
 /** Public Gamma/CLOB adapter. It never uses a wallet, API key, cookie, or trading endpoint. */
 export class PolymarketPublicMarketDataConnector {
-  constructor({ fetchJson = defaultFetchJson, marketLimit = 12, marketCacheMs = 30_000, bookConcurrency = 4, emptyBookRetryMs = 1_000, webSocketFactory = null } = {}) {
+  constructor({ fetchJson = defaultFetchJson, marketLimit = 100, marketCacheMs = 30_000, bookConcurrency = 4, emptyBookRetryMs = 1_000, bookRefreshMs = 10_000, webSocketFactory = null } = {}) {
     this.fetchJson = fetchJson;
     this.marketLimit = marketLimit;
     this.marketCacheMs = marketCacheMs;
     this.bookConcurrency = bookConcurrency;
     this.emptyBookRetryMs = emptyBookRetryMs;
+    this.bookRefreshMs = bookRefreshMs;
     this.webSocketFactory = webSocketFactory;
     this.markets = [];
     this.marketsLoadedAt = 0;
@@ -111,11 +120,21 @@ export class PolymarketPublicMarketDataConnector {
     this.streamConnected = false;
     this.heartbeat = null;
     this.lastError = null;
+    this.marketRequest = null;
+    this.marketRetryAt = 0;
+    this.lastStreamMessageAt = 0;
   }
 
   async getMarkets({ force = false } = {}) {
+    if (this.marketRequest) return this.marketRequest;
+    this.marketRequest = this.loadMarkets({ force });
+    try { return await this.marketRequest; }
+    finally { this.marketRequest = null; }
+  }
+
+  async loadMarkets({ force = false } = {}) {
     const now = Date.now();
-    if (!force && this.markets.length && now - this.marketsLoadedAt < this.marketCacheMs) return this.markets.map((market) => ({ ...market }));
+    if (now < this.marketRetryAt || (!force && this.marketsLoadedAt && now - this.marketsLoadedAt < this.marketCacheMs)) return this.markets.map((market) => ({ ...market }));
     const url = new URL('/markets', GAMMA_API);
     url.searchParams.set('tag_id', '64');
     url.searchParams.set('closed', 'false');
@@ -124,7 +143,13 @@ export class PolymarketPublicMarketDataConnector {
     url.searchParams.set('order', 'gameStartTime');
     url.searchParams.set('ascending', 'true');
     url.searchParams.set('end_date_min', new Date(now).toISOString());
-    const payload = await this.fetchJson(url.toString());
+    let payload;
+    try { payload = await this.fetchJson(url.toString()); }
+    catch (error) {
+      this.lastError = error.message;
+      this.marketRetryAt = Date.now() + 30_000;
+      throw error;
+    }
     const gammaMarkets = Array.isArray(payload) ? payload : (payload.data ?? payload.markets ?? []);
     this.markets = gammaMarkets.flatMap(mapGammaMarket).filter((market) => market.tokenId);
     this.marketsLoadedAt = now;
@@ -132,13 +157,23 @@ export class PolymarketPublicMarketDataConnector {
     return this.markets.map((market) => ({ ...market }));
   }
 
-  async getOrderBooks() {
-    const markets = await this.getMarkets();
+  async getOrderBooks({ events, tokenIds, force = false } = {}) {
+    if (events?.length === 0 || tokenIds?.length === 0) {
+      if (!force) this.ensureMarketStream([]);
+      return [];
+    }
+    const discoveredMarkets = await this.getMarkets();
+    const matchedMarkets = events
+      ? discoveredMarkets.filter((market) => events.some((event) => matchEvents(event, market)))
+      : discoveredMarkets;
+    const markets = tokenIds ? matchedMarkets.filter((market) => tokenIds.includes(market.tokenId)) : matchedMarkets;
+    if (force && tokenIds?.some((tokenId) => !markets.some((market) => market.tokenId === tokenId))) throw new Error('Requested Polymarket token is no longer available.');
     const now = Date.now();
     const refreshTargets = markets.filter((market) => {
       const cached = this.bookCache.get(market.tokenId);
       const lastFetch = this.bookFetchedAt.get(market.tokenId) ?? 0;
-      return !cached?.asks.length && now - lastFetch >= this.emptyBookRetryMs;
+      const retryMs = cached?.asks.length ? this.bookRefreshMs : this.emptyBookRetryMs;
+      return force || (now - lastFetch >= retryMs && (!cached?.asks.length || now - cached.receivedTimestamp >= this.bookRefreshMs));
     });
     if (refreshTargets.length) {
       const results = await mapWithConcurrency(refreshTargets, this.bookConcurrency, async (market) => {
@@ -146,15 +181,15 @@ export class PolymarketPublicMarketDataConnector {
         const url = new URL('/book', CLOB_API);
         url.searchParams.set('token_id', market.tokenId);
         const book = mapClobOrderBook(await this.fetchJson(url.toString()), Date.now());
-        if (book.tokenId) this.bookCache.set(market.tokenId, book);
+        if (book.tokenId !== market.tokenId) throw new Error('CLOB book token does not match the requested token.');
+        this.bookCache.set(market.tokenId, book);
         return book;
       });
-      const fulfilled = results.filter((result) => result.status === 'fulfilled' && result.value?.asks.length);
       const rejected = results.find((result) => result.status === 'rejected');
-      this.lastError = fulfilled.length ? null : rejected?.reason?.message ?? null;
+      this.lastError = rejected?.reason?.message ?? null;
+      if (force && rejected) throw new Error('Fresh Polymarket book unavailable.');
     }
-    this.ensureMarketStream(markets);
-    const observedAt = Date.now();
+    if (!force) this.ensureMarketStream(markets);
     return markets.flatMap((market) => {
       const book = this.bookCache.get(market.tokenId);
       return book?.asks.length ? [{
@@ -163,30 +198,45 @@ export class PolymarketPublicMarketDataConnector {
         id: market.id,
         tokenId: market.tokenId,
         sourceTimestamp: book.timestamp,
-        timestamp: this.streamConnected ? observedAt : book.timestamp,
-        receivedTimestamp: this.streamConnected ? observedAt : book.receivedTimestamp
+        timestamp: book.receivedTimestamp,
+        receivedTimestamp: book.receivedTimestamp
       }] : [];
     });
   }
 
   ensureMarketStream(markets) {
-    if (!this.webSocketFactory || !markets.length) return;
+    if (!this.webSocketFactory) return;
     const tokenIds = markets.map((market) => market.tokenId).sort();
     const signature = tokenIds.join(',');
     if (this.streamSocket && this.streamTokenSignature === signature && this.streamSocket.readyState <= 1) return;
-    if (this.streamSocket?.readyState <= 1) this.streamSocket.close();
+    const previous = this.streamSocket;
+    this.streamSocket = null;
+    this.streamConnected = false;
+    if (previous?.readyState <= 1) previous.close();
     if (this.heartbeat) clearInterval(this.heartbeat);
+    this.heartbeat = null;
+    this.streamTokenSignature = signature;
+    if (!markets.length) return;
     const socket = this.webSocketFactory('wss://ws-subscriptions-clob.polymarket.com/ws/market');
     this.streamSocket = socket;
     this.streamTokenSignature = signature;
     socket.addEventListener('open', () => {
+      if (this.streamSocket !== socket) return;
       this.streamConnected = true;
+      this.lastStreamMessageAt = Date.now();
       this.lastError = null;
       socket.send(JSON.stringify({ assets_ids: tokenIds, type: 'market', custom_feature_enabled: true }));
-      this.heartbeat = setInterval(() => { if (socket.readyState === 1) socket.send('PING'); }, 10_000);
+      this.heartbeat = setInterval(() => {
+        if (Date.now() - this.lastStreamMessageAt > 30_000) {
+          this.streamConnected = false;
+          socket.close();
+        } else if (socket.readyState === 1) socket.send('PING');
+      }, 10_000);
       this.heartbeat.unref?.();
     });
     socket.addEventListener('message', (message) => {
+      if (this.streamSocket !== socket) return;
+      this.lastStreamMessageAt = Date.now();
       if (message.data === 'PONG') return;
       try {
         const parsed = JSON.parse(String(message.data));
@@ -194,11 +244,13 @@ export class PolymarketPublicMarketDataConnector {
       } catch { /* ignore malformed public frames */ }
     });
     socket.addEventListener('close', () => {
+      if (this.streamSocket !== socket) return;
       this.streamConnected = false;
       if (this.heartbeat) clearInterval(this.heartbeat);
       this.heartbeat = null;
     });
     socket.addEventListener('error', () => {
+      if (this.streamSocket !== socket) return;
       this.streamConnected = false;
       this.lastError = 'Polymarket market WebSocket connection failed.';
     });
@@ -206,7 +258,8 @@ export class PolymarketPublicMarketDataConnector {
 
   getStatus() {
     const orderBookCount = [...this.bookCache.values()].filter((book) => book.asks.length).length;
-    return { source: 'live', connected: this.streamConnected || orderBookCount > 0, realtime: this.streamConnected, lastError: this.lastError, marketCount: this.markets.length, orderBookCount };
+    const freshBookCount = [...this.bookCache.values()].filter((book) => book.asks.length && Date.now() - book.receivedTimestamp <= this.bookRefreshMs).length;
+    return { source: 'live', connected: this.streamConnected || freshBookCount > 0 || (this.marketsLoadedAt > 0 && Date.now() - this.marketsLoadedAt <= this.marketCacheMs), realtime: this.streamConnected, lastError: this.lastError, marketCount: this.markets.length, orderBookCount, freshBookCount };
   }
 }
 

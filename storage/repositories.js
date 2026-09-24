@@ -10,6 +10,8 @@ const parseOpportunity = (row) => row && ({
   lifecycleStatus: row.lifecycle_status ?? 'NEW',
   maxExecutableStakeRub: row.max_executable ?? 0,
   executableLifetimeMs: row.executable_lifetime ?? 0,
+  everExecutable: Boolean(row.ever_executable) || row.status === 'EXECUTABLE' || (row.executable_lifetime ?? 0) > 0,
+  peakPotentialProfitRub: row.peak_potential_profit ?? 0,
   reasonDisappeared: row.reason_disappeared ?? null,
   lifetimeMs: row.last_seen - row.first_seen
 });
@@ -32,29 +34,78 @@ const parseExecution = (row) => row && ({
 export class Repository {
   constructor(database) {
     this.database = database;
+    this.lastQuotes = new Map();
+    this.lastBooks = new Map();
+  }
+
+  getPreference(key, fallback = null) {
+    const row = this.database.prepare('SELECT preference_value FROM app_preferences WHERE preference_key = ?').get(String(key));
+    if (!row) return fallback;
+    try { return JSON.parse(row.preference_value); } catch { return fallback; }
+  }
+
+  setPreference(key, value, now = Date.now()) {
+    this.database.prepare(`INSERT INTO app_preferences (preference_key, preference_value, updated_at)
+      VALUES (?, ?, ?)
+      ON CONFLICT(preference_key) DO UPDATE SET preference_value = excluded.preference_value, updated_at = excluded.updated_at`)
+      .run(String(key), JSON.stringify(value), now);
+    return value;
   }
 
   recordQuote(source, quote) {
+    if (!changedSnapshot(this.lastQuotes, `${source}|${quote.id}`, { ...quote, processedTimestamp: undefined })) return;
     this.database.prepare(`INSERT INTO quotes (source, source_timestamp, received_timestamp, processed_timestamp, payload)
       VALUES (?, ?, ?, ?, ?)`)
       .run(source, quote.timestamp, quote.receivedTimestamp, quote.processedTimestamp, JSON.stringify(quote));
   }
 
   recordOrderBook(orderbook) {
+    if (!changedSnapshot(this.lastBooks, orderbook.id, { ...orderbook, processedTimestamp: undefined })) return;
     this.database.prepare('INSERT INTO orderbooks (market_id, source_timestamp, payload) VALUES (?, ?, ?)')
       .run(orderbook.id, orderbook.timestamp, JSON.stringify(orderbook));
+  }
+
+  syncDiagnostics(items, now = Date.now()) {
+    const get = this.database.prepare('SELECT first_seen, check_count FROM diagnostics WHERE diagnostic_key = ?');
+    const upsert = this.database.prepare(`INSERT INTO diagnostics
+      (diagnostic_key, bookmaker, event_id, status, reason_code, first_seen, last_seen, check_count, snapshot)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(diagnostic_key) DO UPDATE SET
+        bookmaker = excluded.bookmaker,
+        event_id = excluded.event_id,
+        status = excluded.status,
+        reason_code = excluded.reason_code,
+        last_seen = excluded.last_seen,
+        check_count = excluded.check_count,
+        snapshot = excluded.snapshot`);
+    for (const item of items) {
+      const existing = get.get(item.diagnosticKey);
+      const firstSeen = existing?.first_seen ?? now;
+      const checkCount = (existing?.check_count ?? 0) + 1;
+      const snapshot = { ...item, firstSeen, lastSeen: now, checkCount };
+      upsert.run(item.diagnosticKey, item.bookmaker, item.eventId, item.status, item.reasonCode, firstSeen, now, checkCount, JSON.stringify(snapshot));
+    }
+    this.database.prepare('DELETE FROM diagnostics WHERE last_seen < ?').run(now - 7 * 24 * 60 * 60_000);
+    return this.listDiagnostics();
+  }
+
+  listDiagnostics(limit = 100) {
+    const safeLimit = Math.min(Math.max(Number(limit) || 100, 1), 500);
+    return this.database.prepare('SELECT snapshot FROM diagnostics ORDER BY last_seen DESC LIMIT ?').all(safeLimit)
+      .map((row) => JSON.parse(row.snapshot));
   }
 
   syncOpportunities(drafts, now, { disappearanceGraceMs = 0 } = {}) {
     const seen = new Set();
     const getByKey = this.database.prepare('SELECT * FROM opportunities WHERE match_key = ?');
     const insert = this.database.prepare(`INSERT INTO opportunities
-      (id, match_key, event_id, market_id, status, lifecycle_status, first_seen, last_seen, peak_edge, average_edge, update_count, max_executable, executable_lifetime, reason_disappeared, snapshot)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
-    const update = this.database.prepare(`UPDATE opportunities SET status = ?, lifecycle_status = ?, last_seen = ?, peak_edge = ?, average_edge = ?, update_count = ?, max_executable = ?, executable_lifetime = ?, reason_disappeared = NULL, snapshot = ?
+      (id, match_key, event_id, market_id, status, lifecycle_status, first_seen, last_seen, peak_edge, average_edge, update_count, max_executable, executable_lifetime, reason_disappeared, ever_executable, peak_potential_profit, snapshot)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+    const update = this.database.prepare(`UPDATE opportunities SET status = ?, lifecycle_status = ?, last_seen = ?, peak_edge = ?, average_edge = ?, update_count = ?, max_executable = ?, executable_lifetime = ?, ever_executable = ?, peak_potential_profit = ?, reason_disappeared = NULL, snapshot = ?
       WHERE id = ?`);
 
-    const persisted = drafts.map((draft) => {
+    drafts.forEach((input) => {
+      const draft = { ...input, qualityVersion: 2, qualityMeasuredSince: now, measuredPeakEdge: input.executableEdge ?? 0, measuredPeakProfit: input.potentialProfitRub ?? 0 };
       seen.add(draft.matchKey);
       const existing = getByKey.get(draft.matchKey);
       if (!existing) {
@@ -62,21 +113,32 @@ export class Repository {
         const id = `ARB-${datePart(now)}-${String(sequence).padStart(6, '0')}`;
         const snapshot = JSON.stringify(draft);
         const maxExecutable = draft.maxExecutableRub ?? 0;
-        insert.run(id, draft.matchKey, draft.eventId, draft.marketId, draft.status, 'NEW', now, now, draft.executableEdge ?? 0, draft.executableEdge ?? 0, 1, maxExecutable, 0, null, snapshot);
-        return parseOpportunity({ id, first_seen: now, last_seen: now, peak_edge: draft.executableEdge ?? 0, average_edge: draft.executableEdge ?? 0, update_count: 1, max_executable: maxExecutable, executable_lifetime: 0, lifecycle_status: 'NEW', reason_disappeared: null, status: draft.status, snapshot });
+        const everExecutable = draft.status === 'EXECUTABLE' ? 1 : 0;
+        const peakPotentialProfit = draft.potentialProfitRub ?? 0;
+        insert.run(id, draft.matchKey, draft.eventId, draft.marketId, draft.status, 'NEW', now, now, draft.executableEdge ?? 0, draft.executableEdge ?? 0, 1, maxExecutable, 0, null, everExecutable, peakPotentialProfit, snapshot);
+        return parseOpportunity({ id, first_seen: now, last_seen: now, peak_edge: draft.executableEdge ?? 0, average_edge: draft.executableEdge ?? 0, update_count: 1, max_executable: maxExecutable, executable_lifetime: 0, lifecycle_status: 'NEW', reason_disappeared: null, ever_executable: everExecutable, peak_potential_profit: peakPotentialProfit, status: draft.status, snapshot });
       }
       const old = parseOpportunity(existing);
+      if (old.qualityVersion === 2) {
+        draft.qualityMeasuredSince = old.qualityMeasuredSince ?? old.firstSeen;
+        draft.measuredPeakEdge = Math.max(old.measuredPeakEdge ?? old.peakEdge, draft.measuredPeakEdge);
+        draft.measuredPeakProfit = Math.max(old.measuredPeakProfit ?? old.peakPotentialProfitRub, draft.measuredPeakProfit);
+      }
       const updateCount = old.updateCount + 1;
       const executableEdge = draft.executableEdge ?? 0;
       const peakEdge = Math.max(old.peakEdge, executableEdge);
       const averageEdge = (old.averageEdge * old.updateCount + executableEdge) / updateCount;
       const maxExecutableStakeRub = Math.max(old.maxExecutableStakeRub, draft.maxExecutableRub ?? 0);
-      const executableLifetimeMs = old.executableLifetimeMs + (old.status === 'EXECUTABLE' ? Math.max(0, now - old.lastSeen) : 0);
+      const gap = Math.max(0, now - old.lastSeen);
+      const consecutive = old.qualityVersion === 2 && old.lifecycleStatus !== 'DISAPPEARED' && old.status === 'EXECUTABLE' && draft.status === 'EXECUTABLE' && gap <= 5_000;
+      const executableLifetimeMs = (old.qualityVersion === 2 ? old.executableLifetimeMs : 0) + (consecutive ? gap : 0);
+      const everExecutable = (old.qualityVersion === 2 && old.everExecutable) || draft.status === 'EXECUTABLE';
+      const peakPotentialProfitRub = Math.max(old.peakPotentialProfitRub, draft.potentialProfitRub ?? 0);
       const lifecycleStatus = old.lifecycleStatus === 'DISAPPEARED'
         ? 'NEW'
         : materialSignature(old) === materialSignature(draft) ? 'ACTIVE' : 'UPDATED';
-      update.run(draft.status, lifecycleStatus, now, peakEdge, averageEdge, updateCount, maxExecutableStakeRub, executableLifetimeMs, JSON.stringify(draft), old.id);
-      return { ...draft, id: old.id, firstSeen: old.firstSeen, lastSeen: now, peakEdge, averageEdge, updateCount, maxExecutableStakeRub, executableLifetimeMs, lifecycleStatus, reasonDisappeared: null, status: draft.status, lifetimeMs: now - old.firstSeen };
+      update.run(draft.status, lifecycleStatus, now, peakEdge, averageEdge, updateCount, maxExecutableStakeRub, executableLifetimeMs, everExecutable ? 1 : 0, peakPotentialProfitRub, JSON.stringify(draft), old.id);
+      return { ...draft, id: old.id, firstSeen: old.firstSeen, lastSeen: now, peakEdge, averageEdge, updateCount, maxExecutableStakeRub, executableLifetimeMs, everExecutable, peakPotentialProfitRub, lifecycleStatus, reasonDisappeared: null, status: draft.status, lifetimeMs: now - old.firstSeen };
     });
 
     const active = this.database.prepare("SELECT * FROM opportunities WHERE lifecycle_status != 'DISAPPEARED'").all();
@@ -95,21 +157,48 @@ export class Repository {
         continue;
       }
       const reason = 'Market no longer matched or was unavailable.';
-      const executableLifetimeMs = opportunity.executableLifetimeMs + (opportunity.status === 'EXECUTABLE' ? Math.max(0, now - opportunity.lastSeen) : 0);
+      const executableLifetimeMs = opportunity.executableLifetimeMs;
       disappear.run(executableLifetimeMs, reason, JSON.stringify({ ...opportunity, lifecycleStatus: 'DISAPPEARED', executableLifetimeMs, reasonDisappeared: reason }), row.id);
     }
-    return this.listOpportunities();
+    return this.listOpportunities({ includeStale: true });
   }
 
-  listOpportunities({ includeDisappeared = false } = {}) {
-    const sql = includeDisappeared
-      ? 'SELECT * FROM opportunities ORDER BY last_seen DESC'
-      : "SELECT * FROM opportunities WHERE lifecycle_status != 'DISAPPEARED' ORDER BY json_extract(snapshot, '$.executableEdge') DESC, last_seen DESC";
+  listOpportunities({ includeDisappeared = false, includeStale = includeDisappeared } = {}) {
+    const conditions = [];
+    if (!includeDisappeared) conditions.push("lifecycle_status != 'DISAPPEARED'");
+    if (!includeStale) conditions.push("status != 'STALE'");
+    const sql = `SELECT * FROM opportunities${conditions.length ? ` WHERE ${conditions.join(' AND ')}` : ''} ORDER BY json_extract(snapshot, '$.executableEdge') DESC, last_seen DESC`;
     return this.database.prepare(sql).all().map(parseOpportunity);
   }
 
   getOpportunity(id) {
     return parseOpportunity(this.database.prepare('SELECT * FROM opportunities WHERE id = ?').get(id));
+  }
+
+  listOpportunityQuality(limit = 100) {
+    const safeLimit = Math.min(Math.max(Number(limit) || 100, 1), 500);
+    const records = this.database.prepare('SELECT * FROM opportunities ORDER BY last_seen DESC LIMIT ?').all(safeLimit)
+      .map(parseOpportunity)
+      .map((opportunity) => qualityRecord(opportunity));
+    const all = this.database.prepare('SELECT * FROM opportunities').all().map(parseOpportunity).map((opportunity) => qualityRecord(opportunity));
+    const live = all.filter((item) => item.sourceMode === 'live' && item.qualityVersion === 2);
+    const totalLifetime = all.reduce((sum, item) => sum + item.lifetimeMs, 0);
+    return {
+      generatedAt: Date.now(),
+      stats: {
+        observed: all.length,
+        active: all.filter((item) => item.lifecycleStatus !== 'DISAPPEARED').length,
+        disappeared: all.filter((item) => item.lifecycleStatus === 'DISAPPEARED').length,
+        liveObserved: live.length,
+        mockObserved: all.filter((item) => item.sourceMode === 'mock').length,
+        unverifiedObserved: all.length - live.length - all.filter((item) => item.sourceMode === 'mock').length,
+        everExecutable: live.filter((item) => item.everExecutable).length,
+        actionableWindows: live.filter((item) => item.qualityOutcome === 'ACTIONABLE_WINDOW').length,
+        fleeting: live.filter((item) => item.qualityOutcome === 'FLEETING').length,
+        averageLifetimeMs: all.length ? totalLifetime / all.length : 0
+      },
+      records
+    };
   }
 
   createExecution(execution) {
@@ -128,6 +217,10 @@ export class Repository {
     return this.database.prepare('SELECT * FROM executions ORDER BY created_at DESC LIMIT 50').all().map(parseExecution);
   }
 
+  listActiveExecutions() {
+    return this.database.prepare("SELECT * FROM executions WHERE status IN ('READY', 'SUBMITTED', 'PARTIALLY_FILLED', 'POLYMARKET_SUBMITTED', 'POLYMARKET_PENDING', 'POLYMARKET_MATCHED', 'POLYMARKET_UNKNOWN') ORDER BY created_at DESC").all().map(parseExecution);
+  }
+
   updateExecution(id, changes) {
     const current = this.getExecution(id);
     if (!current) return null;
@@ -136,6 +229,47 @@ export class Repository {
       .run(next.updatedAt, next.status, next.actualAmountRub ?? null, next.filledAmountRub ?? 0, next.realizedPnlRub ?? null, next.error ?? null, JSON.stringify(next), id);
     return next;
   }
+}
+
+function qualityRecord(opportunity) {
+  const active = opportunity.lifecycleStatus !== 'DISAPPEARED';
+  const everExecutable = opportunity.everExecutable || opportunity.status === 'EXECUTABLE' || opportunity.executableLifetimeMs > 0;
+  const measuredOutcome = active
+    ? opportunity.status === 'EXECUTABLE' ? 'LIVE_EXECUTABLE' : 'MONITORING'
+    : opportunity.executableLifetimeMs >= 3_000 ? 'ACTIONABLE_WINDOW'
+      : everExecutable ? 'FLEETING' : 'NEVER_EXECUTABLE';
+  const sourceMode = opportunity.sourceMode ?? (/mock/i.test(opportunity.polymarket?.tokenId ?? '') ? 'mock' : 'unknown');
+  const qualityOutcome = sourceMode === 'mock' ? 'DEMO_ONLY' : opportunity.qualityVersion !== 2 || sourceMode !== 'live' ? 'UNVERIFIED_HISTORY' : measuredOutcome;
+  return {
+    id: opportunity.id,
+    homeTeam: opportunity.homeTeam,
+    awayTeam: opportunity.awayTeam,
+    bookmaker: opportunity.bookmaker?.name ?? 'Bookmaker',
+    status: opportunity.status,
+    lifecycleStatus: opportunity.lifecycleStatus,
+    qualityOutcome,
+    sourceMode,
+    qualityVersion: opportunity.qualityVersion ?? 1,
+    everExecutable,
+    firstSeen: opportunity.qualityMeasuredSince ?? opportunity.firstSeen,
+    lastSeen: opportunity.lastSeen,
+    lifetimeMs: Math.max(0, opportunity.lastSeen - (opportunity.qualityMeasuredSince ?? opportunity.firstSeen)),
+    executableLifetimeMs: opportunity.qualityVersion === 2 ? Math.min(opportunity.executableLifetimeMs, opportunity.lifetimeMs) : null,
+    peakEdge: opportunity.measuredPeakEdge ?? opportunity.peakEdge,
+    averageEdge: opportunity.averageEdge,
+    maxExecutableRub: opportunity.maxExecutableStakeRub,
+    estimatedPnlRub: opportunity.measuredPeakProfit ?? opportunity.peakPotentialProfitRub ?? opportunity.potentialProfitRub ?? null,
+    reasonDisappeared: opportunity.reasonDisappeared
+  };
+}
+
+function changedSnapshot(cache, key, value) {
+  const fingerprint = JSON.stringify(value);
+  if (cache.get(key) === fingerprint) return false;
+  cache.delete(key);
+  cache.set(key, fingerprint);
+  if (cache.size > 5_000) cache.delete(cache.keys().next().value);
+  return true;
 }
 
 function datePart(timestamp) {

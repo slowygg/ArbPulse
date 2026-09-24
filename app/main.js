@@ -2,63 +2,174 @@ import { createHash } from 'node:crypto';
 import { createReadStream, existsSync, readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { extname, resolve, sep } from 'node:path';
+import { sendWebSocket, handleWebSocketControls } from './websocket.js';
 
 loadDotEnv();
 
-const [{ settings, publicSettings }, { openDatabase }, { Repository }, { MockBetBoomConnector }, { PolymarketPublicMarketDataConnector, MockPolymarketMarketDataConnector }, { OpportunityDetector }, { ExecutionEngine }] = await Promise.all([
+const [{ settings, publicSettings }, { openDatabase }, { Repository }, { MockPinnacleConnector }, { OddsPapiPinnacleConnector }, { ApiSportBookmakerConnector }, { OddsApiIoConnector }, { PulseScoreMelbetConnector }, { EsportsOddsConnector }, { CompositeBookmakerConnector }, { PolymarketPublicMarketDataConnector, MockPolymarketMarketDataConnector }, { OpportunityDetector }, { ExecutionEngine }, { PolymarketTrader }, { TelegramNotifier }] = await Promise.all([
   import('../config/settings.js'),
   import('../storage/database.js'),
   import('../storage/repositories.js'),
-  import('../connectors/bookmakers/mock_betboom.js'),
+  import('../connectors/bookmakers/mock_pinnacle.js'),
+  import('../connectors/bookmakers/oddspapi_pinnacle.js'),
+  import('../connectors/bookmakers/api_sport.js'),
+  import('../connectors/bookmakers/odds_api_io.js'),
+  import('../connectors/bookmakers/pulsescore_melbet.js'),
+  import('../connectors/bookmakers/esports_odds.js'),
+  import('../connectors/bookmakers/composite.js'),
   import('../connectors/polymarket/market_data.js'),
   import('../opportunities/detector.js'),
-  import('../execution/engine.js')
+  import('../execution/engine.js'),
+  import('../execution/polymarket_trader.js'),
+  import('../notifications/telegram.js')
 ]);
 
 const database = openDatabase();
 const repository = new Repository(database);
-const bookmakerConnector = new MockBetBoomConnector();
+const savedAlertPreferences = repository.getPreference('telegram_alerts');
+if (savedAlertPreferences && typeof savedAlertPreferences === 'object') {
+  if (typeof savedAlertPreferences.enabled === 'boolean') settings.alertsEnabled = savedAlertPreferences.enabled;
+  if (Number.isFinite(Number(savedAlertPreferences.minEdge))) settings.alertMinEdge = Math.max(0, Math.min(0.5, Number(savedAlertPreferences.minEdge)));
+  if (Array.isArray(savedAlertPreferences.bookmakers)) settings.alertBookmakers = savedAlertPreferences.bookmakers;
+  if (Array.isArray(savedAlertPreferences.disciplines)) settings.alertDisciplines = savedAlertPreferences.disciplines;
+}
+const pinnacleConnector = new OddsPapiPinnacleConnector({
+      apiKey: settings.oddsPapiApiKey,
+      sportIds: settings.oddsPapiSportIds,
+      fixtureCacheMs: settings.oddsPapiFixtureCacheMs,
+      quoteCacheMs: settings.oddsPapiQuoteCacheMs,
+      maxMatchedFixtures: settings.oddsPapiMaxMatchedFixtures,
+      maxStakeRub: settings.pinnacleMaxStakeRub
+    });
+const apiSportConnector = new ApiSportBookmakerConnector({
+  apiKey: settings.apiSportApiKey,
+  bookmakers: settings.apiSportBookmakers,
+  cacheMs: settings.apiSportCacheMs,
+  horizonDays: settings.apiSportHorizonDays,
+  maxStakeRub: settings.apiSportMaxStakeRub,
+  webSocketFactory: (url) => new WebSocket(url)
+});
+const oddsApiIoConnector = new OddsApiIoConnector({
+  apiKey: settings.oddsApiIoApiKey,
+  bookmaker: settings.oddsApiIoBookmaker,
+  fixtureCacheMs: settings.oddsApiIoFixtureCacheMs,
+  quoteCacheMs: settings.oddsApiIoQuoteCacheMs,
+  maxStakeRub: settings.oddsApiIoMaxStakeRub,
+  webSocketFactory: (url) => new WebSocket(url)
+});
+const pulseScoreConnector = new PulseScoreMelbetConnector({
+  apiKey: settings.pulseScoreApiKey,
+  cacheMs: settings.pulseScoreCacheMs,
+  maxStakeRub: settings.pulseScoreMaxStakeRub
+});
+const esportsOddsConnector = new EsportsOddsConnector({
+  apiKey: settings.esportsOddsApiKey,
+  cacheMs: settings.esportsOddsCacheMs
+});
+const bookmakerConnector = settings.bookmakerMode === 'mock'
+  ? new MockPinnacleConnector()
+  : settings.bookmakerMode === 'oddspapi'
+    ? pinnacleConnector
+    : settings.bookmakerMode === 'apisport'
+      ? apiSportConnector
+      : settings.bookmakerMode === 'oddsapiio'
+        ? oddsApiIoConnector
+        : settings.bookmakerMode === 'pulsescore'
+          ? pulseScoreConnector
+          : new CompositeBookmakerConnector([pinnacleConnector, apiSportConnector, oddsApiIoConnector, pulseScoreConnector, esportsOddsConnector]);
 const polymarketConnector = settings.polymarketMode === 'live'
   ? new PolymarketPublicMarketDataConnector({ marketLimit: settings.polymarketMarketLimit, webSocketFactory: (url) => new WebSocket(url) })
   : new MockPolymarketMarketDataConnector();
+const polymarketTrader = new PolymarketTrader({
+  privateKey: settings.polymarketPrivateKey,
+  wallet: settings.polymarketWallet,
+  accountType: settings.polymarketAccountType,
+  apiKey: settings.polymarketApiKey,
+  apiSecret: settings.polymarketApiSecret,
+  apiPassphrase: settings.polymarketApiPassphrase
+});
+const notifier = new TelegramNotifier({
+  token: settings.telegramBotToken,
+  chatId: settings.telegramChatId,
+  baseUrl: settings.alertBaseUrl,
+  cooldownMs: settings.alertCooldownMs,
+  alertsEnabled: settings.alertsEnabled,
+  minAlertEdge: settings.alertMinEdge,
+  alertBookmakers: settings.alertBookmakers,
+  alertDisciplines: settings.alertDisciplines,
+  onAlertPreferencesChange: ({ enabled, minEdge, bookmakers, disciplines }) => {
+    settings.alertsEnabled = enabled;
+    settings.alertMinEdge = minEdge;
+    settings.alertBookmakers = bookmakers ?? [];
+    settings.alertDisciplines = disciplines ?? [];
+    repository.setPreference('telegram_alerts', { enabled, minEdge, bookmakers: settings.alertBookmakers, disciplines: settings.alertDisciplines });
+  }
+});
 const detector = new OpportunityDetector({ bookmakerConnector, polymarketConnector, repository, getSettings: () => settings });
-const executionEngine = new ExecutionEngine({ detector, repository, getSettings: () => settings });
+const executionEngine = new ExecutionEngine({ detector, repository, getSettings: () => settings, polymarketTrader });
 const wsClients = new Set();
 const publicDirectory = resolve('web');
 let refreshInFlight = false;
+let lastRefreshStartedAt = 0;
+let lastSuccessfulRefreshAt = 0;
+let lastRefreshDurationMs = null;
+let lastRefreshError = null;
+
+const isPositiveOpportunity = (item) => Number(item?.executableEdge) > 0 && Number(item?.potentialProfitRub) > 0;
+const publicOpportunities = (opportunities) => opportunities.filter(isPositiveOpportunity);
 
 async function refreshAndBroadcast() {
   if (refreshInFlight) return;
   refreshInFlight = true;
+  lastRefreshStartedAt = Date.now();
   try {
     const opportunities = await detector.refresh();
+    void notifier.notifyExecutables(opportunities, Date.now(), { maxQuoteAgeMs: settings.maxQuoteAgeMs });
     executionEngine.advancePaperExecutions();
-    broadcast({ type: 'opportunities', data: { opportunities, stats: getStats(opportunities), generatedAt: Date.now() } });
+    lastSuccessfulRefreshAt = Date.now();
+    lastRefreshError = null;
+    broadcast({ type: 'opportunities', data: { opportunities: publicOpportunities(opportunities), diagnostics: repository.listDiagnostics(50), quality: repository.listOpportunityQuality(100), events: detector.getSourceEvents(), stats: getStats(opportunities), generatedAt: lastSuccessfulRefreshAt } });
     broadcast({ type: 'executions', data: repository.listExecutions() });
   } catch (error) {
+    lastRefreshError = String(error?.message ?? error).slice(0, 500);
     console.error('Live refresh failed:', error);
     broadcast({ type: 'error', data: { message: 'Live refresh failed.' } });
   } finally {
+    lastRefreshDurationMs = Date.now() - lastRefreshStartedAt;
     refreshInFlight = false;
   }
 }
 
+function heartbeatPayload() {
+  return {
+    now: Date.now(),
+    refreshInFlight,
+    lastRefreshStartedAt: lastRefreshStartedAt || null,
+    lastSuccessfulRefreshAt: lastSuccessfulRefreshAt || null,
+    lastRefreshDurationMs,
+    lastRefreshError,
+    services: { bookmaker: bookmakerConnector.getStatus?.(), polymarket: polymarketConnector.getStatus?.(), trading: polymarketTrader.getStatus(), notifications: notifier.getStatus() }
+  };
+}
+
 function getStats(opportunities = detector.list()) {
   const active = opportunities.filter((item) => item.lifecycleStatus !== 'DISAPPEARED');
-  const executable = active.filter((item) => item.status === 'EXECUTABLE');
-  const lifecycle = Object.fromEntries(['NEW', 'ACTIVE', 'UPDATED'].map((status) => [status.toLowerCase(), active.filter((item) => item.lifecycleStatus === status).length]));
+  const positive = active.filter(isPositiveOpportunity);
+  const executable = positive.filter((item) => item.status === 'EXECUTABLE');
+  const lifecycle = Object.fromEntries(['NEW', 'ACTIVE', 'UPDATED'].map((status) => [status.toLowerCase(), positive.filter((item) => item.lifecycleStatus === status).length]));
   return {
-    opportunities: active.length,
+    opportunities: positive.length,
+    hiddenUnprofitable: active.length - positive.length,
     executable: executable.length,
     lifecycle,
-    peakExecutableEdge: active.reduce((peak, item) => Math.max(peak, item.peakEdge ?? 0), 0),
-    averageLifetimeMs: active.length
-      ? active.reduce((total, item) => total + (item.lifetimeMs ?? 0), 0) / active.length
+    peakExecutableEdge: positive.reduce((peak, item) => Math.max(peak, item.peakEdge ?? 0), 0),
+    averageLifetimeMs: positive.length
+      ? positive.reduce((total, item) => total + (item.lifetimeMs ?? 0), 0) / positive.length
       : 0,
-    connected: { bookmaker: true, polymarket: polymarketConnector.getStatus?.().connected ?? false },
-    sources: { bookmaker: 'mock', polymarket: polymarketConnector.getStatus?.().source ?? 'unknown' },
+    connected: { bookmaker: bookmakerConnector.getStatus?.().connected ?? true, polymarket: polymarketConnector.getStatus?.().connected ?? false },
+    sources: { bookmaker: bookmakerConnector.getStatus?.().source ?? 'mock', polymarket: polymarketConnector.getStatus?.().source ?? 'unknown' },
     paperPnlRub: repository.listExecutions()
-      .filter((item) => item.status === 'FILLED')
+      .filter((item) => item.status === 'FILLED' && item.paperMode)
       .reduce((total, item) => total + (item.realizedPnlRub ?? 0), 0)
   };
 }
@@ -70,6 +181,10 @@ const server = createServer(async (request, response) => {
       await handleApi(request, response, url);
       return;
     }
+    if (url.pathname.startsWith('/utils/')) {
+      serveUtils(response, url.pathname);
+      return;
+    }
     serveStatic(response, url.pathname);
   } catch (error) {
     console.error('Request failed:', error);
@@ -77,7 +192,7 @@ const server = createServer(async (request, response) => {
   }
 });
 
-server.on('upgrade', (request, socket) => {
+server.on('upgrade', (request, socket, head) => {
   const url = new URL(request.url, `http://${request.headers.host ?? 'localhost'}`);
   if (url.pathname !== '/ws/opportunities' || request.headers.upgrade?.toLowerCase() !== 'websocket') {
     socket.destroy();
@@ -99,34 +214,43 @@ server.on('upgrade', (request, socket) => {
   wsClients.add(socket);
   socket.on('close', () => wsClients.delete(socket));
   socket.on('error', () => wsClients.delete(socket));
-  socket.on('data', () => {});
-  sendWebSocket(socket, { type: 'opportunities', data: { opportunities: detector.list(), stats: getStats(), generatedAt: Date.now() } });
+  handleWebSocketControls(socket, head);
+  const opportunities = detector.list();
+  sendWebSocket(socket, { type: 'opportunities', data: { opportunities: publicOpportunities(opportunities), diagnostics: repository.listDiagnostics(50), quality: repository.listOpportunityQuality(100), events: detector.getSourceEvents(), stats: getStats(opportunities), generatedAt: lastSuccessfulRefreshAt || null } });
 });
 
 async function handleApi(request, response, url) {
   const { pathname } = url;
   if (request.method === 'GET' && pathname === '/api/health') {
-    json(response, 200, { status: 'ok', mode: settings.paperMode ? 'paper' : 'read-only', services: { bookmaker: 'connected', polymarket: polymarketConnector.getStatus?.() ?? { source: 'unknown', connected: false } }, now: Date.now() });
+    json(response, 200, { status: 'ok', mode: settings.paperMode ? 'paper' : settings.liveTradingEnabled ? 'live' : 'read-only', services: { bookmaker: bookmakerConnector.getStatus?.() ?? { source: 'mock', connected: true }, polymarket: polymarketConnector.getStatus?.() ?? { source: 'unknown', connected: false }, trading: polymarketTrader.getStatus(), notifications: notifier.getStatus() }, runtime: heartbeatPayload(), now: Date.now() });
     return;
   }
   if (request.method === 'GET' && pathname === '/api/settings') return json(response, 200, publicSettings(settings));
   if (request.method === 'PUT' && pathname === '/api/settings') {
     const payload = await readJson(request);
     updateSettings(payload);
-    await refreshAndBroadcast();
+    void refreshAndBroadcast();
     return json(response, 200, publicSettings(settings));
   }
   if (request.method === 'GET' && pathname === '/api/events') {
-    const [bookmaker, polymarket] = await Promise.all([bookmakerConnector.getEvents(), polymarketConnector.getMarkets()]);
-    return json(response, 200, { bookmaker, polymarket });
+    return json(response, 200, detector.getSourceEvents());
   }
   if (request.method === 'GET' && pathname === '/api/markets') return json(response, 200, await polymarketConnector.getMarkets());
   if (request.method === 'GET' && pathname === '/api/quotes') {
     return json(response, 200, detector.list().map((item) => ({ id: item.id, bookmaker: item.bookmaker, polymarket: item.polymarket, quoteAgeMs: item.quoteAgeMs })));
   }
   if (request.method === 'GET' && pathname === '/api/opportunities') {
-    const opportunities = detector.list({ includeDisappeared: url.searchParams.get('includeDisappeared') === 'true' });
-    return json(response, 200, { opportunities, stats: getStats(opportunities) });
+    const opportunities = detector.list({
+      includeDisappeared: url.searchParams.get('includeDisappeared') === 'true',
+      includeStale: url.searchParams.get('includeStale') === 'true'
+    });
+    return json(response, 200, { opportunities: publicOpportunities(opportunities), stats: getStats(opportunities), generatedAt: lastSuccessfulRefreshAt || null });
+  }
+  if (request.method === 'GET' && pathname === '/api/diagnostics') {
+    return json(response, 200, repository.listDiagnostics(url.searchParams.get('limit') ?? 100));
+  }
+  if (request.method === 'GET' && pathname === '/api/quality') {
+    return json(response, 200, repository.listOpportunityQuality(url.searchParams.get('limit') ?? 100));
   }
   const opportunityMatch = pathname.match(/^\/api\/opportunities\/([^/]+)$/);
   if (request.method === 'GET' && opportunityMatch) {
@@ -153,13 +277,18 @@ async function handleApi(request, response, url) {
 }
 
 function updateSettings(payload) {
-  const numericKeys = ['bankRub', 'minExecutableEdge', 'minPotentialProfitRub', 'minExecutableStakeRub', 'maxQuoteAgeMs', 'maxBankPerOpportunityRub', 'maxSingleOrderRub', 'usdcRubRate'];
+  const numericKeys = ['bankRub', 'minExecutableEdge', 'minPotentialProfitRub', 'minExecutableStakeRub', 'maxQuoteAgeMs', 'maxBankPerOpportunityRub', 'maxSingleOrderRub', 'usdcRubRate', 'alertMinEdge'];
   for (const key of numericKeys) {
     if (!(key in payload)) continue;
     const value = Number(payload[key]);
     if (!Number.isFinite(value) || value < 0) throw new Error(`Invalid setting: ${key}`);
+    if (key === 'alertMinEdge' && value > 0.5) throw new Error(`Invalid setting: ${key}`);
     settings[key] = value;
   }
+  if ('alertsEnabled' in payload) settings.alertsEnabled = payload.alertsEnabled === true;
+  if ('alertBookmakers' in payload) settings.alertBookmakers = Array.isArray(payload.alertBookmakers) ? payload.alertBookmakers : String(payload.alertBookmakers).split(',').map(s => s.trim()).filter(Boolean);
+  if ('alertDisciplines' in payload) settings.alertDisciplines = Array.isArray(payload.alertDisciplines) ? payload.alertDisciplines : String(payload.alertDisciplines).split(',').map(s => s.trim()).filter(Boolean);
+  notifier.setAlertPreferences({ enabled: settings.alertsEnabled, minEdge: settings.alertMinEdge, bookmakers: settings.alertBookmakers, disciplines: settings.alertDisciplines });
 }
 
 function readJson(request) {
@@ -195,25 +324,31 @@ function serveStatic(response, rawPath) {
     return;
   }
   const types = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml' };
-  response.writeHead(200, { 'Content-Type': types[extname(file)] ?? 'application/octet-stream', 'X-Content-Type-Options': 'nosniff' });
+  response.writeHead(200, { 'Content-Type': types[extname(file)] ?? 'application/octet-stream', 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'no-cache' });
+  createReadStream(file).pipe(response);
+}
+
+function serveUtils(response, rawPath) {
+  const requestPath = rawPath === '/utils' ? '/utils/index.js' : decodeURIComponent(rawPath);
+  if (!requestPath.startsWith('/utils/')) {
+    response.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+    response.end('Not found');
+    return;
+  }
+  const file = resolve('utils', `.${requestPath.slice(6)}`);
+  const utilsDir = resolve('utils');
+  if (!file.startsWith(`${utilsDir}${sep}`) || !existsSync(file)) {
+    response.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+    response.end('Not found');
+    return;
+  }
+  const types = { '.js': 'text/javascript; charset=utf-8', '.json': 'application/json' };
+  response.writeHead(200, { 'Content-Type': types[extname(file)] ?? 'application/octet-stream', 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'no-cache' });
   createReadStream(file).pipe(response);
 }
 
 function broadcast(payload) {
   for (const socket of wsClients) sendWebSocket(socket, payload);
-}
-
-function sendWebSocket(socket, payload) {
-  if (socket.destroyed) return;
-  const message = Buffer.from(JSON.stringify(payload));
-  let frame;
-  if (message.length < 126) frame = Buffer.concat([Buffer.from([0x81, message.length]), message]);
-  else if (message.length <= 65_535) {
-    const length = Buffer.alloc(2);
-    length.writeUInt16BE(message.length);
-    frame = Buffer.concat([Buffer.from([0x81, 126]), length, message]);
-  } else return;
-  socket.write(frame);
 }
 
 function loadDotEnv() {
@@ -225,6 +360,23 @@ function loadDotEnv() {
   }
 }
 
-await refreshAndBroadcast();
 setInterval(refreshAndBroadcast, 1_000).unref();
+setInterval(() => broadcast({ type: 'heartbeat', data: heartbeatPayload() }), 1_000).unref();
 server.listen(settings.port, () => console.log(`ArbPulse running on http://localhost:${settings.port} (${settings.paperMode ? 'PAPER MODE' : 'READ ONLY'})`));
+notifier.startCommandPolling(() => {
+  const opportunities = publicOpportunities(detector.list()).filter((item) => item.lifecycleStatus !== 'DISAPPEARED');
+  const bookmaker = bookmakerConnector.getStatus?.() ?? {};
+  const polymarket = polymarketConnector.getStatus?.() ?? {};
+  const executable = opportunities.filter((item) => item.status === 'EXECUTABLE').length;
+  return [
+    '📡 ArbPulse status',
+    `Режим: ${settings.paperMode ? 'PAPER' : settings.liveTradingEnabled ? 'LIVE' : 'READ ONLY'}`,
+    `Букмекерские данные: ${bookmaker.connected ? 'online' : 'offline'}${bookmaker.realtime ? ' · realtime' : ''}`,
+    `Polymarket: ${polymarket.connected ? 'online' : 'offline'}${polymarket.realtime ? ' · realtime' : ''}`,
+    `Положительные вилки: ${opportunities.length}`,
+    `Исполнимые сейчас: ${executable}`,
+    `Telegram: ${settings.alertsEnabled ? `включён · edge от ${(settings.alertMinEdge * 100).toFixed(1)}%` : 'на паузе'}`,
+    `Обновлено: ${new Date(lastSuccessfulRefreshAt || Date.now()).toLocaleTimeString('ru-RU')}`
+  ].join('\n');
+});
+refreshAndBroadcast();

@@ -8,6 +8,7 @@
     <link rel="stylesheet" href="/style.css" />
     <link rel="stylesheet" href="/lifecycle.css" />
     <link rel="stylesheet" href="/responsive.css" />
+    <link rel="stylesheet" href="/notifications.css" />
   </head>
   <body>
     <div class="app-shell">
@@ -16,7 +17,8 @@
         <nav aria-label="Навигация">
           <a class="nav-link active" href="#top"><span>▦</span> Dashboard</a>
           <a class="nav-link" href="#opportunities"><span>◉</span> Live Opportunities</a>
-          <a class="nav-link" href="#opportunities"><span>⌘</span> Events</a>
+          <a class="nav-link" href="#diagnostics"><span>⌘</span> Diagnostics</a>
+          <a class="nav-link" href="#quality"><span>✓</span> Quality</a>
           <a class="nav-link" href="#opportunities"><span>◇</span> Markets</a>
           <a class="nav-link" href="#connections"><span>↗</span> Bookmakers</a>
           <a class="nav-link" href="#history"><span>↻</span> Execution</a>
@@ -24,15 +26,15 @@
           <button class="nav-link button-link" id="open-settings"><span>⚙</span> Settings</button>
         </nav>
         <div class="sidebar-bottom">
-          <div class="mode-label"><span class="pulse"></span> PAPER MODE</div>
-          <p>Только симуляция.<br />Реальные ордера отключены.</p>
+          <div class="mode-label" id="mode-label"><span class="pulse"></span> PAPER MODE</div>
+          <p id="mode-description">Только симуляция.<br />Реальные ордера отключены.</p>
         </div>
       </aside>
 
       <main id="top">
         <header class="topbar">
           <div class="live-status"><span class="pulse"></span><b>LIVE</b><span id="connection-label">Подключение…</span></div>
-          <div class="topbar-meta"><span>Обновлено <b id="updated-at">—</b></span><button id="refresh-button" class="icon-button" title="Обновить">↻</button></div>
+          <div class="topbar-meta"><span>Сейчас <b id="clock-at">—</b></span><span>Данные <b id="updated-at">—</b></span><button id="notification-button" class="icon-button" title="Включить уведомления">♢</button><button id="refresh-button" class="icon-button" title="Обновить">↻</button></div>
         </header>
 
         <section class="content">
@@ -42,20 +44,35 @@
               <h1>LIVE <span>ARBITRAGE</span></h1>
               <p class="subtitle">Исполнимые возможности после проверки стакана, лимитов и свежести котировок.</p>
             </div>
-            <div class="risk-note"><span>⊘</span><div><b>Paper mode включён</b><small>EXECUTE моделирует частичное и полное исполнение.</small></div></div>
+            <div class="risk-note"><span>⊘</span><div><b id="risk-title">Paper mode включён</b><small id="risk-description">EXECUTE моделирует частичное и полное исполнение.</small></div></div>
           </div>
 
           <section class="metrics" aria-label="Основные показатели">
             <article class="metric"><span>БАНК</span><strong id="bank-value">—</strong><small>RUB-equivalent</small></article>
             <article class="metric"><span>OPPORTUNITIES</span><strong id="opportunity-count">—</strong><small>активных сопоставлений</small></article>
             <article class="metric metric-highlight"><span>EXECUTABLE</span><strong id="executable-count">—</strong><small>готовы к preflight</small></article>
-            <article class="metric"><span>PAPER P&amp;L</span><strong id="paper-pnl">—</strong><small>только заполненные планы</small></article>
+            <article class="metric"><span>PAPER P&amp;L</span><strong id="paper-pnl">—</strong><small>симуляция, не реальная прибыль</small></article>
           </section>
 
           <section class="connection-row" id="connections">
-            <div><span class="source-dot"></span><b>BetBoom</b><small>Mock connector · quotes + limits</small></div>
-            <div><span class="source-dot"></span><b>Polymarket</b><small>Gamma + CLOB WebSocket · read-only</small></div>
+            <div><span class="source-dot" id="bookmaker-dot"></span><b id="bookmaker-name">Bookmakers</b><small id="bookmaker-status">Проверяем источники…</small></div>
+            <div><span class="source-dot" id="polymarket-dot"></span><b>Polymarket</b><small id="polymarket-status">Проверяем Gamma + CLOB…</small></div>
             <div><span class="latency-dot"></span><b id="latency-value">LATENCY —</b><small>source → processing</small></div>
+          </section>
+
+          <section class="live-readiness" id="live-readiness" aria-label="Готовность к live-работе">
+            <div class="readiness-head">
+              <div><p class="eyebrow">LIVE CONTROL CENTER</p><h2>Готовность системы</h2></div>
+              <div class="readiness-score"><strong id="readiness-score">—</strong><small>готово</small></div>
+            </div>
+            <div class="readiness-layout">
+              <div class="readiness-checks" id="readiness-checks"><div class="readiness-placeholder">Проверяем контур…</div></div>
+              <div class="source-statuses" id="source-statuses"><div class="readiness-placeholder">Загружаем источники…</div></div>
+            </div>
+            <div class="account-connection">
+              <div><span class="account-icon">↗</span><div><b>Букмекерская нога</b><small id="bookmaker-account-note">Проверяем способ исполнения…</small></div></div>
+              <button class="secondary-button" id="readiness-settings" type="button">НАСТРОЙКИ</button>
+            </div>
           </section>
 
           <section class="toolbar" aria-label="Фильтры возможностей">
@@ -67,9 +84,19 @@
 
           <section id="opportunities" class="opportunity-grid" aria-live="polite"></section>
 
+          <section class="history-section" id="diagnostics">
+            <div class="section-heading"><div><p class="eyebrow">MATCHING PIPELINE</p><h2>Opportunity diagnostics</h2></div><span class="subtle">Почему общие события не стали карточками</span></div>
+            <div class="history-table-wrap"><table class="diagnostics-table"><thead><tr><th>Проверено</th><th>Букмекер</th><th>Матч</th><th>Статус</th><th>Причина</th><th>Проверок</th></tr></thead><tbody id="diagnostics-body"><tr><td colspan="6" class="empty-state">Общие события пока не проверялись.</td></tr></tbody></table></div>
+          </section>
+
           <section class="history-section" id="history">
-            <div class="section-heading"><div><p class="eyebrow">PAPER EXECUTION</p><h2>Execution history</h2></div><span class="subtle">Фактический P&amp;L появляется только после FILLED</span></div>
+            <div class="section-heading"><div><p class="eyebrow">PAPER EXECUTION</p><h2>Execution history</h2></div><span class="subtle">PAPER P&amp;L моделируется после FILLED; расчёт матча не проверяется</span></div>
             <div class="history-table-wrap"><table><thead><tr><th>ID</th><th>Opportunity</th><th>Status</th><th>План</th><th>Заполнено</th><th>Realized P&amp;L</th></tr></thead><tbody id="history-body"><tr><td colspan="6" class="empty-state">Исполнений пока нет.</td></tr></tbody></table></div>
+          </section>
+
+          <section class="history-section" id="quality">
+            <div class="section-heading"><div><p class="eyebrow">PAPER VALIDATION</p><h2>Opportunity quality</h2></div><span class="subtle" id="quality-summary">Собираем историю возможностей…</span></div>
+            <div class="history-table-wrap"><table><thead><tr><th>Матч</th><th>Букмекер</th><th>Итог</th><th>Lifetime</th><th>Executable</th><th>Peak edge</th><th>Расчётный P&amp;L</th><th>Причина завершения</th></tr></thead><tbody id="quality-body"><tr><td colspan="8" class="empty-state">История пока пуста.</td></tr></tbody></table></div>
           </section>
         </section>
       </main>
@@ -90,12 +117,24 @@
       <form id="settings-form">
         <label>Банк, ₽<input required min="1" name="bankRub" type="number" step="100" /></label>
         <label>Мин. executable edge, %<input required min="0" name="minExecutableEdge" type="number" step="0.1" /></label>
+        <label class="settings-checkbox" style="display:flex;align-items:center;gap:10px"><input name="alertsEnabled" type="checkbox" style="width:18px;height:18px;padding:0;accent-color:#38ddc1" /> Telegram-уведомления включены</label>
+        <label>Мин. edge для Telegram, %<input required min="0" max="50" name="alertMinEdge" type="number" step="0.5" /></label>
         <label>Мин. profit, ₽<input required min="0" name="minPotentialProfitRub" type="number" step="50" /></label>
         <label>Мин. executable stake, ₽<input required min="0" name="minExecutableStakeRub" type="number" step="100" /></label>
         <label>Макс. возраст котировки, ms<input required min="0" name="maxQuoteAgeMs" type="number" step="100" /></label>
         <label>Макс. на возможность, ₽<input required min="1" name="maxBankPerOpportunityRub" type="number" step="100" /></label>
+
+        <fieldset class="filter-section">
+          <legend>Фильтр букмекеров <span class="filter-hint">(пусто = все)</span></legend>
+          <div class="filter-chips" id="bookmaker-chips"></div>
+        </fieldset>
+
+        <fieldset class="filter-section">
+          <legend>Фильтр дисциплин <span class="filter-hint">(пусто = все)</span></legend>
+          <div class="filter-chips" id="discipline-chips"></div>
+        </fieldset>
         <label>Курс USDC/RUB<input required min="1" name="usdcRubRate" type="number" step="0.1" /></label>
-        <p class="settings-warning">Реальное размещение ордеров в этом прототипе недоступно. Секреты не запрашиваются и не сохраняются.</p>
+        <p class="settings-warning" id="trading-warning">Реальные ордера выключены. Настройка аккаунта выполняется только через локальный `.env`; секреты не передаются в браузер.</p>
         <button class="execute-button" type="submit">СОХРАНИТЬ</button>
       </form>
     </aside>

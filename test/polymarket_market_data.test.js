@@ -48,7 +48,7 @@ test('public connector caches discovered markets and fetches their CLOB books', 
   const fetchJson = async (url) => {
     calls.push(url);
     if (url.includes('/markets?')) return [{ id: '1', question: 'Will Alpha win?', slug: 'alpha-beta-2026-09-23', conditionId: '0x1', outcomes: '["Alpha","Beta"]', clobTokenIds: '["yes","no"]', sportsMarketType: 'moneyline', gameStartTime: '2026-09-23T18:00:00.000Z', sports: { sport: 'esports', league: 'CS2', homeTeam: 'Alpha', awayTeam: 'Beta' } }];
-    return { market: '0x1', asset_id: 'yes', timestamp: '1779200000000', asks: [{ price: '0.31', size: '50' }] };
+    return { market: '0x1', asset_id: new URL(url).searchParams.get('token_id'), timestamp: '1779200000000', asks: [{ price: '0.31', size: '50' }] };
   };
   const connector = new PolymarketPublicMarketDataConnector({ fetchJson, marketLimit: 1, webSocketFactory: null });
   const books = await connector.getOrderBooks();
@@ -72,7 +72,7 @@ test('public connector limits concurrent CLOB book requests', async () => {
     peakInFlight = Math.max(peakInFlight, inFlight);
     await new Promise((resolve) => setTimeout(resolve, 5));
     inFlight -= 1;
-    return { asks: [{ price: '0.4', size: '20' }] };
+    return { asset_id: new URL(url).searchParams.get('token_id'), asks: [{ price: '0.4', size: '20' }] };
   };
   const connector = new PolymarketPublicMarketDataConnector({ fetchJson, marketLimit: 2, bookConcurrency: 2, webSocketFactory: null });
   await connector.getOrderBooks();
@@ -94,4 +94,21 @@ test('public connector retries empty cached books instead of dropping the market
   assert.equal((await connector.getOrderBooks()).length, 0);
   assert.equal((await connector.getOrderBooks()).length, 2);
   assert.equal(bookCalls, 4);
+});
+
+test('public connector fetches books only for bookmaker-matched markets', async () => {
+  const bookTokens = [];
+  const fetchJson = async (url) => {
+    if (url.includes('/markets?')) return [
+      { id: '1', conditionId: '0x1', outcomes: '["Alpha","Beta"]', clobTokenIds: '["a","b"]', sportsMarketType: 'moneyline', gameStartTime: '2026-09-23T18:00:00.000Z', sports: { sport: 'esports', league: 'CS2', homeTeam: 'Alpha', awayTeam: 'Beta' } },
+      { id: '2', conditionId: '0x2', outcomes: '["Gamma","Delta"]', clobTokenIds: '["c","d"]', sportsMarketType: 'moneyline', gameStartTime: '2026-09-23T19:00:00.000Z', sports: { sport: 'esports', league: 'CS2', homeTeam: 'Gamma', awayTeam: 'Delta' } }
+    ];
+    const tokenId = new URL(url).searchParams.get('token_id');
+    bookTokens.push(tokenId);
+    return { asset_id: tokenId, asks: [{ price: '0.4', size: '20' }] };
+  };
+  const connector = new PolymarketPublicMarketDataConnector({ fetchJson, webSocketFactory: null });
+  const books = await connector.getOrderBooks({ events: [{ sport: 'esports', league: 'CS2', homeTeam: 'Alpha', awayTeam: 'Beta', startsAt: '2026-09-23T18:00:00.000Z' }] });
+  assert.deepEqual(bookTokens.sort(), ['a', 'b']);
+  assert.equal(books.length, 2);
 });

@@ -20,6 +20,7 @@ export function calculateArbitrage(input) {
     usdcRubRate,
     polymarketFeeRate = 0,
     minExecutableEdge = 0,
+    maxExecutableEdge = Number.POSITIVE_INFINITY,
     minPotentialProfitRub = 0,
     minExecutableStakeRub = 0,
     now = Date.now(),
@@ -83,18 +84,23 @@ export function calculateArbitrage(input) {
   const receiveToProcessMs = Math.max(0, processedTimestamp - receivedTimestamp);
   const latencyMs = sourceToReceiveMs + receiveToProcessMs;
   const stale = quoteAgeMs > maxQuoteAgeMs;
+  const suspicious = executableEdge > maxExecutableEdge;
   const meetsThresholds = executableEdge >= minExecutableEdge
     && potentialProfitRub >= minPotentialProfitRub
     && deployedRub >= minExecutableStakeRub;
-  const executable = !stale && meetsThresholds;
+  const executable = !stale && !suspicious && meetsThresholds;
 
   return {
-    state: executable ? 'EXECUTABLE' : stale ? 'STALE' : 'VERIFIED',
-    reason: stale ? 'Quote age exceeds the configured limit.' : meetsThresholds ? null : 'Below edge or profit threshold.',
+    state: stale ? 'STALE' : suspicious ? 'SUSPICIOUS' : executable ? 'EXECUTABLE' : 'VERIFIED',
+    reason: stale
+      ? 'Quote age exceeds the configured limit.'
+      : suspicious ? 'Edge exceeds the safety ceiling and requires independent source verification.'
+        : meetsThresholds ? null : 'Below edge or profit threshold.',
     theoreticalEdge,
     executableEdge,
     bestAsk,
     vwap: order.vwap,
+    maxConsumedPrice: order.levelsUsed.at(-1)?.price ?? order.vwap,
     slippage: order.vwap - bestAsk,
     availableLiquidityUsdc: asks.reduce((total, level) => total + level.price * level.shares, 0),
     bookmakerStakeRub,

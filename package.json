@@ -7,9 +7,21 @@
   "scripts": {
     "start": "node app/main.js",
     "dev": "node --watch app/main.js",
+    "autostart:install": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/install-autostart.ps1",
+    "autostart:remove": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/uninstall-autostart.ps1",
+    "check:polymarket": "node scripts/check-polymarket-connection.mjs",
+    "check:telegram": "node scripts/check-telegram.mjs",
+    "preview:telegram": "node scripts/send-telegram-preview.mjs",
+    "check:runtime": "node scripts/check-runtime.mjs",
+    "configure:odds-sources": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/configure-odds-sources.ps1",
     "test": "node --test"
   },
   "engines": {
-    "node": ">=22.5.0"
+    "node": ">=24.0.0"
+  },
+  "dependencies": {
+    "@polymarket/client": "^0.10.0",
+    "sharp": "^0.35.4",
+    "viem": "^2.56.8"
   }
 }
