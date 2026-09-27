@@ -89,9 +89,9 @@ test('settings API: updateSettings handles alertBookmakers and alertDisciplines 
   assert.deepEqual(testSettings.alertDisciplines, ['cs2']);
 
   // Test comma-separated string input (fallback)
-  updateSettings({ alertBookmakers: 'BetBoom, Pinnacle', alertDisciplines: 'dota2, lol' });
-  assert.deepEqual(testSettings.alertBookmakers, ['BetBoom', 'Pinnacle']);
-  assert.deepEqual(testSettings.alertDisciplines, ['dota2', 'lol']);
+  updateSettings({ alertBookmakers: 'BetBoom, PARI', alertDisciplines: 'dota2, cs2' });
+  assert.deepEqual(testSettings.alertBookmakers, ['BetBoom', 'PARI']);
+  assert.deepEqual(testSettings.alertDisciplines, ['dota2', 'cs2']);
 
   // Test empty
   updateSettings({ alertBookmakers: '', alertDisciplines: '' });
@@ -122,11 +122,11 @@ test('publicSettings includes alertBookmakers and alertDisciplines', () => {
     alertMinEdge: testSettings.alertMinEdge,
     alertBookmakers: testSettings.alertBookmakers,
     alertDisciplines: testSettings.alertDisciplines,
-    knownBookmakers: ['BetBoom', 'MelBet', 'Pinnacle', 'PARI', 'Marathon', 'EO Market Consensus'],
-    knownDisciplines: ['cs2', 'dota2', 'lol', 'valorant'],
+    knownBookmakers: ['BetBoom', 'MelBet', 'PARI', 'Marathon'],
+    knownDisciplines: ['cs2', 'dota2'],
     usdcRubRate: testSettings.usdcRubRate,
     polymarketMode: testSettings.polymarketMode,
-    bookmakerMode: testSettings.bookmakerMode
+    bookmakerProvider: 'api-sport'
   };
 
   assert.deepEqual(publicS.alertBookmakers, ['BetBoom']);
@@ -143,7 +143,7 @@ test('integration: full persistence cycle Web -> DB -> restart -> Telegram', asy
   const savedPrefs = {
     enabled: true,
     minEdge: 0.025,
-    bookmakers: ['BetBoom', 'Pinnacle'],
+    bookmakers: ['BetBoom', 'PARI'],
     disciplines: ['cs2', 'dota2']
   };
   repository.setPreference('telegram_alerts', savedPrefs);
@@ -158,7 +158,7 @@ test('integration: full persistence cycle Web -> DB -> restart -> Telegram', asy
     if (Array.isArray(loadedPrefs.disciplines)) settings.alertDisciplines = loadedPrefs.disciplines;
   }
 
-  assert.deepEqual(settings.alertBookmakers, ['BetBoom', 'Pinnacle']);
+  assert.deepEqual(settings.alertBookmakers, ['BetBoom', 'PARI']);
   assert.deepEqual(settings.alertDisciplines, ['cs2', 'dota2']);
   assert.equal(settings.alertMinEdge, 0.025);
 
@@ -173,7 +173,7 @@ test('integration: full persistence cycle Web -> DB -> restart -> Telegram', asy
     alertDisciplines: settings.alertDisciplines
   });
 
-  assert.deepEqual(notifier.alertBookmakers, ['BetBoom', 'Pinnacle']);
+  assert.deepEqual(notifier.alertBookmakers, ['BetBoom', 'PARI']);
   assert.deepEqual(notifier.alertDisciplines, ['cs2', 'dota2']);
   assert.equal(notifier.minAlertEdge, 0.025);
   assert.equal(notifier.alertsEnabled, true);

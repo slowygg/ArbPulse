@@ -14,11 +14,6 @@ const choiceSetting = (name, allowed, fallback) => {
   return allowed.includes(value) ? value : fallback;
 };
 
-const numberListSetting = (name, fallback) => {
-  const values = String(process.env[name] ?? '').split(',').map((value) => value.trim()).filter(Boolean).map(Number).filter(Number.isFinite);
-  return values.length ? values : fallback;
-};
-
 const stringListSetting = (name, fallback) => {
   const values = String(process.env[name] ?? '').split(',').map((value) => value.trim()).filter(Boolean);
   return values.length ? values : fallback;
@@ -59,28 +54,11 @@ export const settings = {
   autoExecution: booleanSetting('ARBPULSE_AUTO_EXECUTION', false),
   polymarketMode: choiceSetting('ARBPULSE_POLYMARKET_MODE', ['live', 'mock'], 'live'),
   polymarketMarketLimit: numberSetting('ARBPULSE_POLYMARKET_MARKET_LIMIT', 100),
-  bookmakerMode: choiceSetting('ARBPULSE_BOOKMAKER_MODE', ['multi', 'oddspapi', 'apisport', 'oddsapiio', 'pulsescore', 'mock'], 'multi'),
-  oddsPapiApiKey: process.env.ODDSPAPI_API_KEY ?? '',
-  oddsPapiSportIds: numberListSetting('ARBPULSE_ODDSPAPI_SPORT_IDS', [16, 17, 18]),
-  oddsPapiFixtureCacheMs: numberSetting('ARBPULSE_ODDSPAPI_FIXTURE_CACHE_MS', 300_000),
-  oddsPapiQuoteCacheMs: numberSetting('ARBPULSE_ODDSPAPI_QUOTE_CACHE_MS', 10_000),
-  oddsPapiMaxMatchedFixtures: numberSetting('ARBPULSE_ODDSPAPI_MAX_MATCHED_FIXTURES', 12),
-  pinnacleMaxStakeRub: numberSetting('ARBPULSE_PINNACLE_MAX_STAKE_RUB', 10_000),
   apiSportApiKey: process.env.API_SPORT_API_KEY ?? '',
   apiSportBookmakers: stringListSettingLower('ARBPULSE_API_SPORT_BOOKMAKERS', ['betboom', 'melbet', 'pari', 'marathon']),
   apiSportCacheMs: numberSetting('ARBPULSE_API_SPORT_CACHE_MS', 7_200_000),
   apiSportHorizonDays: numberSetting('ARBPULSE_API_SPORT_HORIZON_DAYS', 3),
   apiSportMaxStakeRub: numberSetting('ARBPULSE_API_SPORT_MAX_STAKE_RUB', 10_000),
-  oddsApiIoApiKey: process.env.ODDS_API_IO_KEY ?? '',
-  oddsApiIoBookmaker: process.env.ARBPULSE_ODDS_API_IO_BOOKMAKER ?? 'MelBet',
-  oddsApiIoFixtureCacheMs: numberSetting('ARBPULSE_ODDS_API_IO_FIXTURE_CACHE_MS', 60_000),
-  oddsApiIoQuoteCacheMs: numberSetting('ARBPULSE_ODDS_API_IO_QUOTE_CACHE_MS', 10_000),
-  oddsApiIoMaxStakeRub: numberSetting('ARBPULSE_ODDS_API_IO_MAX_STAKE_RUB', 10_000),
-  pulseScoreApiKey: process.env.PULSESCORE_API_KEY ?? '',
-  pulseScoreCacheMs: numberSetting('ARBPULSE_PULSESCORE_CACHE_MS', 7_200_000),
-  pulseScoreMaxStakeRub: numberSetting('ARBPULSE_PULSESCORE_MAX_STAKE_RUB', 10_000),
-  esportsOddsApiKey: process.env.ESPORTS_ODDS_API_KEY ?? '',
-  esportsOddsCacheMs: numberSetting('ARBPULSE_ESPORTS_ODDS_CACHE_MS', 60_000),
   telegramBotToken: process.env.TELEGRAM_BOT_TOKEN ?? '',
   telegramChatId: process.env.TELEGRAM_CHAT_ID ?? '',
   alertBaseUrl: process.env.ARBPULSE_ALERT_BASE_URL ?? 'http://localhost:8787',
@@ -112,9 +90,9 @@ export const publicSettings = (current) => ({
   alertMinEdge: current.alertMinEdge,
   alertBookmakers: current.alertBookmakers,
   alertDisciplines: current.alertDisciplines,
-  knownBookmakers: ['BetBoom', 'MelBet', 'Pinnacle', 'PARI', 'Marathon', 'EO Market Consensus'],
-  knownDisciplines: ['cs2', 'dota2', 'lol', 'valorant'],
+  knownBookmakers: ['BetBoom', 'MelBet', 'PARI', 'Marathon'],
+  knownDisciplines: ['cs2', 'dota2'],
   usdcRubRate: current.usdcRubRate,
   polymarketMode: current.polymarketMode,
-  bookmakerMode: current.bookmakerMode
+  bookmakerProvider: 'api-sport'
 });

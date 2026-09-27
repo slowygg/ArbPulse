@@ -10,13 +10,13 @@ test('detector revalidation forces only the selected sources and preserves unrel
   const repository = new Repository(database);
   const now = Date.now();
   const event = { sport: 'esports', league: 'CS2', homeTeam: 'Alpha', awayTeam: 'Beta', startsAt: new Date(now + 3_600_000).toISOString(), market: 'winner', timestamp: now, receivedTimestamp: now, processedTimestamp: now };
-  const quote = { ...event, id: 'quote', outcome: 'Alpha', bookmakerName: 'Pinnacle', bookmakerSlug: 'pinnacle', sourceName: 'OddsPapi', sportId: 17, odds: 2, maxStakeRub: 10_000, stakeStepRub: 10, url: 'https://pinnacle.example/event' };
+  const quote = { ...event, id: 'quote', outcome: 'Alpha', bookmakerName: 'BetBoom', bookmakerSlug: 'betboom', sourceName: 'API-Sport', odds: 2, maxStakeRub: 10_000, stakeStepRub: 10, url: 'https://betboom.ru/' };
   const book = { ...event, id: 'market', outcome: 'Beta', tokenId: 'beta', source: 'polymarket-live', asks: [{ price: 0.41, shares: 1_000 }] };
   const calls = [];
   let block = false;
   let paperMode = true;
   const detector = new OpportunityDetector({ repository, getSettings: () => ({ ...defaults, paperMode }),
-    bookmakerConnector: { name: 'Pinnacle', getEvents: async () => [{ ...event, id: 'fixture', bookmakers: ['Pinnacle'] }], getQuotes: async (options) => { calls.push(['quotes', options]); if (block) throw new Error('quota'); return [quote]; } },
+    bookmakerConnector: { name: 'API-Sport', getEvents: async () => [{ ...event, id: 'fixture', bookmakers: ['BetBoom'] }], getQuotes: async (options) => { calls.push(['quotes', options]); if (block) throw new Error('quota'); return [quote]; } },
     polymarketConnector: { getMarkets: async () => [book], getOrderBooks: async (options) => { calls.push(['books', options]); return [book]; } }
   });
   const [opportunity] = await detector.refresh();
@@ -27,7 +27,7 @@ test('detector revalidation forces only the selected sources and preserves unrel
   assert.equal(fresh.id, opportunity.id);
   assert.equal(fresh.status, 'EXECUTABLE');
   assert.ok(calls.every(([, options]) => options.force && options.events.length === 1));
-  assert.equal(calls.find(([method]) => method === 'quotes')[1].sourceName, 'OddsPapi');
+  assert.equal(calls.find(([method]) => method === 'quotes')[1].sourceName, 'API-Sport');
   assert.deepEqual(calls.find(([method]) => method === 'books')[1].tokenIds, ['beta']);
   assert.equal(repository.getOpportunity(opportunity.id).updateCount, updatedBefore);
   paperMode = false;
@@ -43,12 +43,12 @@ test('detector revalidation forces only the selected sources and preserves unrel
 test('independent bookmaker verification compares the same outcome across distinct feeds', () => {
   const event = { sport: 'esports', league: 'CS2', homeTeam: 'Alpha', awayTeam: 'Beta', startsAt: '2030-01-01T12:00:00Z', market: 'winner', outcome: 'Alpha' };
   const target = { ...event, sourceName: 'API-Sport', bookmakerName: 'MelBet', odds: 2 };
-  const closePeer = { ...event, sourceName: 'OddsPapi', bookmakerName: 'Pinnacle', odds: 1.9 };
+  const closePeer = { ...event, sourceName: 'IndependentVerifier', bookmakerName: 'PARI', odds: 1.9 };
   const sameFeed = { ...event, sourceName: 'API-Sport', bookmakerName: 'BetBoom', odds: 2.01 };
 
   const verified = assessBookmakerQuote(target, [target, closePeer, sameFeed], 0.08);
   assert.equal(verified.verified, true);
-  assert.equal(verified.reference.sourceName, 'OddsPapi');
+  assert.equal(verified.reference.sourceName, 'IndependentVerifier');
   assert.equal(verified.sourceCount, 2);
 
   assert.equal(assessBookmakerQuote(target, [target, { ...closePeer, odds: 1.2 }], 0.08).verified, false);
@@ -97,21 +97,21 @@ test('positional team mapping is reconciled per event only when the complete pri
   );
 });
 
-test('explicit mapping-only feed resolves P1/P2 labels without validating the stale price', () => {
+test('a generic explicit mapping-only feed resolves P1/P2 labels without validating its stale price', () => {
   const base = { sport: 'esports', league: 'CS2', startsAt: '2030-01-01T12:00:00Z', market: 'winner', bookmakerName: 'MelBet' };
   const positional = [
     { ...base, id: 'api:k27:match-winner:melbet:w1', sourceName: 'API-Sport', homeTeam: 'CYBERSHOKE', awayTeam: 'K27', outcome: 'CYBERSHOKE', odds: 1.55, providerOutcomeRole: 'w1', requiresIndependentOrientation: true },
     { ...base, id: 'api:k27:match-winner:melbet:w2', sourceName: 'API-Sport', homeTeam: 'CYBERSHOKE', awayTeam: 'K27', outcome: 'K27', odds: 2.3, providerOutcomeRole: 'w2', requiresIndependentOrientation: true }
   ];
   const exact = [
-    { ...base, id: 'pulse:home', sourceName: 'PulseScore', homeTeam: 'K27', awayTeam: 'CYBERSHOKE', outcome: 'K27', odds: 1.4, providerOutcomeRole: 'home', explicitOutcomeLabels: true, mappingOnly: true, referenceOnly: true },
-    { ...base, id: 'pulse:away', sourceName: 'PulseScore', homeTeam: 'K27', awayTeam: 'CYBERSHOKE', outcome: 'CYBERSHOKE', odds: 2.7, providerOutcomeRole: 'away', explicitOutcomeLabels: true, mappingOnly: true, referenceOnly: true }
+    { ...base, id: 'mapping:home', sourceName: 'IndependentMapping', homeTeam: 'K27', awayTeam: 'CYBERSHOKE', outcome: 'K27', odds: 1.4, providerOutcomeRole: 'home', explicitOutcomeLabels: true, mappingOnly: true, referenceOnly: true },
+    { ...base, id: 'mapping:away', sourceName: 'IndependentMapping', homeTeam: 'K27', awayTeam: 'CYBERSHOKE', outcome: 'CYBERSHOKE', odds: 2.7, providerOutcomeRole: 'away', explicitOutcomeLabels: true, mappingOnly: true, referenceOnly: true }
   ];
   const corrected = reconcilePositionalOutcomeMappings([...positional, ...exact], []);
   assert.deepEqual(corrected.slice(0, 2).map((quote) => [quote.outcome, quote.homeTeam, quote.awayTeam]), [
     ['K27', 'K27', 'CYBERSHOKE'],
     ['CYBERSHOKE', 'K27', 'CYBERSHOKE']
   ]);
-  assert.ok(corrected.slice(0, 2).every((quote) => quote.mappingVerification === 'explicit:PulseScore' && !quote.requiresIndependentOrientation));
+  assert.ok(corrected.slice(0, 2).every((quote) => quote.mappingVerification === 'explicit:IndependentMapping' && !quote.requiresIndependentOrientation));
   assert.equal(assessBookmakerQuote(corrected[0], corrected, 0.08).verified, false);
 });

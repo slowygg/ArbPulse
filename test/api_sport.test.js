@@ -91,13 +91,13 @@ test('API-Sport accepts CS2 and Dota 2 but rejects games outside the current sco
   assert.deepEqual(mapApiSportWinnerQuotes(mapWinner, { bookmakers: ['betboom'] }), []);
 });
 
-test('API-Sport independently maps four esports books but never Pinnacle', () => {
+test('API-Sport independently maps only the supported esports bookmakers', () => {
   const fixture = structuredClone(match);
   fixture.oddsBk.pari = structuredClone(fixture.oddsBk.betboom);
   fixture.oddsBk.marathon = structuredClone(fixture.oddsBk.melbet);
   const quotes = mapApiSportWinnerQuotes(fixture);
   assert.deepEqual([...new Set(quotes.map((quote) => quote.bookmakerSlug))], ['betboom', 'melbet', 'pari', 'marathon']);
-  const connector = new ApiSportBookmakerConnector({ apiKey: 'test', bookmakers: ['pinnacle', 'pari'] });
+  const connector = new ApiSportBookmakerConnector({ apiKey: 'test', bookmakers: ['unsupported', 'pari'] });
   assert.deepEqual(connector.getStatus().bookmakers, ['PARI']);
 });
 

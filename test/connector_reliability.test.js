@@ -1,8 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { RequestGate, retryAfterMs } from '../connectors/request_gate.js';
-import { OddsPapiPinnacleConnector } from '../connectors/bookmakers/oddspapi_pinnacle.js';
-import { CompositeBookmakerConnector } from '../connectors/bookmakers/composite.js';
+import { ApiSportBookmakerConnector } from '../connectors/bookmakers/api_sport.js';
 import { PolymarketPublicMarketDataConnector, applyMarketStreamEvent } from '../connectors/polymarket/market_data.js';
 
 const market = { id: '1', conditionId: 'condition', outcomes: ['Alpha', 'Beta'], clobTokenIds: ['a', 'b'], sportsMarketType: 'moneyline', gameStartTime: '2030-01-01T18:00:00Z', sports: { sport: 'esports', league: 'CS2', homeTeam: 'Alpha', awayTeam: 'Beta' } };
@@ -25,7 +24,7 @@ test('explicit empty target lists never fetch every market or bookmaker quote', 
   const { connector, calls } = pmHarness();
   assert.deepEqual(await connector.getOrderBooks({ events: [] }), []);
   assert.equal(calls.length, 0);
-  const bookmaker = new OddsPapiPinnacleConnector({ apiKey: 'test', fetchJson: () => assert.fail('no request expected') });
+  const bookmaker = new ApiSportBookmakerConnector({ apiKey: 'test', fetchJson: () => assert.fail('no request expected') });
   assert.deepEqual(await bookmaker.getQuotes({ events: [] }), []);
 });
 
@@ -105,51 +104,4 @@ test('provider gate serializes calls and honors Retry-After without request stor
   assert.equal(gate.blocked, false);
   assert.equal(retryAfterMs('30', now), 30_000);
   assert.equal(retryAfterMs(new Date(200_000).toUTCString(), 100_000), 100_000);
-});
-
-test('OddsPapi quota exhaustion stops all sports and subsequent scan retries', async () => {
-  let calls = 0;
-  const connector = new OddsPapiPinnacleConnector({ apiKey: 'test', requestGapMs: 0, fetchJson: async () => { calls += 1; throw new Error('Request limit exceeded'); } });
-  await assert.rejects(connector.getEvents(), /limit/);
-  await connector.getEvents();
-  await connector.getQuotes();
-  assert.equal(calls, 1);
-  assert.equal(connector.getStatus().retryPaused, true);
-  assert.ok(connector.getStatus().nextRetryAt > Date.now() + 50 * 60_000);
-});
-
-test('composite forced revalidation selects the source and propagates its failure', async () => {
-  let unrelatedCalls = 0;
-  const composite = new CompositeBookmakerConnector([
-    { name: 'Pinnacle', getStatus: () => ({ source: 'oddspapi-rest' }), getQuotes: async () => { throw new Error('quota'); } },
-    { name: 'BetBoom', getStatus: () => ({ source: 'api-sport-rest' }), getQuotes: async () => { unrelatedCalls += 1; return []; } }
-  ]);
-  await assert.rejects(composite.getQuotes({ sourceName: 'OddsPapi', force: true }), /quota/);
-  assert.equal(unrelatedCalls, 0);
-  assert.deepEqual(await composite.getQuotes({ sourceName: 'OddsPapi' }), []);
-});
-
-test('composite reports fetched and executable quote capabilities per provider', async () => {
-  const connector = {
-    name: 'MelBet',
-    getStatus: () => ({ source: 'pulsescore-rest', connected: true }),
-    getQuotes: async () => [
-      { id: 'reference', referenceOnly: true },
-      { id: 'mapping', mappingOnly: true },
-      { id: 'actionable' }
-    ]
-  };
-  const composite = new CompositeBookmakerConnector([connector]);
-
-  await composite.getQuotes({});
-  const status = composite.getStatus();
-
-  assert.equal(status.quotesFetched, 3);
-  assert.equal(status.referenceQuoteCount, 1);
-  assert.equal(status.mappingOnlyQuoteCount, 1);
-  assert.equal(status.actionableQuoteCount, 1);
-  assert.equal(status.sources[0].quotesFetched, 3);
-  assert.equal(status.sources[0].referenceQuoteCount, 1);
-  assert.equal(status.sources[0].mappingOnlyQuoteCount, 1);
-  assert.equal(status.sources[0].actionableQuoteCount, 1);
 });

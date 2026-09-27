@@ -7,32 +7,24 @@
 export const KNOWN_BOOKMAKERS = [
   'BetBoom',
   'MelBet',
-  'Pinnacle',
   'PARI',
-  'Marathon',
-  'EO Market Consensus'
+  'Marathon'
 ];
 
 // Canonical source names as they appear in opportunity.bookmaker.sourceName
 export const KNOWN_SOURCE_NAMES = [
-  'API-Sport',
-  'OddsPapi',
-  'Odds-API.io',
-  'PulseScore',
-  'EsportsOdds'
+  'API-Sport'
 ];
 
 // Canonical disciplines inferred by the project's normalization
 export const KNOWN_DISCIPLINES = [
   'cs2',
-  'dota2',
-  'lol',
-  'valorant'
+  'dota2'
 ];
 
 /**
  * Normalize a bookmaker identifier for comparison.
- * Handles both display names (BetBoom, MelBet, Pinnacle) and source names (API-Sport, OddsPapi).
+ * Handles API-Sport bookmaker display names and the canonical source name.
  */
 export function normalizeBookmakerId(value) {
   if (!value) return '';
@@ -65,24 +57,13 @@ export function inferDiscipline(opportunity) {
 
   if (['cs2', 'dota2'].includes(opportunity.discipline)) return opportunity.discipline;
 
-  // 1. Explicit sourceName mapping (most reliable)
-  const sourceName = opportunity.bookmaker?.sourceName ?? opportunity.sourceName;
-  if (sourceName === 'EsportsOdds') return 'cs2';
-  if (sourceName === 'OddsPapi') {
-    const sportId = opportunity.sportId ?? opportunity.bookmaker?.sportId;
-    return ({ 16: 'dota2', 17: 'cs2', 18: 'lol' })[Number(sportId)] ?? null;
-  }
-
-  // 2. Fallback: infer from sport/league text (same regex as event_matcher.js)
+  // Fallback for legacy persisted opportunities that predate explicit discipline metadata.
   const description = `${opportunity.sport ?? ''} ${opportunity.league ?? ''} ${opportunity.slug ?? ''}`
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, ' ');
 
   if (/\b(cs2|csgo|counter strike)\b/.test(description)) return 'cs2';
   if (/\b(dota2|dota 2)\b/.test(description)) return 'dota2';
-  if (/\b(lol|league of legends)\b/.test(description)) return 'lol';
-  if (/\b(valorant|val)\b/.test(description)) return 'valorant';
-
   return null;
 }
 
@@ -113,9 +94,7 @@ export function matchesAlertFilters(opportunity, { bookmakers = [], disciplines 
 export function getDisciplineLabel(code) {
   const labels = {
     cs2: 'CS2',
-    dota2: 'Dota 2',
-    lol: 'League of Legends',
-    valorant: 'Valorant'
+    dota2: 'Dota 2'
   };
   return labels[code] ?? code;
 }

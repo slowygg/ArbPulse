@@ -35,8 +35,8 @@ test('filter logic: bookmaker match by sourceName', () => {
 
 test('filter logic: non-matching bookmaker returns false', () => {
   const opp = makeOpportunity({ bookmaker: { name: 'BetBoom', sourceName: 'API-Sport', outcome: 'Team A', odds: 2, url: '' } });
-  assert.ok(!matchesBookmakerFilter(opp, ['Pinnacle']));
-  assert.ok(!matchesBookmakerFilter(opp, ['OddsPapi']));
+  assert.ok(!matchesBookmakerFilter(opp, ['PARI']));
+  assert.ok(!matchesBookmakerFilter(opp, ['MelBet']));
 });
 
 test('filter logic: empty bookmakers array allows all', () => {
@@ -56,49 +56,6 @@ test('filter logic: Dota 2 discipline uses explicit API-Sport metadata', () => {
   assert.equal(inferDiscipline(opp), 'dota2');
   assert.ok(matchesDisciplineFilter(opp, ['dota2']));
   assert.ok(!matchesDisciplineFilter(opp, ['cs2']));
-});
-
-test('filter logic: CS2 discipline inference from sourceName EsportsOdds', () => {
-  const opp = makeOpportunity({ bookmaker: { name: 'EO Market Consensus', sourceName: 'EsportsOdds', outcome: 'Team A', odds: 2, url: '' } });
-  assert.equal(inferDiscipline(opp), 'cs2');
-  assert.ok(matchesDisciplineFilter(opp, ['cs2']));
-});
-
-test('filter logic: Dota 2 discipline inference from OddsPapi sportId 16', () => {
-  const opp = makeOpportunity({
-    bookmaker: { name: 'Pinnacle', sourceName: 'OddsPapi', outcome: 'Team A', odds: 2, url: '' },
-    sportId: 16
-  });
-  assert.equal(inferDiscipline(opp), 'dota2');
-  assert.ok(matchesDisciplineFilter(opp, ['dota2']));
-});
-
-test('filter logic: CS2 discipline inference from OddsPapi sportId 17', () => {
-  const opp = makeOpportunity({
-    bookmaker: { name: 'Pinnacle', sourceName: 'OddsPapi', outcome: 'Team A', odds: 2, url: '' },
-    sportId: 17
-  });
-  assert.equal(inferDiscipline(opp), 'cs2');
-  assert.ok(matchesDisciplineFilter(opp, ['cs2']));
-});
-
-test('filter logic: LoL discipline inference from OddsPapi sportId 18', () => {
-  const opp = makeOpportunity({
-    bookmaker: { name: 'Pinnacle', sourceName: 'OddsPapi', outcome: 'Team A', odds: 2, url: '' },
-    sportId: 18
-  });
-  assert.equal(inferDiscipline(opp), 'lol');
-  assert.ok(matchesDisciplineFilter(opp, ['lol']));
-});
-
-test('filter logic: Valorant discipline inference from league text', () => {
-  const opp = makeOpportunity({
-    sport: 'esports',
-    league: 'Valorant Champions Tour',
-    bookmaker: { name: 'SomeBookie', sourceName: 'Unknown', outcome: 'Team A', odds: 2, url: '' }
-  });
-  assert.equal(inferDiscipline(opp), 'valorant');
-  assert.ok(matchesDisciplineFilter(opp, ['valorant']));
 });
 
 test('filter logic: unknown discipline returns null and fails filter', () => {
@@ -122,7 +79,7 @@ test('filter logic: combined filters - both must match', () => {
     bookmaker: { name: 'BetBoom', sourceName: 'API-Sport', outcome: 'Team A', odds: 2, url: '' }
   });
   assert.ok(matchesAlertFilters(opp, { bookmakers: ['BetBoom'], disciplines: ['cs2'] }));
-  assert.ok(!matchesAlertFilters(opp, { bookmakers: ['Pinnacle'], disciplines: ['cs2'] }));
+  assert.ok(!matchesAlertFilters(opp, { bookmakers: ['PARI'], disciplines: ['cs2'] }));
   assert.ok(!matchesAlertFilters(opp, { bookmakers: ['BetBoom'], disciplines: ['dota2'] }));
 });
 
@@ -136,14 +93,9 @@ test('filter logic: combined filters - empty allows all', () => {
 });
 
 test('filter logic: known bookmakers list includes expected values', () => {
-  assert.ok(KNOWN_BOOKMAKERS.includes('BetBoom'));
-  assert.ok(KNOWN_BOOKMAKERS.includes('MelBet'));
-  assert.ok(KNOWN_BOOKMAKERS.includes('Pinnacle'));
+  assert.deepEqual(KNOWN_BOOKMAKERS, ['BetBoom', 'MelBet', 'PARI', 'Marathon']);
 });
 
 test('filter logic: known disciplines list includes expected values', () => {
-  assert.ok(KNOWN_DISCIPLINES.includes('cs2'));
-  assert.ok(KNOWN_DISCIPLINES.includes('dota2'));
-  assert.ok(KNOWN_DISCIPLINES.includes('lol'));
-  assert.ok(KNOWN_DISCIPLINES.includes('valorant'));
+  assert.deepEqual(KNOWN_DISCIPLINES, ['cs2', 'dota2']);
 });

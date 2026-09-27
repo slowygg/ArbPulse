@@ -4,7 +4,7 @@ import { buildPreflightReport } from '../execution/engine.js';
 
 const execution = {
   paperMode: true, expiresAt: Date.parse('2030-01-01T00:00:00Z'), plannedAmountRub: 7_200,
-  bookmaker: { name: 'Pinnacle', outcome: 'Alpha', odds: 2.1, stakeRub: 4_000 },
+  bookmaker: { name: 'BetBoom', outcome: 'Alpha', odds: 2.1, stakeRub: 4_000 },
   polymarket: { outcome: 'Bravo', tokenId: 'token-bravo', maxPrice: 0.4, stakeUsdc: 40 }
 };
 
@@ -13,7 +13,7 @@ const opportunity = {
   deployedRub: 7_200, bookmakerStakeRub: 4_000, polymarketCostUsdc: 40, polymarketCostRub: 3_200, polymarketShares: 95,
   startsAt: '2026-09-23T21:00:00.000Z',
   observedTimestamps: { bookmaker: Date.parse('2026-09-23T20:59:29.500Z'), polymarket: Date.parse('2026-09-23T20:59:29.500Z') },
-  bookmaker: { name: 'Pinnacle', outcome: 'Alpha', odds: 1.8, url: 'https://pinnacle.example/event' },
+  bookmaker: { name: 'BetBoom', outcome: 'Alpha', odds: 1.8, url: 'https://betboom.ru/' },
   polymarket: { outcome: 'Bravo', tokenId: 'token-bravo' },
   maxConsumedPrice: 0.43,
   executableEdge: 0.04,

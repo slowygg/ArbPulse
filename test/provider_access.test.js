@@ -1,8 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  ODDSCORP_PROBE_CONTRACT,
-  parseBookmakerDiscoveryResponse,
   probeApiSportAccess,
   redactProviderSecrets
 } from '../diagnostics/provider_access.js';
@@ -125,20 +123,4 @@ test('provider redaction removes explicit secrets and credential query parameter
   assert.equal(redacted.includes(secret), false);
   assert.match(redacted, /token=%5Bredacted%5D|token=\[redacted\]/);
   assert.match(redacted, /Authorization=\[redacted\]/i);
-});
-
-test('future ODDSCORP contract discovers bookmaker IDs from a mocked response', () => {
-  const bookmakers = parseBookmakerDiscoveryResponse({
-    data: [
-      { id: 'dynamic-a', name: 'Dynamic A' },
-      { bookmaker_id: 'dynamic-b', title: 'Dynamic B' }
-    ]
-  });
-  assert.equal(ODDSCORP_PROBE_CONTRACT.bookmakersPath, '/bookmakers');
-  assert.equal(ODDSCORP_PROBE_CONTRACT.eventsPath, '/events');
-  assert.equal(ODDSCORP_PROBE_CONTRACT.bookmakerIdSource, '/bookmakers');
-  assert.deepEqual(bookmakers, [
-    { id: 'dynamic-a', name: 'Dynamic A' },
-    { id: 'dynamic-b', name: 'Dynamic B' }
-  ]);
 });

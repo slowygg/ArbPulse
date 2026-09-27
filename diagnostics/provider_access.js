@@ -5,13 +5,6 @@ const API_SPORT_PATH = '/v2/esports/matches';
 const CREDENTIAL_QUERY_NAMES = 'api[_-]?key|access[_-]?token|token|secret|key';
 const CREDENTIAL_FIELD_NAMES = `authorization|x-secret|${CREDENTIAL_QUERY_NAMES}`;
 
-export const ODDSCORP_PROBE_CONTRACT = Object.freeze({
-  bookmakersPath: '/bookmakers',
-  eventsPath: '/events',
-  checks: Object.freeze(['bookmakers', 'events', 'markets', 'websocket']),
-  bookmakerIdSource: '/bookmakers'
-});
-
 const emptyDetails = () => ({
   fixtureCount: 0,
   oddsAvailableCount: 0,
@@ -193,21 +186,4 @@ export async function probeApiSportAccess({
     result.lastError = redactProviderSecrets(error?.message ?? error ?? 'Provider request failed.', [apiKey]).slice(0, 500);
     return complete();
   }
-}
-
-/** Parses discovery only; no ODDSCORP endpoint is contacted or attached to production. */
-export function parseBookmakerDiscoveryResponse(payload) {
-  const rows = Array.isArray(payload) ? payload : payload?.bookmakers ?? payload?.data;
-  if (!Array.isArray(rows)) return [];
-  const discovered = new Map();
-  for (const row of rows) {
-    const id = row?.id ?? row?.bookmakerId ?? row?.bookmaker_id ?? row?.key;
-    if (id === undefined || id === null || String(id).trim() === '') continue;
-    const normalizedId = String(id);
-    if (!discovered.has(normalizedId)) discovered.set(normalizedId, {
-      id: normalizedId,
-      name: String(row?.name ?? row?.title ?? row?.label ?? normalizedId)
-    });
-  }
-  return [...discovered.values()];
 }

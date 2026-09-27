@@ -17,20 +17,16 @@ export function matchEvents(bookmakerEvent, polymarketEvent) {
 
 function esportsDiscipline(event) {
   if (['cs2', 'dota2'].includes(event?.discipline)) return event.discipline;
-  const sourceName = event.sourceName ?? event.bookmaker?.sourceName;
-  if (sourceName === 'EsportsOdds') return 'cs2';
-  if (sourceName === 'OddsPapi') return ({ 16: 'dota2', 17: 'cs2', 18: 'lol' })[event.sportId] ?? null;
   const description = `${event.sport ?? ''} ${event.league ?? ''} ${event.slug ?? ''}`.toLowerCase().replace(/[^a-z0-9]+/g, ' ');
   if (/\b(cs2|csgo|counter strike)\b/.test(description)) return 'cs2';
   if (/\b(dota2|dota 2)\b/.test(description)) return 'dota2';
-  if (/\b(lol|league of legends)\b/.test(description)) return 'lol';
   return null;
 }
 
 function normalizeSport(value, league) {
   const sport = String(value ?? '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
   const competition = `${sport} ${String(league ?? '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim()}`;
-  return sport.includes('esport') || /\b(cs2|counter strike|dota 2|lol|league of legends)\b/.test(competition)
+  return sport.includes('esport') || /\b(cs2|counter strike|dota 2)\b/.test(competition)
     ? 'esports'
     : sport;
 }

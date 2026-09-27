@@ -168,8 +168,8 @@ function providerModels() {
   const sources = Array.isArray(bookmaker.sources) ? bookmaker.sources : (bookmaker.source ? [bookmaker] : []);
   const models = sources.map((source) => {
     const name = sourceName(source);
-    const reference = source.referenceOnly === true || /pulsescore/i.test(source.source ?? '');
-    const limited = /pinnwire/i.test(source.source ?? '') || source.mappingOnly === true;
+    const reference = source.referenceOnly === true;
+    const limited = source.mappingOnly === true;
     const connected = source.connected === true;
     const tone = connected ? reference ? 'reference' : limited ? 'limited' : 'online' : source.nextRetryAt > Date.now() ? 'degraded' : 'offline';
     const quotes = source.actionableQuoteCount ?? source.quoteCount ?? source.quotesFetched;
@@ -389,7 +389,7 @@ function normalizePhase(value, startsAt) { const normalized = String(value ?? ''
 function guaranteedRoi(item) { const direct = Number(item.executableGuaranteedRoiPct); return Number.isFinite(direct) ? direct : Number(item.executableEdge) * 100; }
 function guaranteedProfit(item) { const direct = Number(item.executableGuaranteedProfit ?? item.potentialProfitRub); return Number.isFinite(direct) ? direct : -Infinity; }
 function serviceConnected(service, sourcePattern) { return (service.sources ?? [service]).some((source) => source.connected && String(source.source ?? '').includes(sourcePattern)); }
-function sourceName(source) { return ({ 'api-sport-rest': 'API-Sport', 'api-sport-websocket': 'API-Sport', 'oddspapi-rest': 'OddsPapi', 'odds-api-io-rest': 'Odds-API.io', 'odds-api-io-websocket': 'Odds-API.io', 'pulsescore-rest': 'PulseScore', 'esports-odds-rest': 'EsportsOdds', 'pinnwire-rest': 'PinnWire' })[source.source] ?? source.bookmaker ?? source.source ?? 'Bookmaker'; }
+function sourceName(source) { return ({ 'api-sport-rest': 'API-Sport', 'api-sport-websocket': 'API-Sport' })[source.source] ?? source.bookmaker ?? source.source ?? 'API-Sport'; }
 function cleanProviderError(value) { return String(value ?? '').replace(/https?:\/\/\S+/gi, '[redacted-url]').replace(/[?&](token|key|api_key)=[^&\s]+/gi, '$1=[redacted]').slice(0, 120); }
 function funnelLabel(key) { return ({ bookmakerEventsFetched: 'Bookmaker events fetched', bookmakerQuotesFetched: 'Bookmaker quotes fetched', bookmakerQuoteCandidates: 'Quote candidates', bookmakerQuotesFresh: 'Fresh candidate quotes', bookmakerQuotesStale: 'Stale candidate quotes', polymarketEventsFetched: 'Polymarket events fetched', eventCandidatePairs: 'Comparison attempts', eventsMatched: 'Events matched', marketCandidates: 'Market candidates', marketsMatched: 'Markets matched', positiveOpportunities: 'Positive opportunities', executableOpportunities: 'Executable opportunities', telegramEligible: 'Telegram eligible' })[key] ?? key.replace(/([A-Z])/g, ' $1').toLowerCase(); }
 function numberOrDash(value) { return Number.isFinite(Number(value)) ? decimal.format(Number(value)) : '—'; }

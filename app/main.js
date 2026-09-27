@@ -6,17 +6,11 @@ import { sendWebSocket, handleWebSocketControls } from './websocket.js';
 
 loadDotEnv();
 
-const [{ settings, publicSettings }, { openDatabase }, { Repository }, { MockPinnacleConnector }, { OddsPapiPinnacleConnector }, { ApiSportBookmakerConnector }, { OddsApiIoConnector }, { PulseScoreMelbetConnector }, { EsportsOddsConnector }, { CompositeBookmakerConnector }, { PolymarketPublicMarketDataConnector, MockPolymarketMarketDataConnector }, { OpportunityDetector }, { ExecutionEngine }, { PolymarketTrader }, { TelegramNotifier }] = await Promise.all([
+const [{ settings, publicSettings }, { openDatabase }, { Repository }, { ApiSportBookmakerConnector }, { PolymarketPublicMarketDataConnector, MockPolymarketMarketDataConnector }, { OpportunityDetector }, { ExecutionEngine }, { PolymarketTrader }, { TelegramNotifier }] = await Promise.all([
   import('../config/settings.js'),
   import('../storage/database.js'),
   import('../storage/repositories.js'),
-  import('../connectors/bookmakers/mock_pinnacle.js'),
-  import('../connectors/bookmakers/oddspapi_pinnacle.js'),
   import('../connectors/bookmakers/api_sport.js'),
-  import('../connectors/bookmakers/odds_api_io.js'),
-  import('../connectors/bookmakers/pulsescore_melbet.js'),
-  import('../connectors/bookmakers/esports_odds.js'),
-  import('../connectors/bookmakers/composite.js'),
   import('../connectors/polymarket/market_data.js'),
   import('../opportunities/detector.js'),
   import('../execution/engine.js'),
@@ -33,14 +27,6 @@ if (savedAlertPreferences && typeof savedAlertPreferences === 'object') {
   if (Array.isArray(savedAlertPreferences.bookmakers)) settings.alertBookmakers = savedAlertPreferences.bookmakers;
   if (Array.isArray(savedAlertPreferences.disciplines)) settings.alertDisciplines = savedAlertPreferences.disciplines;
 }
-const pinnacleConnector = new OddsPapiPinnacleConnector({
-      apiKey: settings.oddsPapiApiKey,
-      sportIds: settings.oddsPapiSportIds,
-      fixtureCacheMs: settings.oddsPapiFixtureCacheMs,
-      quoteCacheMs: settings.oddsPapiQuoteCacheMs,
-      maxMatchedFixtures: settings.oddsPapiMaxMatchedFixtures,
-      maxStakeRub: settings.pinnacleMaxStakeRub
-    });
 const apiSportConnector = new ApiSportBookmakerConnector({
   apiKey: settings.apiSportApiKey,
   bookmakers: settings.apiSportBookmakers,
@@ -49,34 +35,7 @@ const apiSportConnector = new ApiSportBookmakerConnector({
   maxStakeRub: settings.apiSportMaxStakeRub,
   webSocketFactory: (url) => new WebSocket(url)
 });
-const oddsApiIoConnector = new OddsApiIoConnector({
-  apiKey: settings.oddsApiIoApiKey,
-  bookmaker: settings.oddsApiIoBookmaker,
-  fixtureCacheMs: settings.oddsApiIoFixtureCacheMs,
-  quoteCacheMs: settings.oddsApiIoQuoteCacheMs,
-  maxStakeRub: settings.oddsApiIoMaxStakeRub,
-  webSocketFactory: (url) => new WebSocket(url)
-});
-const pulseScoreConnector = new PulseScoreMelbetConnector({
-  apiKey: settings.pulseScoreApiKey,
-  cacheMs: settings.pulseScoreCacheMs,
-  maxStakeRub: settings.pulseScoreMaxStakeRub
-});
-const esportsOddsConnector = new EsportsOddsConnector({
-  apiKey: settings.esportsOddsApiKey,
-  cacheMs: settings.esportsOddsCacheMs
-});
-const bookmakerConnector = settings.bookmakerMode === 'mock'
-  ? new MockPinnacleConnector()
-  : settings.bookmakerMode === 'oddspapi'
-    ? pinnacleConnector
-    : settings.bookmakerMode === 'apisport'
-      ? apiSportConnector
-      : settings.bookmakerMode === 'oddsapiio'
-        ? oddsApiIoConnector
-        : settings.bookmakerMode === 'pulsescore'
-          ? pulseScoreConnector
-          : new CompositeBookmakerConnector([pinnacleConnector, apiSportConnector, oddsApiIoConnector, pulseScoreConnector, esportsOddsConnector]);
+const bookmakerConnector = apiSportConnector;
 const polymarketConnector = settings.polymarketMode === 'live'
   ? new PolymarketPublicMarketDataConnector({ marketLimit: settings.polymarketMarketLimit, webSocketFactory: (url) => new WebSocket(url) })
   : new MockPolymarketMarketDataConnector();

@@ -8,10 +8,10 @@ test('live confirmation revalidates and submits only the Polymarket leg', async 
   const database = openDatabase(':memory:');
   const repository = new Repository(database);
   const [opportunity] = repository.syncOpportunities([{
-    matchKey: 'pinnacle|fixture|token|MATCH_WINNER', eventId: 'fixture', marketId: 'token', status: 'EXECUTABLE',
+    matchKey: 'api-sport|fixture|token|MATCH_WINNER', eventId: 'fixture', marketId: 'token', status: 'EXECUTABLE',
     startsAt: '2030-01-01T00:00:00.000Z', sourceMode: 'live',
     observedTimestamps: { bookmaker: Date.now(), polymarket: Date.now() },
-    bookmaker: { name: 'Pinnacle', outcome: 'Alpha', odds: 1.9, url: 'https://pinnacle.example/event', verification: { status: 'VERIFIED', verified: true } },
+    bookmaker: { name: 'BetBoom', outcome: 'Alpha', odds: 1.9, url: 'https://betboom.ru/', verification: { status: 'VERIFIED', verified: true } },
     bookmakerStakeRub: 4_000,
     polymarket: { outcome: 'Bravo', tokenId: 'token-1' },
     polymarketShares: 95, polymarketCostUsdc: 40, polymarketCostRub: 3_200,

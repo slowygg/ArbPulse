@@ -24,7 +24,7 @@ test('Telegram: filtered bookmaker does not send notification', async () => {
   const requests = [];
   const notifier = new TelegramNotifier({
     token: 'token', chatId: '42', cooldownMs: 60_000, minAlertEdge: 0.01,
-    alertBookmakers: ['Pinnacle'], // Only Pinnacle allowed
+    alertBookmakers: ['PARI'], // Only PARI allowed
     cardRenderer: async () => Buffer.from('png'),
     fetchImpl: async (url, options) => {
       requests.push({ url: String(url), body: options?.body ? JSON.parse(options.body) : null });
@@ -143,11 +143,11 @@ test('Telegram: empty filters allow all bookmakers and disciplines', async () =>
   let sent = await notifier.notifyExecutables([opp], 1_000_000);
   assert.deepEqual(sent, [opp.id]);
 
-  // Test with Pinnacle (Dota 2 via OddsPapi sportId 16)
+  // Test with PARI (Dota 2 from API-Sport metadata)
   requests.length = 0;
   opp = makeOpportunity({
-    sportId: 16,
-    bookmaker: { name: 'Pinnacle', sourceName: 'OddsPapi', outcome: 'Team A', odds: 2, url: '' }
+    discipline: 'dota2',
+    bookmaker: { name: 'PARI', sourceName: 'API-Sport', outcome: 'Team A', odds: 2, url: '' }
   });
   sent = await notifier.notifyExecutables([opp], 1_000_000);
   assert.deepEqual(sent, [opp.id]);

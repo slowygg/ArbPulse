@@ -18,7 +18,7 @@ test('Telegram notifier sends an executable opportunity once per cooldown', asyn
     id: 'ARB-1', status: 'EXECUTABLE', homeTeam: 'Alpha', awayTeam: 'Bravo',
     observedTimestamps: { bookmaker: 999_900, polymarket: 999_900 },
     executableEdge: 0.031, potentialProfitRub: 420,
-    bookmaker: { name: 'Pinnacle', outcome: 'Alpha', odds: 1.9, url: 'https://pinnacle.example/event' },
+    bookmaker: { name: 'BetBoom', outcome: 'Alpha', odds: 1.9, url: 'https://betboom.ru/' },
     polymarket: { outcome: 'Bravo' }
   };
 
