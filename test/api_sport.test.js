@@ -51,6 +51,8 @@ test('API-Sport maps a Counter-Strike event into the neutral event schema', () =
     awayTeam: 'Rush',
     startsAt: '2026-09-23T18:00:00.000Z',
     status: 'notstarted',
+    providerRawStatus: 'notstarted',
+    phase: 'prematch',
     sourceName: 'API-Sport'
   });
 });
@@ -142,10 +144,30 @@ test('API-Sport never guesses a winner outcome from array position', () => {
   );
 });
 
-test('API-Sport excludes in-play quotes from the pre-match arbitrage feed', () => {
+test('API-Sport maps supported live quotes with an explicit live phase', () => {
   const live = structuredClone(match);
   live.status = 'inprogress';
-  assert.deepEqual(mapApiSportWinnerQuotes(live), []);
+  const quotes = mapApiSportWinnerQuotes(live);
+  assert.equal(quotes.length, 4);
+  assert.ok(quotes.every((quote) => quote.phase === 'live' && quote.providerRawStatus === 'inprogress'));
+});
+
+test('API-Sport fails closed for terminal and unknown statuses', () => {
+  for (const status of ['finished', 'cancelled', 'deleted', 'abandoned', 'unknown']) {
+    const fixture = structuredClone(match);
+    fixture.status = status;
+    assert.equal(mapApiSportEvent(fixture), null);
+    assert.deepEqual(mapApiSportWinnerQuotes(fixture), []);
+  }
+});
+
+test('API-Sport preserves stable event identity across prematch and live phases', () => {
+  const prematch = mapApiSportEvent(match);
+  const live = mapApiSportEvent({ ...match, status: 'inprogress' });
+  assert.equal(prematch.id, live.id);
+  assert.equal(prematch.providerEventId, live.providerEventId);
+  assert.equal(prematch.phase, 'prematch');
+  assert.equal(live.phase, 'live');
 });
 
 test('API-Sport stream replaces a complete bookmaker board instead of retaining removed prices', () => {

@@ -35,6 +35,12 @@ const nextUtcQuotaProbe = (now) => {
   const date = new Date(now);
   return Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate() + 1, 0, 5);
 };
+const apiSportPhase = (status) => {
+  const normalized = String(status ?? '').toLowerCase().replace(/[^a-z0-9]+/g, '');
+  if (['notstarted', 'pending', 'scheduled', 'upcoming'].includes(normalized)) return 'prematch';
+  if (['inprogress', 'live'].includes(normalized)) return 'live';
+  return null;
+};
 const apiSportDiscipline = (match) => {
   const description = [
     match?.category?.name,
@@ -98,7 +104,9 @@ async function defaultFetchJson(url, apiKey) {
 
 export function mapApiSportEvent(match) {
   const discipline = apiSportDiscipline(match);
-  if (!match?.id || !discipline || !match.homeTeam?.name || !match.awayTeam?.name) return null;
+  const providerRawStatus = match?.status ?? null;
+  const phase = apiSportPhase(providerRawStatus);
+  if (!match?.id || !discipline || !phase || !match.homeTeam?.name || !match.awayTeam?.name) return null;
   const startsAt = isoDate(match.startTimestamp ?? match.dateEvent);
   if (!startsAt) return null;
   return {
@@ -110,7 +118,9 @@ export function mapApiSportEvent(match) {
     homeTeam: match.homeTeam.name,
     awayTeam: match.awayTeam.name,
     startsAt,
-    status: match.status ?? 'unknown',
+    status: providerRawStatus,
+    providerRawStatus,
+    phase,
     sourceName: 'API-Sport'
   };
 }
@@ -163,9 +173,12 @@ function wholeMatchMarket(candidate) {
   return !candidate?.hasArgument && keys.includes('w1') && keys.includes('w2');
 }
 
-function isUpcomingPreMatch(match, now = Date.now()) {
-  const startsAt = Date.parse(mapApiSportEvent(match)?.startsAt ?? '');
-  return match?.status === 'notstarted' && Number.isFinite(startsAt) && startsAt > now;
+function isActiveMatch(match, now = Date.now()) {
+  const event = mapApiSportEvent(match);
+  if (!event) return false;
+  if (event.phase === 'live') return true;
+  const startsAt = Date.parse(event.startsAt);
+  return event.phase === 'prematch' && Number.isFinite(startsAt) && startsAt > now;
 }
 
 /** Maps API-Sport's two-way result market into one neutral quote per team and bookmaker. */
@@ -176,7 +189,7 @@ export function mapApiSportWinnerQuotes(match, {
   observedAt = Date.now()
 } = {}) {
   const event = mapApiSportEvent(match);
-  if (!event || match.status !== 'notstarted') return [];
+  if (!event) return [];
   const quotes = [];
   for (const bookmakerSlug of bookmakers) {
     const board = match.oddsBk?.[bookmakerSlug];
@@ -321,9 +334,9 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
   async getEvents({ events } = {}) {
     if (events?.length === 0) return [];
     const matches = await this.refreshDates(this.datesForEvents(events));
-    const upcoming = matches.filter((match) => isUpcomingPreMatch(match));
-    this.ensureRealtime(upcoming);
-    return upcoming.map((match) => this.freshestMatch(match)).map((match) => mapApiSportDiagnosticEvent(match, this.bookmakers)).filter(Boolean);
+    const active = matches.filter((match) => isActiveMatch(match));
+    this.ensureRealtime(active);
+    return active.map((match) => this.freshestMatch(match)).map((match) => mapApiSportDiagnosticEvent(match, this.bookmakers)).filter(Boolean);
   }
 
   async getQuotes({ events, force = false, bookmakerName } = {}) {
@@ -332,14 +345,14 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
     if (!bookmakers.length) return [];
     const matches = await this.refreshDates(this.datesForEvents(events), { force });
     if (this.streamNeedsResync) return [];
-    const upcoming = matches.filter((match) => isUpcomingPreMatch(match));
-    this.ensureRealtime(upcoming);
+    const active = matches.filter((match) => isActiveMatch(match));
+    this.ensureRealtime(active);
     const targets = events
-      ? upcoming.filter((match) => {
+      ? active.filter((match) => {
           const event = mapApiSportEvent(match);
           return event && events.some((candidate) => matchEvents(event, candidate));
         })
-      : upcoming;
+      : active;
     return targets.map((match) => this.freshestMatch(match)).flatMap((match) => mapApiSportWinnerQuotes(match, {
       bookmakers,
       maxStakeRub: this.maxStakeRub,
