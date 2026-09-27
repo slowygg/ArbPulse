@@ -122,7 +122,16 @@ for (const discipline of ['cs2', 'dota2']) {
     assert.equal(detector.getSourceEvents().bookmaker.length, 1);
     assert.equal(detector.getSourceEvents().bookmaker[0].phase, 'live');
     assert.equal(detector.getSourceEvents().bookmaker[0].discipline, discipline);
-    assert.ok(opportunities.some((opportunity) => opportunity.status === 'EXECUTABLE'));
+    const executable = opportunities.find((opportunity) => opportunity.status === 'EXECUTABLE');
+    assert.ok(executable);
+    assert.equal(executable.phase, 'live');
+    assert.equal(executable.discipline, discipline);
+    assert.equal(executable.providerRawStatus, 'inprogress');
+    const quality = detector.repository.listOpportunityQuality();
+    assert.equal(quality.records[0].phase, 'live');
+    assert.equal(quality.records[0].discipline, discipline);
+    assert.equal(quality.records[0].rawArbRoiPct, executable.rawArbRoiPct);
+    assert.equal(quality.records[0].executableGuaranteedRoiPct, executable.executableGuaranteedRoiPct);
   });
 }
 
