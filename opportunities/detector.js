@@ -86,7 +86,7 @@ export class OpportunityDetector {
     const reconciledQuotes = reconcilePositionalOutcomeMappings(bookmakerQuotes, orderbooks);
     const selectedQuotes = selectPreferredBookmakerQuotes(reconciledQuotes);
     const maxQuoteAgeMs = settings.maxQuoteAgeMs;
-    const freshBookmakerQuotes = selectedQuotes.filter((quote) => now - quote.timestamp <= maxQuoteAgeMs).length;
+    const freshBookmakerQuotes = selectedQuotes.filter((quote) => now - (quote.sourceTimestamp ?? quote.timestamp) <= maxQuoteAgeMs).length;
     const staleBookmakerQuotes = selectedQuotes.length - freshBookmakerQuotes;
     const freshPolymarketBooks = orderbooks.filter((book) => now - book.timestamp <= maxQuoteAgeMs).length;
     const stalePolymarketBooks = orderbooks.length - freshPolymarketBooks;
@@ -138,7 +138,7 @@ export class OpportunityDetector {
           minPotentialProfitRub: settings.minPotentialProfitRub,
           minExecutableStakeRub: settings.minExecutableStakeRub,
           now,
-          bookmakerTimestamp: quote.timestamp,
+          bookmakerTimestamp: quote.sourceTimestamp ?? quote.timestamp,
           polymarketTimestamp: orderbook.timestamp,
           receivedTimestamp: Math.max(quote.receivedTimestamp, orderbook.receivedTimestamp),
           processedTimestamp: now,
@@ -179,7 +179,7 @@ export class OpportunityDetector {
           },
           polymarket: { outcome: orderbook.outcome, tokenId: orderbook.tokenId, asks: orderbook.asks },
           sourceTimestamps: { bookmaker: quote.sourceTimestamp ?? quote.timestamp, polymarket: orderbook.sourceTimestamp ?? orderbook.timestamp },
-          observedTimestamps: { bookmaker: quote.timestamp, polymarket: orderbook.timestamp },
+          observedTimestamps: { bookmaker: quote.sourceTimestamp ?? quote.timestamp, polymarket: orderbook.sourceTimestamp ?? orderbook.timestamp },
           ...calculation,
           status,
           reason

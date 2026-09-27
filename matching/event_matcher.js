@@ -16,8 +16,8 @@ export function matchEvents(bookmakerEvent, polymarketEvent) {
 }
 
 function esportsDiscipline(event) {
+  if (['cs2', 'dota2'].includes(event?.discipline)) return event.discipline;
   const sourceName = event.sourceName ?? event.bookmaker?.sourceName;
-  if (sourceName === 'API-Sport') return 'cs2'; // This adapter only imports Counter-Strike.
   if (sourceName === 'EsportsOdds') return 'cs2';
   if (sourceName === 'OddsPapi') return ({ 16: 'dota2', 17: 'cs2', 18: 'lol' })[event.sportId] ?? null;
   const description = `${event.sport ?? ''} ${event.league ?? ''} ${event.slug ?? ''}`.toLowerCase().replace(/[^a-z0-9]+/g, ' ');

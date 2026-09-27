@@ -46,9 +46,16 @@ test('filter logic: empty bookmakers array allows all', () => {
 });
 
 test('filter logic: CS2 discipline inference from sourceName API-Sport', () => {
-  const opp = makeOpportunity({ bookmaker: { name: 'BetBoom', sourceName: 'API-Sport', outcome: 'Team A', odds: 2, url: '' } });
+  const opp = makeOpportunity({ discipline: 'cs2', bookmaker: { name: 'BetBoom', sourceName: 'API-Sport', outcome: 'Team A', odds: 2, url: '' } });
   assert.equal(inferDiscipline(opp), 'cs2');
   assert.ok(matchesDisciplineFilter(opp, ['cs2']));
+});
+
+test('filter logic: Dota 2 discipline uses explicit API-Sport metadata', () => {
+  const opp = makeOpportunity({ discipline: 'dota2', bookmaker: { name: 'PARI', sourceName: 'API-Sport', outcome: 'Team A', odds: 2, url: '' } });
+  assert.equal(inferDiscipline(opp), 'dota2');
+  assert.ok(matchesDisciplineFilter(opp, ['dota2']));
+  assert.ok(!matchesDisciplineFilter(opp, ['cs2']));
 });
 
 test('filter logic: CS2 discipline inference from sourceName EsportsOdds', () => {

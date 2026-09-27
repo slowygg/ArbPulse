@@ -45,6 +45,7 @@ test('API-Sport maps a Counter-Strike event into the neutral event schema', () =
     id: 'api-sport:17139693',
     providerEventId: '17139693',
     sport: 'esports',
+    discipline: 'cs2',
     league: 'Gamers Club Liga Série A',
     homeTeam: 'BESTIA Academy',
     awayTeam: 'Rush',
@@ -68,14 +69,60 @@ test('API-Sport keeps BetBoom and MelBet winner quotes separate', () => {
   assert.equal(quotes[0].timestamp, 2_000);
 });
 
-test('API-Sport ignores totals and non-CS2 events', () => {
+test('API-Sport accepts CS2 and Dota 2 but rejects games outside the current scope', () => {
   const totalsOnly = structuredClone(match);
   totalsOnly.oddsBk.betboom.markets = [{ hasArgument: true, stakeKeys: ['over', 'under'], stakes: [] }];
   assert.equal(mapApiSportWinnerQuotes(totalsOnly, { bookmakers: ['betboom'] }).length, 0);
 
   const dota = structuredClone(match);
   dota.category.name = 'Dota 2';
-  assert.equal(mapApiSportEvent(dota), null);
+  assert.equal(mapApiSportEvent(dota).discipline, 'dota2');
+  assert.equal(mapApiSportWinnerQuotes(dota, { bookmakers: ['betboom'] }).length, 2);
+
+  const lol = structuredClone(match);
+  lol.category.name = 'League of Legends';
+  assert.equal(mapApiSportEvent(lol), null);
+
+  const mapWinner = structuredClone(match);
+  mapWinner.oddsBk.betboom.markets[0].name = { en: 'Map 1 Winner' };
+  mapWinner.oddsBk.betboom.markets[0].oddsStage = 'map1';
+  assert.deepEqual(mapApiSportWinnerQuotes(mapWinner, { bookmakers: ['betboom'] }), []);
+});
+
+test('API-Sport independently maps four esports books but never Pinnacle', () => {
+  const fixture = structuredClone(match);
+  fixture.oddsBk.pari = structuredClone(fixture.oddsBk.betboom);
+  fixture.oddsBk.marathon = structuredClone(fixture.oddsBk.melbet);
+  const quotes = mapApiSportWinnerQuotes(fixture);
+  assert.deepEqual([...new Set(quotes.map((quote) => quote.bookmakerSlug))], ['betboom', 'melbet', 'pari', 'marathon']);
+  const connector = new ApiSportBookmakerConnector({ apiKey: 'test', bookmakers: ['pinnacle', 'pari'] });
+  assert.deepEqual(connector.getStatus().bookmakers, ['PARI']);
+});
+
+test('API-Sport rejects inactive, missing, and malformed bookmaker odds safely', () => {
+  const inactive = structuredClone(match);
+  inactive.oddsBk.betboom.isBettingActive = false;
+  assert.deepEqual(mapApiSportWinnerQuotes(inactive, { bookmakers: ['betboom'] }), []);
+  assert.deepEqual(mapApiSportWinnerQuotes({ ...match, oddsBk: undefined }, { bookmakers: ['betboom'] }), []);
+  const malformed = structuredClone(match);
+  malformed.oddsBk.betboom.markets[0].stakes[0].factor = 'not-a-number';
+  assert.equal(mapApiSportWinnerQuotes(malformed, { bookmakers: ['betboom'] }).length, 1);
+});
+
+test('API-Sport preserves bookmaker and line freshness metadata', () => {
+  const fixture = structuredClone(match);
+  fixture.oddsBk.betboom.updatedAt = 1_100;
+  fixture.oddsBk.betboom.markets[0].stakes[0].lines = [{ argument: null, factor: 1.7, dateUpdateMs: 1_500 }];
+  delete fixture.oddsBk.betboom.markets[0].stakes[0].factor;
+  const [quote] = mapApiSportWinnerQuotes(fixture, { bookmakers: ['betboom'], observedAt: 2_000 });
+  assert.equal(quote.sourceTimestamp, 1_500);
+  assert.equal(quote.sourceUpdatedAt, 1_500);
+  assert.equal(quote.bookmakerUpdatedAt, 1_100);
+  assert.equal(quote.lineUpdatedAt, 1_500);
+  assert.equal(quote.receivedAt, 2_000);
+  assert.equal(quote.quoteAgeMs, 500);
+  assert.notEqual(quote.referenceOnly, true);
+  assert.notEqual(quote.mappingOnly, true);
 });
 
 test('API-Sport never guesses a winner outcome from array position', () => {
@@ -111,9 +158,19 @@ test('API-Sport stream replaces a complete bookmaker board instead of retaining 
   }, 3_000), true);
   assert.deepEqual(cache.get(String(match.id)).oddsBk.betboom, replacement);
   assert.equal(cache.get(String(match.id)).receivedTimestamp, 3_000);
+  assert.equal(applyApiSportStreamMessage(cache, { type: 'match_deleted', matchId: match.id }, 4_000), true);
+  assert.equal(cache.has(String(match.id)), false);
 });
 
-test('API-Sport realtime subscribes to discovered matches with bookmaker odds', async () => {
+test('API-Sport REST URL requests bookmaker odds for exactly the supported esports books', () => {
+  const connector = new ApiSportBookmakerConnector({ apiKey: 'test' });
+  const url = new URL(connector.buildUrl('2030-01-02'));
+  assert.equal(url.pathname, '/v2/esports/matches');
+  assert.equal(url.searchParams.get('with_bk_odds'), 'true');
+  assert.equal(url.searchParams.get('bookmaker_ids'), 'betboom,melbet,pari,marathon');
+});
+
+test('API-Sport realtime uses one esports sport subscription with bookmaker odds', async () => {
   class Socket {
     constructor() { this.readyState = 1; this.events = new Map(); this.sent = []; }
     addEventListener(type, handler) { this.events.set(type, handler); }
@@ -130,9 +187,38 @@ test('API-Sport realtime subscribes to discovered matches with bookmaker odds', 
   await connector.getEvents();
   socket.emit('message', { data: JSON.stringify({ type: 'connected' }) });
   assert.deepEqual(socket.sent, [{
-    action: 'subscribe', type: 'match', sportSlug: 'esports', matchId: match.id, withBkOdds: true
+    action: 'subscribe', type: 'sport', sportSlug: 'esports', withBkOdds: true
   }]);
+  assert.equal(connector.getStatus().realtime, false);
+  socket.emit('message', { data: JSON.stringify({ type: 'subscribed' }) });
+  socket.emit('message', { data: JSON.stringify({ type: 'match_snapshot', matchId: match.id, data: fixture }) });
   assert.equal(connector.getStatus().realtime, true);
+  assert.equal(connector.getStatus().streamSubscribed, true);
+  connector.stopRealtime();
+});
+
+test('API-Sport disconnect blocks streamed quotes until snapshot resync', async () => {
+  class Socket {
+    constructor() { this.readyState = 1; this.events = new Map(); this.sent = []; }
+    addEventListener(type, handler) { this.events.set(type, handler); }
+    send(payload) { this.sent.push(JSON.parse(payload)); }
+    close() { this.readyState = 3; }
+    emit(type, data = {}) { this.events.get(type)?.(data); }
+  }
+  const fixture = structuredClone(match);
+  fixture.startTimestamp = Date.now() + 60_000;
+  const socket = new Socket();
+  const connector = new ApiSportBookmakerConnector({ apiKey: 'test', horizonDays: 1, fetchJson: async () => [fixture], webSocketFactory: () => socket });
+  await connector.getEvents();
+  socket.emit('message', { data: JSON.stringify({ type: 'connected' }) });
+  socket.emit('message', { data: JSON.stringify({ type: 'match_snapshot', matchId: match.id, data: fixture }) });
+  assert.equal(connector.getStatus().streamReady, true);
+  socket.emit('close');
+  assert.equal(connector.getStatus().streamReady, false);
+  assert.equal(connector.getStatus().realtime, false);
+  assert.equal(connector.getStatus().streamNeedsResync, true);
+  assert.equal(connector.streamMatches.size, 0);
+  assert.deepEqual(await connector.getQuotes(), []);
   connector.stopRealtime();
 });
 

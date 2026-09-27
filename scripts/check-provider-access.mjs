@@ -5,7 +5,7 @@ try {
   loadDotEnv();
   const result = await probeApiSportAccess({
     apiKey: process.env.API_SPORT_API_KEY ?? '',
-    bookmakers: String(process.env.ARBPULSE_API_SPORT_BOOKMAKERS ?? 'betboom,melbet')
+    bookmakers: String(process.env.ARBPULSE_API_SPORT_BOOKMAKERS ?? 'betboom,melbet,pari,marathon')
       .split(',')
       .map((value) => value.trim())
       .filter(Boolean)

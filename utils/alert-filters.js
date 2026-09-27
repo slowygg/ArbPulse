@@ -63,9 +63,10 @@ export function matchesBookmakerFilter(opportunity, allowedBookmakers = []) {
 export function inferDiscipline(opportunity) {
   if (!opportunity) return null;
 
+  if (['cs2', 'dota2'].includes(opportunity.discipline)) return opportunity.discipline;
+
   // 1. Explicit sourceName mapping (most reliable)
   const sourceName = opportunity.bookmaker?.sourceName ?? opportunity.sourceName;
-  if (sourceName === 'API-Sport') return 'cs2';
   if (sourceName === 'EsportsOdds') return 'cs2';
   if (sourceName === 'OddsPapi') {
     const sportId = opportunity.sportId ?? opportunity.bookmaker?.sportId;

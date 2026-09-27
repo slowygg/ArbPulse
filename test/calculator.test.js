@@ -156,7 +156,7 @@ test('event aliases match only after normalisation', () => {
 test('the same organisation in different esports is not the same event', () => {
   const event = { sport: 'esports', homeTeam: 'Spirit', awayTeam: 'NAVI', startsAt: '2026-09-23T18:00:00Z' };
   assert.equal(matchEvents({ ...event, league: 'CS2' }, { ...event, league: 'Dota 2' }), false);
-  assert.equal(matchEvents({ ...event, sourceName: 'OddsPapi', sportId: 17, league: 'ESL Pro League' }, { ...event, league: 'Dota 2' }), false);
+  assert.equal(matchEvents({ ...event, sourceName: 'API-Sport', discipline: 'cs2', league: 'ESL Pro League' }, { ...event, league: 'Dota 2' }), false);
   assert.equal(matchEvents({ ...event, homeTeam: '', awayTeam: '' }, { ...event, homeTeam: '', awayTeam: '' }), false);
 });
 

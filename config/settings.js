@@ -67,7 +67,7 @@ export const settings = {
   oddsPapiMaxMatchedFixtures: numberSetting('ARBPULSE_ODDSPAPI_MAX_MATCHED_FIXTURES', 12),
   pinnacleMaxStakeRub: numberSetting('ARBPULSE_PINNACLE_MAX_STAKE_RUB', 10_000),
   apiSportApiKey: process.env.API_SPORT_API_KEY ?? '',
-  apiSportBookmakers: stringListSettingLower('ARBPULSE_API_SPORT_BOOKMAKERS', ['betboom', 'melbet']),
+  apiSportBookmakers: stringListSettingLower('ARBPULSE_API_SPORT_BOOKMAKERS', ['betboom', 'melbet', 'pari', 'marathon']),
   apiSportCacheMs: numberSetting('ARBPULSE_API_SPORT_CACHE_MS', 7_200_000),
   apiSportHorizonDays: numberSetting('ARBPULSE_API_SPORT_HORIZON_DAYS', 3),
   apiSportMaxStakeRub: numberSetting('ARBPULSE_API_SPORT_MAX_STAKE_RUB', 10_000),

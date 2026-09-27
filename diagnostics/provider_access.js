@@ -122,7 +122,7 @@ function summarizeApiSport(matches, bookmakers, observedAt) {
 /** Performs one read-only API-Sport discovery request without attaching the provider to production. */
 export async function probeApiSportAccess({
   apiKey = '',
-  bookmakers = ['betboom', 'melbet'],
+  bookmakers = ['betboom', 'melbet', 'pari', 'marathon'],
   fetchImpl = fetch,
   timeoutMs = 8_000,
   now = Date.now

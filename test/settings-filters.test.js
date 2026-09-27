@@ -186,6 +186,7 @@ test('integration: full persistence cycle Web -> DB -> restart -> Telegram', asy
     executableEdge: 0.03,
     potentialProfitRub: 500,
     observedTimestamps: { bookmaker: 999_900, polymarket: 999_900 },
+    discipline: 'cs2',
     homeTeam: 'Team A', awayTeam: 'Team B',
     bookmaker: { name: 'BetBoom', sourceName: 'API-Sport', outcome: 'Team A', odds: 2, url: '' },
     polymarket: { outcome: 'Team B' }

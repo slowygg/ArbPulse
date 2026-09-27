@@ -7,15 +7,13 @@ const BOOKMAKER_NAMES = new Map([
   ['betboom', 'BetBoom'],
   ['melbet', 'MelBet'],
   ['pari', 'PARI'],
-  ['marathon', 'Marathon'],
-  ['pinnacle', 'Pinnacle']
+  ['marathon', 'Marathon']
 ]);
 const BOOKMAKER_URLS = new Map([
   ['betboom', 'https://betboom.ru/'],
   ['melbet', 'https://melbet.com/'],
   ['pari', 'https://pari.ru/'],
-  ['marathon', 'https://www.marathonbet.com/'],
-  ['pinnacle', 'https://www.pinnacle.com/']
+  ['marathon', 'https://www.marathonbet.com/']
 ]);
 
 const asArray = (value) => Array.isArray(value) ? value : Object.values(value ?? {});
@@ -37,11 +35,19 @@ const nextUtcQuotaProbe = (now) => {
   const date = new Date(now);
   return Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate() + 1, 0, 5);
 };
-const isCounterStrike = (match) => /counter[\s-]*strike|\bcs2\b|\bcsgo\b/i.test([
-  match?.category?.name,
-  match?.category?.translations?.ru,
-  match?.tournament?.name
-].filter(Boolean).join(' '));
+const apiSportDiscipline = (match) => {
+  const description = [
+    match?.category?.name,
+    match?.category?.translations?.ru,
+    match?.tournament?.name,
+    match?.game?.name,
+    match?.gameName,
+    match?.discipline?.name
+  ].filter(Boolean).join(' ');
+  if (/counter[\s-]*strike|\bcs2\b|\bcsgo\b/i.test(description)) return 'cs2';
+  if (/\bdota\s*2\b/i.test(description)) return 'dota2';
+  return null;
+};
 
 function mergeObjects(current, changes) {
   if (!changes || typeof changes !== 'object' || Array.isArray(changes)) return changes;
@@ -56,6 +62,7 @@ function mergeObjects(current, changes) {
 export function applyApiSportStreamMessage(cache, message, receivedAt = Date.now()) {
   const matchId = String(message?.matchId ?? message?.data?.id ?? '');
   if (!matchId) return false;
+  if (message.type === 'match_deleted') return cache.delete(matchId);
   if (message.type === 'match_snapshot' && message.data) {
     cache.set(matchId, { ...message.data, receivedTimestamp: receivedAt });
     return true;
@@ -90,14 +97,16 @@ async function defaultFetchJson(url, apiKey) {
 }
 
 export function mapApiSportEvent(match) {
-  if (!match?.id || !isCounterStrike(match) || !match.homeTeam?.name || !match.awayTeam?.name) return null;
+  const discipline = apiSportDiscipline(match);
+  if (!match?.id || !discipline || !match.homeTeam?.name || !match.awayTeam?.name) return null;
   const startsAt = isoDate(match.startTimestamp ?? match.dateEvent);
   if (!startsAt) return null;
   return {
     id: `api-sport:${match.id}`,
     providerEventId: String(match.id),
     sport: 'esports',
-    league: match.tournament?.name ?? 'CS2',
+    discipline,
+    league: match.tournament?.name ?? (discipline === 'dota2' ? 'Dota 2' : 'CS2'),
     homeTeam: match.homeTeam.name,
     awayTeam: match.awayTeam.name,
     startsAt,
@@ -131,15 +140,27 @@ function winnerIndex(stake, market, index) {
   return meanings.size === 1 ? [...meanings][0] : -1;
 }
 
-function sourceTime(value, observedAt) {
-  if (value === undefined || value === null || value === '') return observedAt;
+function optionalSourceTime(value, observedAt) {
+  if (value === undefined || value === null || value === '') return null;
   let parsed = typeof value === 'string' && !/^\d+(?:\.\d+)?$/.test(value)
     ? Date.parse(value)
     : numeric(value);
-  if (!Number.isFinite(parsed) || parsed <= 0) return observedAt;
+  if (!Number.isFinite(parsed) || parsed <= 0) return null;
   // API providers sometimes serialize Unix seconds even when the documented field is milliseconds.
   if (parsed >= 1_000_000_000 && parsed < 1_000_000_000_000) parsed *= 1_000;
   return Math.min(parsed, observedAt);
+}
+
+function wholeMatchMarket(candidate) {
+  const keys = asArray(candidate?.stakeKeys).map((key) => String(key).toLowerCase());
+  const name = localized(candidate?.name);
+  if (/\b(map|карта|round|period|set)\b/i.test(name)) return false;
+  const rawStage = candidate?.oddsStage ?? candidate?.stage ?? candidate?.period;
+  if (rawStage !== undefined && rawStage !== null && rawStage !== '') {
+    const stage = String(rawStage?.slug ?? rawStage?.key ?? rawStage?.name ?? rawStage).toLowerCase().replace(/[^a-z0-9]+/g, '');
+    if (!['match', 'matchwinner', 'fullmatch', 'fullgame', 'overall'].includes(stage)) return false;
+  }
+  return !candidate?.hasArgument && keys.includes('w1') && keys.includes('w2');
 }
 
 function isUpcomingPreMatch(match, now = Date.now()) {
@@ -149,7 +170,7 @@ function isUpcomingPreMatch(match, now = Date.now()) {
 
 /** Maps API-Sport's two-way result market into one neutral quote per team and bookmaker. */
 export function mapApiSportWinnerQuotes(match, {
-  bookmakers = ['betboom', 'melbet'],
+  bookmakers = ['betboom', 'melbet', 'pari', 'marathon'],
   maxStakeRub = 10_000,
   stakeStepRub = 10,
   observedAt = Date.now()
@@ -160,24 +181,25 @@ export function mapApiSportWinnerQuotes(match, {
   for (const bookmakerSlug of bookmakers) {
     const board = match.oddsBk?.[bookmakerSlug];
     if (!board?.isBettingActive) continue;
-    const market = asArray(board.markets).find((candidate) => {
-      const keys = asArray(candidate?.stakeKeys).map((key) => String(key).toLowerCase());
-      return !candidate?.hasArgument && keys.includes('w1') && keys.includes('w2');
-    });
+    const market = asArray(board.markets).find(wholeMatchMarket);
     if (!market) continue;
     const teams = [event.homeTeam, event.awayTeam];
     asArray(market.stakes).forEach((stake, index) => {
       const teamIndex = winnerIndex(stake, market, index);
-      const odds = numeric(stake?.factor ?? asArray(stake?.lines)[0]?.factor);
+      const line = asArray(stake?.lines).find((candidate) => candidate?.argument === undefined || candidate?.argument === null || candidate?.argument === '')
+        ?? (asArray(stake?.lines).length === 1 ? asArray(stake?.lines)[0] : null);
+      const odds = numeric(stake?.factor) ?? numeric(line?.factor);
       if (teamIndex < 0 || !teams[teamIndex] || odds === null || odds <= 1) return;
-      const rawTimestamp = stake?.changedAt ?? stake?.dateUpdateMs ?? asArray(stake?.lines)[0]?.changedAt
-        ?? asArray(stake?.lines)[0]?.dateUpdateMs ?? board.changedAt ?? board.updatedAt;
-      const sourceTimestamp = sourceTime(rawTimestamp, observedAt);
+      const bookmakerUpdatedAt = optionalSourceTime(board.updatedAt ?? board.changedAt, observedAt);
+      const lineUpdatedAt = optionalSourceTime(line?.dateUpdateMs ?? line?.changedAt ?? stake?.dateUpdateMs ?? stake?.changedAt, observedAt);
+      const sourceTimestamp = lineUpdatedAt ?? bookmakerUpdatedAt ?? observedAt;
       const outcomeKey = teamIndex === 0 ? 'w1' : 'w2';
       quotes.push({
         ...event,
         id: `${event.id}:match-winner:${bookmakerSlug}:${outcomeKey}`,
         market: 'match winner',
+        marketId: market.id ?? market.marketId ?? market.key ?? null,
+        oddsStage: market.oddsStage ?? market.stage ?? market.period ?? null,
         outcome: teams[teamIndex],
         outcomeId: outcomeKey,
         odds,
@@ -186,8 +208,13 @@ export function mapApiSportWinnerQuotes(match, {
         bookmakerName: BOOKMAKER_NAMES.get(bookmakerSlug) ?? bookmakerSlug,
         bookmakerSlug,
         sourceTimestamp,
+        sourceUpdatedAt: sourceTimestamp,
+        bookmakerUpdatedAt,
+        lineUpdatedAt,
         timestamp: observedAt,
         receivedTimestamp: observedAt,
+        receivedAt: observedAt,
+        quoteAgeMs: Math.max(0, observedAt - sourceTimestamp),
         processedTimestamp: Date.now(),
         url: BOOKMAKER_URLS.get(bookmakerSlug) ?? null,
         sourcePriority: 10,
@@ -203,7 +230,7 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
   constructor({
     apiKey,
     fetchJson = defaultFetchJson,
-    bookmakers = ['betboom', 'melbet'],
+    bookmakers = ['betboom', 'melbet', 'pari', 'marathon'],
     cacheMs = 2 * 60 * 60_000,
     horizonDays = 3,
     maxStakeRub = 10_000,
@@ -224,7 +251,10 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
     this.batches = new Map();
     this.streamMatches = new Map();
     this.streamTargets = new Map();
-    this.streamSubscriptions = new Set();
+    this.streamSubscribed = false;
+    this.streamSubscriptionRequested = false;
+    this.streamReady = false;
+    this.streamNeedsResync = false;
     this.streamSocket = null;
     this.streamConnected = false;
     this.streamReconnect = null;
@@ -270,6 +300,7 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
         const matches = asArray(payload?.matches ?? payload?.data ?? payload).filter((match) => mapApiSportEvent(match)).map((match) => ({ ...match, receivedTimestamp: fetchedAt }));
         this.batches.set(date, { fetchedAt, matches });
         this.lastSuccessAt = fetchedAt;
+        this.streamNeedsResync = false;
         this.quotaBlockedUntil = 0;
       } catch (error) {
         errors.push(`${date}: ${String(error.message).split(this.apiKey).join('[redacted]')}`);
@@ -300,6 +331,7 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
     const bookmakers = bookmakerName ? this.bookmakers.filter((slug) => BOOKMAKER_NAMES.get(slug) === bookmakerName) : this.bookmakers;
     if (!bookmakers.length) return [];
     const matches = await this.refreshDates(this.datesForEvents(events), { force });
+    if (this.streamNeedsResync) return [];
     const upcoming = matches.filter((match) => isUpcomingPreMatch(match));
     this.ensureRealtime(upcoming);
     const targets = events
@@ -318,8 +350,9 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
 
   freshestMatch(restMatch) {
     const streamed = this.streamMatches.get(String(restMatch.id));
-    return streamed && (streamed.receivedTimestamp ?? 0) >= (restMatch.receivedTimestamp ?? 0)
-      ? { ...streamed, receivedTimestamp: this.streamConnected ? Date.now() : streamed.receivedTimestamp }
+    return this.streamConnected && this.streamReady && streamed
+      && (streamed.receivedTimestamp ?? 0) >= (restMatch.receivedTimestamp ?? 0)
+      ? streamed
       : restMatch;
   }
 
@@ -328,16 +361,13 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
     const nextTargets = new Map(matches.map((match) => [String(match.id), match]));
     const removed = [...this.streamTargets.keys()].filter((id) => !nextTargets.has(id));
     this.streamTargets = nextTargets;
-    for (const id of removed) {
-      this.streamMatches.delete(id);
-      if (this.sendStream({ action: 'unsubscribe', topic: `match:esports:${id}` })) this.streamSubscriptions.delete(id);
-    }
+    for (const id of removed) this.streamMatches.delete(id);
     if (!nextTargets.size) {
       this.stopRealtime();
       return;
     }
     if (!this.streamSocket || this.streamSocket.readyState > 1) this.connectRealtime();
-    else if (this.streamConnected) this.subscribeTargets();
+    else if (this.streamConnected) this.subscribeSport();
   }
 
   connectRealtime() {
@@ -356,21 +386,35 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
         const message = JSON.parse(String(event.data));
         if (message.type === 'connected') {
           this.streamConnected = true;
+          this.streamReady = false;
+          this.streamSubscribed = false;
+          this.streamSubscriptionRequested = false;
+          this.streamMatches.clear();
           this.streamError = null;
-          this.streamSubscriptions.clear();
-          this.subscribeTargets();
+          this.subscribeSport();
+        } else if (message.type === 'subscribed' || message.type === 'already_subscribed') {
+          this.streamSubscribed = true;
+          this.streamSubscriptionRequested = false;
         } else if (message.type === 'error') {
           this.streamError = `API-Sport WebSocket: ${message.code ?? 'provider error'}`;
         } else {
-          applyApiSportStreamMessage(this.streamMatches, message, Date.now());
+          const applied = applyApiSportStreamMessage(this.streamMatches, message, Date.now());
+          if (applied && message.type === 'match_snapshot') {
+            this.streamReady = true;
+            this.streamNeedsResync = false;
+          }
         }
       } catch { this.streamError = 'API-Sport WebSocket sent malformed data.'; }
     });
     socket.addEventListener('close', () => {
       if (this.streamSocket !== socket) return;
       this.streamConnected = false;
+      this.streamReady = false;
+      this.streamSubscribed = false;
+      this.streamSubscriptionRequested = false;
+      this.streamNeedsResync = true;
       this.streamSocket = null;
-      this.streamSubscriptions.clear();
+      this.streamMatches.clear();
       if (this.streamHeartbeat) clearInterval(this.streamHeartbeat);
       this.streamHeartbeat = null;
       if (this.streamTargets.size) {
@@ -389,13 +433,9 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
     this.streamHeartbeat.unref?.();
   }
 
-  subscribeTargets() {
-    for (const id of this.streamTargets.keys()) {
-      if (this.streamSubscriptions.has(id)) continue;
-      if (this.sendStream({ action: 'subscribe', type: 'match', sportSlug: 'esports', matchId: Number(id), withBkOdds: true })) {
-        this.streamSubscriptions.add(id);
-      }
-    }
+  subscribeSport() {
+    if (this.streamSubscribed || this.streamSubscriptionRequested) return;
+    this.streamSubscriptionRequested = this.sendStream({ action: 'subscribe', type: 'sport', sportSlug: 'esports', withBkOdds: true });
   }
 
   sendStream(message) {
@@ -412,7 +452,11 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
     const socket = this.streamSocket;
     this.streamSocket = null;
     this.streamConnected = false;
-    this.streamSubscriptions.clear();
+    this.streamSubscribed = false;
+    this.streamSubscriptionRequested = false;
+    this.streamReady = false;
+    this.streamNeedsResync = false;
+    this.streamMatches.clear();
     if (socket?.readyState <= 1) socket.close();
   }
 
@@ -429,7 +473,10 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
     return {
       source: this.streamConnected ? 'api-sport-websocket' : 'api-sport-rest',
       connected: this.streamConnected || Boolean(this.apiKey && this.lastSuccessAt && Date.now() >= this.quotaBlockedUntil && !this.requestGate.blocked),
-      realtime: this.streamConnected,
+      realtime: this.streamConnected && this.streamReady,
+      streamSubscribed: this.streamSubscribed,
+      streamReady: this.streamReady,
+      streamNeedsResync: this.streamNeedsResync,
       bookmaker: this.name,
       bookmakers: this.bookmakers.map((slug) => BOOKMAKER_NAMES.get(slug) ?? slug),
       availability,
