@@ -13,6 +13,7 @@
     "check:telegram": "node scripts/check-telegram.mjs",
     "preview:telegram": "node scripts/send-telegram-preview.mjs",
     "check:runtime": "node scripts/check-runtime.mjs",
+    "check:provider": "node scripts/check-provider-access.mjs",
     "configure:odds-sources": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/configure-odds-sources.ps1",
     "test": "node --test"
   },
