@@ -188,7 +188,7 @@ async function handleApi(request, response, url) {
   if (request.method === 'PUT' && pathname === '/api/settings') {
     const payload = await readJson(request);
     updateSettings(payload);
-    void refreshAndBroadcast();
+    void refreshAndBroadcast().catch(err => { console.error('Initial refresh failed:', err.message); });
     return json(response, 200, publicSettings(settings));
   }
   if (request.method === 'GET' && pathname === '/api/events') {
@@ -342,4 +342,4 @@ notifier.startCommandPolling(() => {
     `Обновлено: ${new Date(lastSuccessfulRefreshAt || Date.now()).toLocaleTimeString('ru-RU')}`
   ].join('\n');
 });
-refreshAndBroadcast();
+refreshAndBroadcast().catch(err => { console.error('Initial refresh failed:', err.message); });
