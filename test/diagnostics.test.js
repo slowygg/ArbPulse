@@ -32,6 +32,16 @@ test('diagnostics distinguish missing bookmaker odds from a missing winner marke
   const diagnostics = buildDiagnostics({
     bookmakerEvents: [bookmakerEvent],
     orderbooks: [orderbook],
+    bookmakerQuotes: [{
+      ...bookmakerEvent,
+      id: 'mapping-reference',
+      bookmakerName: 'MelBet',
+      outcome: 'Alpha',
+      odds: 1.8,
+      market: 'match winner',
+      referenceOnly: true,
+      mappingOnly: true
+    }],
     now: 1_000
   });
 

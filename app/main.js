@@ -249,6 +249,10 @@ async function handleApi(request, response, url) {
   if (request.method === 'GET' && pathname === '/api/diagnostics') {
     return json(response, 200, repository.listDiagnostics(url.searchParams.get('limit') ?? 100));
   }
+  if (request.method === 'GET' && pathname === '/api/diagnostics/funnel') {
+    const { getFunnelSummary } = await import('../diagnostics/funnel.js');
+    return json(response, 200, getFunnelSummary());
+  }
   if (request.method === 'GET' && pathname === '/api/quality') {
     return json(response, 200, repository.listOpportunityQuality(url.searchParams.get('limit') ?? 100));
   }

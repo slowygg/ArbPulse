@@ -3,6 +3,15 @@ import { matchEvents } from '../matching/event_matcher.js';
 import { matchMarkets } from '../matching/market_matcher.js';
 import { normalizeMarketType } from '../normalization/markets.js';
 import { normalizeTeamName } from '../normalization/teams.js';
+import {
+  startScan,
+  endScan,
+  abortScan,
+  incrementFunnelCounter,
+  recordRejectionReason,
+  recordOpportunityStatus,
+  RejectionReason
+} from '../diagnostics/funnel.js';
 
 export class OpportunityDetector {
   constructor({ bookmakerConnector, polymarketConnector, repository, getSettings }) {
@@ -24,29 +33,51 @@ export class OpportunityDetector {
   }
 
   async refreshOnce() {
-    const polymarketMarkets = await this.polymarketConnector.getMarkets();
-    const bookmakerEvents = await this.bookmakerConnector.getEvents({ events: polymarketMarkets });
-    this.sourceEvents = {
-      bookmaker: bookmakerEvents.map((event) => ({ ...event })),
-      polymarket: polymarketMarkets.map((event) => ({ ...event })),
-      commonEventCount: bookmakerEvents.filter((bookmakerEvent) => polymarketMarkets.some((market) => matchEvents(bookmakerEvent, market))).length
-    };
-    const orderbooks = await this.polymarketConnector.getOrderBooks({ events: bookmakerEvents });
-    const bookmakerQuotes = await this.bookmakerConnector.getQuotes({ events: orderbooks });
-    for (const quote of bookmakerQuotes) this.repository.recordQuote(quote.bookmakerName ?? this.bookmakerConnector.name, quote);
-    for (const book of orderbooks) this.repository.recordOrderBook(book);
+    startScan();
+    try {
+      const polymarketMarkets = await this.polymarketConnector.getMarkets();
+      const bookmakerEvents = await this.bookmakerConnector.getEvents({ events: polymarketMarkets });
+      const matchedEventsCount = bookmakerEvents.filter((bookmakerEvent) =>
+        polymarketMarkets.some((market) => matchEvents(bookmakerEvent, market))).length;
+      const unmatchedEventsCount = bookmakerEvents.length - matchedEventsCount;
+      incrementFunnelCounter('bookmakerEvents', bookmakerEvents.length);
+      incrementFunnelCounter('bookmakerEventsMatched', matchedEventsCount);
+      incrementFunnelCounter('bookmakerEventsUnmatched', unmatchedEventsCount);
+      incrementFunnelCounter('eventCandidatePairs', bookmakerEvents.length * polymarketMarkets.length);
+      recordRejectionReason(RejectionReason.NO_MATCHING_EVENT, unmatchedEventsCount);
 
-    const now = Date.now();
-    const settings = this.getSettings();
-    const drafts = this.buildDrafts(bookmakerQuotes, orderbooks, now);
-    const disappearanceGraceMs = Math.max(settings.maxQuoteAgeMs * 3, 3_000);
-    const trackedOpportunities = this.repository.syncOpportunities(drafts, now, { disappearanceGraceMs });
-    if (now - this.lastDiagnosticsSyncAt >= 10_000) {
-      this.repository.syncDiagnostics(buildDiagnostics({ bookmakerEvents, bookmakerQuotes, orderbooks, drafts, now }), now);
-      this.lastDiagnosticsSyncAt = now;
+      this.sourceEvents = {
+        bookmaker: bookmakerEvents.map((event) => ({ ...event })),
+        polymarket: polymarketMarkets.map((event) => ({ ...event })),
+        commonEventCount: matchedEventsCount
+      };
+
+      const orderbooks = await this.polymarketConnector.getOrderBooks({ events: bookmakerEvents });
+      incrementFunnelCounter('polymarketBooksFetched', orderbooks.length);
+      const bookmakerQuotes = await this.bookmakerConnector.getQuotes({ events: orderbooks });
+      incrementFunnelCounter('bookmakerQuotesFetched', bookmakerQuotes.length);
+
+      for (const quote of bookmakerQuotes) this.repository.recordQuote(quote.bookmakerName ?? this.bookmakerConnector.name, quote);
+      for (const book of orderbooks) this.repository.recordOrderBook(book);
+
+      const now = Date.now();
+      const settings = this.getSettings();
+      const drafts = this.buildDrafts(bookmakerQuotes, orderbooks, now);
+      const disappearanceGraceMs = Math.max(settings.maxQuoteAgeMs * 3, 3_000);
+      const trackedOpportunities = this.repository.syncOpportunities(drafts, now, { disappearanceGraceMs });
+      recordUnavailableWinnerMarkets({ bookmakerEvents, bookmakerQuotes, orderbooks });
+      if (now - this.lastDiagnosticsSyncAt >= 10_000) {
+        this.repository.syncDiagnostics(buildDiagnostics({ bookmakerEvents, bookmakerQuotes, orderbooks, drafts, now }), now);
+        this.lastDiagnosticsSyncAt = now;
+      }
+      this.current = new Map(trackedOpportunities.map((opportunity) => [opportunity.id, opportunity]));
+
+      endScan();
+      return this.repository.listOpportunities();
+    } catch (error) {
+      abortScan();
+      throw error;
     }
-    this.current = new Map(trackedOpportunities.map((opportunity) => [opportunity.id, opportunity]));
-    return this.repository.listOpportunities();
   }
 
   buildDrafts(bookmakerQuotes, orderbooks, now = Date.now()) {
@@ -54,14 +85,44 @@ export class OpportunityDetector {
     const drafts = [];
     const reconciledQuotes = reconcilePositionalOutcomeMappings(bookmakerQuotes, orderbooks);
     const selectedQuotes = selectPreferredBookmakerQuotes(reconciledQuotes);
+    const maxQuoteAgeMs = settings.maxQuoteAgeMs;
+    const freshBookmakerQuotes = selectedQuotes.filter((quote) => now - quote.timestamp <= maxQuoteAgeMs).length;
+    const staleBookmakerQuotes = selectedQuotes.length - freshBookmakerQuotes;
+    const freshPolymarketBooks = orderbooks.filter((book) => now - book.timestamp <= maxQuoteAgeMs).length;
+    const stalePolymarketBooks = orderbooks.length - freshPolymarketBooks;
+    incrementFunnelCounter('bookmakerQuoteCandidates', selectedQuotes.length);
+    incrementFunnelCounter('bookmakerQuotesFresh', freshBookmakerQuotes);
+    incrementFunnelCounter('bookmakerQuotesStale', staleBookmakerQuotes);
+    incrementFunnelCounter('polymarketBookCandidates', orderbooks.length);
+    incrementFunnelCounter('polymarketBooksFresh', freshPolymarketBooks);
+    incrementFunnelCounter('polymarketBooksStale', stalePolymarketBooks);
+    recordRejectionReason(RejectionReason.STALE_QUOTES, staleBookmakerQuotes + stalePolymarketBooks);
+    incrementFunnelCounter('verificationCandidates', selectedQuotes.length);
+
     for (const quote of selectedQuotes) {
       const verification = assessBookmakerQuote(
         quote,
         reconciledQuotes,
         settings.maxIndependentImpliedProbabilityDelta
       );
+      incrementFunnelCounter(verification.verified ? 'quotesVerifiedIndependent' : 'quotesVerificationFailed');
+      if (!verification.verified) recordRejectionReason(RejectionReason.UNVERIFIED);
+      if (quote.requiresIndependentOrientation === true) {
+        incrementFunnelCounter('mappingCandidates');
+        incrementFunnelCounter(verification.verified ? 'mappingsVerified' : 'mappingsUnverified');
+        if (!verification.verified) recordRejectionReason(RejectionReason.UNVERIFIED_MAPPING);
+      }
+
+      let eventMatched = false;
+      let marketMatched = false;
+      let oppositeOutcomeMatched = false;
       for (const orderbook of orderbooks) {
-        if (!matchEvents(quote, orderbook) || !matchMarkets(quote.market, orderbook.market) || !oppositeOutcomes(quote, orderbook)) continue;
+        if (!matchEvents(quote, orderbook)) continue;
+        eventMatched = true;
+        if (!matchMarkets(quote.market, orderbook.market)) continue;
+        marketMatched = true;
+        if (!oppositeOutcomes(quote, orderbook)) continue;
+        oppositeOutcomeMatched = true;
         const calculation = calculateArbitrage({
           bankRub: settings.bankRub,
           odds: quote.odds,
@@ -90,6 +151,7 @@ export class OpportunityDetector {
         const reason = orientationBlocked
           ? 'Соответствие P1/P2 командам не подтверждено независимым источником. Исполнение заблокировано.'
           : calculation.reason;
+        recordOpportunityStatus({ ...calculation, status });
         drafts.push({
           matchKey: `${quote.bookmakerSlug ?? quote.bookmakerName ?? this.bookmakerConnector.name}|${quote.id}|${orderbook.id}|${normalizeMarketType(quote.market)}`,
           eventId: quote.id,
@@ -122,6 +184,12 @@ export class OpportunityDetector {
           status,
           reason
         });
+      }
+      if (eventMatched) {
+        incrementFunnelCounter('marketCandidates');
+        incrementFunnelCounter(marketMatched ? 'marketsMatched' : 'marketsUnmatched');
+        if (!marketMatched) recordRejectionReason(RejectionReason.NO_MATCHING_MARKET);
+        else if (!oppositeOutcomeMatched) recordRejectionReason(RejectionReason.NO_OPPOSITE_OUTCOME);
       }
     }
     return drafts;
@@ -306,6 +374,24 @@ const diagnosticReason = (draft) => {
   return ['INVALID_MARKET', 'Котировка или стакан содержат неполные данные.'];
 };
 
+function recordUnavailableWinnerMarkets({ bookmakerEvents = [], bookmakerQuotes = [], orderbooks = [] }) {
+  for (const event of bookmakerEvents) {
+    if (!orderbooks.some((orderbook) => matchEvents(event, orderbook))) continue;
+    const bookmakers = event.bookmakers?.length ? event.bookmakers : [event.sourceName ?? 'Bookmaker'];
+    for (const bookmaker of bookmakers) {
+      const hasActionableQuote = bookmakerQuotes.some((quote) =>
+        quote.referenceOnly !== true
+        && quote.mappingOnly !== true
+        && (quote.bookmakerName ?? bookmaker) === bookmaker
+        && matchEvents(event, quote));
+      if (hasActionableQuote) continue;
+      recordRejectionReason(event.oddsAvailable?.[bookmaker] === false
+        ? RejectionReason.NO_BOOKMAKER_ODDS
+        : RejectionReason.NO_WINNER_MARKET);
+    }
+  }
+}
+
 export function buildDiagnostics({ bookmakerEvents = [], bookmakerQuotes = [], orderbooks = [], drafts = [], now = Date.now() }) {
   const diagnostics = new Map();
   for (const event of bookmakerEvents) {
@@ -313,7 +399,11 @@ export function buildDiagnostics({ bookmakerEvents = [], bookmakerQuotes = [], o
     if (!matchingOrderbooks.length) continue;
     const bookmakers = event.bookmakers?.length ? event.bookmakers : [event.sourceName ?? 'Bookmaker'];
     for (const bookmaker of bookmakers) {
-      const quotes = bookmakerQuotes.filter((quote) => (quote.bookmakerName ?? bookmaker) === bookmaker && matchEvents(event, quote));
+      const quotes = bookmakerQuotes.filter((quote) =>
+        quote.referenceOnly !== true
+        && quote.mappingOnly !== true
+        && (quote.bookmakerName ?? bookmaker) === bookmaker
+        && matchEvents(event, quote));
       const matchingDrafts = drafts.filter((draft) => draft.bookmaker?.name === bookmaker && matchEvents(event, draft));
       let status = 'BLOCKED';
       let reasonCode;
