@@ -52,7 +52,7 @@ test('rejection reason enum contains exactly the canonical codes', () => {
   assert.deepEqual(Object.values(RejectionReason).sort(), [
     'BELOW_THRESHOLD', 'DISCIPLINE_MISMATCH', 'EDGE_OUTLIER', 'INSUFFICIENT_LIQUIDITY',
     'INVALID_MARKET', 'NO_BOOKMAKER_ODDS', 'NO_MATCHING_EVENT', 'NO_MATCHING_MARKET',
-    'NO_OPPOSITE_OUTCOME', 'NO_WINNER_MARKET', 'STALE_QUOTES', 'TEAM_NAME_MISMATCH',
+    'NO_OPPOSITE_OUTCOME', 'NO_WINNER_MARKET', 'REFERENCE_ONLY_ODDS', 'STALE_QUOTES', 'TEAM_NAME_MISMATCH',
     'TIME_WINDOW_MISMATCH', 'UNVERIFIED', 'UNVERIFIED_MAPPING'
   ]);
 });
@@ -79,6 +79,9 @@ test('logical market invariant detects both valid and invalid partitions', () =>
 
 test('bookmaker quote freshness invariant uses candidate quotes', () => {
   const counts = validCounts();
+  counts.bookmakerQuotesFetched = 10;
+  assert.equal(evaluateFunnelInvariants(counts).bookmakerQuotes, true);
+  counts.bookmakerQuotesFetched = 100;
   assert.equal(evaluateFunnelInvariants(counts).bookmakerQuotes, true);
   counts.bookmakerQuotesFresh--;
   assert.equal(evaluateFunnelInvariants(counts).bookmakerQuotes, false);

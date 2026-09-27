@@ -4,6 +4,12 @@ export class CompositeBookmakerConnector extends BookmakerConnector {
   constructor(connectors = []) {
     super(connectors.map((connector) => connector.name).join(' + '));
     this.connectors = connectors;
+    this.quoteStats = new Map(connectors.map((connector) => [connector, {
+      quotesFetched: 0,
+      referenceQuoteCount: 0,
+      mappingOnlyQuoteCount: 0,
+      actionableQuoteCount: 0
+    }]));
   }
 
   async collect(method, options) {
@@ -17,6 +23,17 @@ export class CompositeBookmakerConnector extends BookmakerConnector {
     const connectors = this.connectors.filter((connector) => !options?.sourceName
       || (sourceIds[options.sourceName] ?? []).includes(connector.getStatus?.().source));
     const results = await Promise.allSettled(connectors.map((connector) => connector[method](options)));
+    if (method === 'getQuotes') {
+      results.forEach((result, index) => {
+        const quotes = result.status === 'fulfilled' && Array.isArray(result.value) ? result.value : [];
+        this.quoteStats.set(connectors[index], {
+          quotesFetched: quotes.length,
+          referenceQuoteCount: quotes.filter((quote) => quote?.referenceOnly === true).length,
+          mappingOnlyQuoteCount: quotes.filter((quote) => quote?.mappingOnly === true).length,
+          actionableQuoteCount: quotes.filter((quote) => quote?.referenceOnly !== true && quote?.mappingOnly !== true).length
+        });
+      });
+    }
     if (options?.force) {
       if (!connectors.length) throw new Error('The requested bookmaker data source is unavailable.');
       const failure = results.find((result) => result.status === 'rejected');
@@ -42,8 +59,17 @@ export class CompositeBookmakerConnector extends BookmakerConnector {
   }
 
   getStatus() {
-    const sources = this.connectors.map((connector) => connector.getStatus?.() ?? { source: 'unknown', connected: true, bookmaker: connector.name });
+    const sources = this.connectors.map((connector) => ({
+      ...(connector.getStatus?.() ?? { source: 'unknown', connected: true, bookmaker: connector.name }),
+      ...this.quoteStats.get(connector)
+    }));
     const bookmakers = [...new Set(sources.flatMap((source) => source.bookmakers ?? [source.bookmaker]).filter(Boolean))];
+    const quoteTotals = {
+      quotesFetched: sources.reduce((total, source) => total + (source.quotesFetched ?? 0), 0),
+      referenceQuoteCount: sources.reduce((total, source) => total + (source.referenceQuoteCount ?? 0), 0),
+      mappingOnlyQuoteCount: sources.reduce((total, source) => total + (source.mappingOnlyQuoteCount ?? 0), 0),
+      actionableQuoteCount: sources.reduce((total, source) => total + (source.actionableQuoteCount ?? 0), 0)
+    };
     return {
       source: 'multi-bookmaker',
       connected: sources.some((source) => source.connected),
@@ -51,6 +77,7 @@ export class CompositeBookmakerConnector extends BookmakerConnector {
       bookmaker: bookmakers.join(' + '),
       bookmakers,
       fixtureCount: sources.reduce((total, source) => total + (source.fixtureCount ?? 0), 0),
+      ...quoteTotals,
       lastSuccessAt: Math.max(0, ...sources.map((source) => source.lastSuccessAt ?? 0)) || null,
       degraded: sources.some((source) => !source.connected || source.quotaBlocked || source.lastError),
       quotaBlockedUntil: Math.max(0, ...sources.map((source) => source.quotaBlockedUntil ?? 0)) || null,

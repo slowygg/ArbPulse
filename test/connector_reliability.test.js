@@ -128,3 +128,28 @@ test('composite forced revalidation selects the source and propagates its failur
   assert.equal(unrelatedCalls, 0);
   assert.deepEqual(await composite.getQuotes({ sourceName: 'OddsPapi' }), []);
 });
+
+test('composite reports fetched and executable quote capabilities per provider', async () => {
+  const connector = {
+    name: 'MelBet',
+    getStatus: () => ({ source: 'pulsescore-rest', connected: true }),
+    getQuotes: async () => [
+      { id: 'reference', referenceOnly: true },
+      { id: 'mapping', mappingOnly: true },
+      { id: 'actionable' }
+    ]
+  };
+  const composite = new CompositeBookmakerConnector([connector]);
+
+  await composite.getQuotes({});
+  const status = composite.getStatus();
+
+  assert.equal(status.quotesFetched, 3);
+  assert.equal(status.referenceQuoteCount, 1);
+  assert.equal(status.mappingOnlyQuoteCount, 1);
+  assert.equal(status.actionableQuoteCount, 1);
+  assert.equal(status.sources[0].quotesFetched, 3);
+  assert.equal(status.sources[0].referenceQuoteCount, 1);
+  assert.equal(status.sources[0].mappingOnlyQuoteCount, 1);
+  assert.equal(status.sources[0].actionableQuoteCount, 1);
+});

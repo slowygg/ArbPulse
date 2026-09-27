@@ -32,6 +32,27 @@ test('PulseScore maps explicit MelBet HOME/AWAY labels as mapping-only reference
   assert.ok(quotes.every((quote) => quote.referenceOnly && quote.mappingOnly && quote.explicitOutcomeLabels));
 });
 
+test('PulseScore keeps a future prematch event', () => {
+  const now = Date.parse('2030-09-24T10:00:00Z');
+  assert.ok(mapPulseScoreEvent({ ...event, startTime: '2030-09-24T11:00:00Z' }, { now }));
+});
+
+test('PulseScore keeps a non-live event shortly after its start time', () => {
+  const now = Date.parse('2030-09-24T10:05:00Z');
+  assert.ok(mapPulseScoreEvent({ ...event, startTime: '2030-09-24T10:00:00Z' }, { now }));
+});
+
+test('PulseScore excludes an explicitly old non-live event', () => {
+  const now = Date.parse('2030-09-24T14:00:01Z');
+  assert.equal(mapPulseScoreEvent({ ...event, startTime: '2030-09-24T10:00:00Z' }, { now }), null);
+});
+
+test('PulseScore keeps a live event regardless of start time', () => {
+  const now = Date.parse('2030-09-24T18:00:00Z');
+  const mapped = mapPulseScoreEvent({ ...event, live: true, startTime: '2030-09-24T10:00:00Z' }, { now });
+  assert.equal(mapped.status, 'live');
+});
+
 test('PulseScore connector caches its free-tier request and never exposes the key in the URL', async () => {
   let calls = 0;
   let requestUrl;

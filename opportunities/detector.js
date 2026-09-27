@@ -379,17 +379,28 @@ function recordUnavailableWinnerMarkets({ bookmakerEvents = [], bookmakerQuotes 
     if (!orderbooks.some((orderbook) => matchEvents(event, orderbook))) continue;
     const bookmakers = event.bookmakers?.length ? event.bookmakers : [event.sourceName ?? 'Bookmaker'];
     for (const bookmaker of bookmakers) {
-      const hasActionableQuote = bookmakerQuotes.some((quote) =>
-        quote.referenceOnly !== true
-        && quote.mappingOnly !== true
-        && (quote.bookmakerName ?? bookmaker) === bookmaker
-        && matchEvents(event, quote));
-      if (hasActionableQuote) continue;
-      recordRejectionReason(event.oddsAvailable?.[bookmaker] === false
-        ? RejectionReason.NO_BOOKMAKER_ODDS
-        : RejectionReason.NO_WINNER_MARKET);
+      const { reasonCode } = classifyWinnerAvailability(event, bookmaker, bookmakerQuotes);
+      if (reasonCode) recordRejectionReason(reasonCode);
     }
   }
+}
+
+function classifyWinnerAvailability(event, bookmaker, bookmakerQuotes) {
+  const winnerQuotes = bookmakerQuotes.filter((quote) =>
+    (quote.bookmakerName ?? bookmaker) === bookmaker
+    && matchEvents(event, quote)
+    && matchMarkets(quote.market, 'match winner'));
+  const actionableQuotes = winnerQuotes.filter((quote) => quote.referenceOnly !== true && quote.mappingOnly !== true);
+  if (actionableQuotes.length) return { actionableQuotes, reasonCode: null };
+  if (winnerQuotes.some((quote) => quote.referenceOnly === true || quote.mappingOnly === true)) {
+    return { actionableQuotes, reasonCode: RejectionReason.REFERENCE_ONLY_ODDS };
+  }
+  return {
+    actionableQuotes,
+    reasonCode: event.oddsAvailable?.[bookmaker] === false
+      ? RejectionReason.NO_BOOKMAKER_ODDS
+      : RejectionReason.NO_WINNER_MARKET
+  };
 }
 
 export function buildDiagnostics({ bookmakerEvents = [], bookmakerQuotes = [], orderbooks = [], drafts = [], now = Date.now() }) {
@@ -399,20 +410,20 @@ export function buildDiagnostics({ bookmakerEvents = [], bookmakerQuotes = [], o
     if (!matchingOrderbooks.length) continue;
     const bookmakers = event.bookmakers?.length ? event.bookmakers : [event.sourceName ?? 'Bookmaker'];
     for (const bookmaker of bookmakers) {
-      const quotes = bookmakerQuotes.filter((quote) =>
-        quote.referenceOnly !== true
-        && quote.mappingOnly !== true
-        && (quote.bookmakerName ?? bookmaker) === bookmaker
-        && matchEvents(event, quote));
+      const availability = classifyWinnerAvailability(event, bookmaker, bookmakerQuotes);
+      const quotes = availability.actionableQuotes;
       const matchingDrafts = drafts.filter((draft) => draft.bookmaker?.name === bookmaker && matchEvents(event, draft));
       let status = 'BLOCKED';
       let reasonCode;
       let reason;
       let bestDraft = null;
       if (!quotes.length) {
-        if (event.oddsAvailable?.[bookmaker] === false) {
+        if (availability.reasonCode === RejectionReason.NO_BOOKMAKER_ODDS) {
           reasonCode = 'NO_BOOKMAKER_ODDS';
           reason = `${bookmaker} сейчас не публикует котировки на этот матч.`;
+        } else if (availability.reasonCode === RejectionReason.REFERENCE_ONLY_ODDS) {
+          reasonCode = 'REFERENCE_ONLY_ODDS';
+          reason = `${bookmaker} отдаёт рынок победителя только как справочную линию, недоступную для исполнения.`;
         } else {
           reasonCode = 'NO_WINNER_MARKET';
           reason = `${bookmaker} не отдаёт активный рынок победителя П1/П2.`;

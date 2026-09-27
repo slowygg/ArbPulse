@@ -28,27 +28,44 @@ const orderbook = {
   outcome: 'Alpha'
 };
 
-test('diagnostics distinguish missing bookmaker odds from a missing winner market', () => {
-  const diagnostics = buildDiagnostics({
-    bookmakerEvents: [bookmakerEvent],
-    orderbooks: [orderbook],
-    bookmakerQuotes: [{
-      ...bookmakerEvent,
-      id: 'mapping-reference',
-      bookmakerName: 'MelBet',
-      outcome: 'Alpha',
-      odds: 1.8,
-      market: 'match winner',
-      referenceOnly: true,
-      mappingOnly: true
-    }],
-    now: 1_000
-  });
+const melbetQuote = (overrides = {}) => ({
+  ...bookmakerEvent,
+  id: 'melbet-winner',
+  bookmakerName: 'MelBet',
+  outcome: 'Alpha',
+  odds: 1.8,
+  market: 'match winner',
+  ...overrides
+});
 
-  assert.equal(diagnostics.length, 2);
+const melbetReason = (bookmakerQuotes = []) => buildDiagnostics({
+  bookmakerEvents: [bookmakerEvent],
+  orderbooks: [orderbook],
+  bookmakerQuotes,
+  now: 1_000
+}).find((item) => item.bookmaker === 'MelBet').reasonCode;
+
+test('diagnostics classify reference-only winner quotes separately', () => {
+  assert.equal(melbetReason([melbetQuote({ referenceOnly: true })]), 'REFERENCE_ONLY_ODDS');
+});
+
+test('diagnostics classify mapping-only winner quotes separately', () => {
+  assert.equal(melbetReason([melbetQuote({ mappingOnly: true })]), 'REFERENCE_ONLY_ODDS');
+});
+
+test('diagnostics retain NO_WINNER_MARKET when no winner quote exists', () => {
+  assert.equal(melbetReason([]), 'NO_WINNER_MARKET');
+});
+
+test('diagnostics do not reject an actionable winner quote as missing or reference-only', () => {
+  const reason = melbetReason([melbetQuote()]);
+  assert.notEqual(reason, 'NO_WINNER_MARKET');
+  assert.notEqual(reason, 'REFERENCE_ONLY_ODDS');
+});
+
+test('diagnostics retain NO_BOOKMAKER_ODDS when the provider reports no odds', () => {
+  const diagnostics = buildDiagnostics({ bookmakerEvents: [bookmakerEvent], orderbooks: [orderbook], now: 1_000 });
   assert.equal(diagnostics.find((item) => item.bookmaker === 'BetBoom').reasonCode, 'NO_BOOKMAKER_ODDS');
-  assert.equal(diagnostics.find((item) => item.bookmaker === 'MelBet').reasonCode, 'NO_WINNER_MARKET');
-  assert.ok(diagnostics.every((item) => item.status === 'BLOCKED'));
 });
 
 test('diagnostic journal keeps first seen time and increments its check counter', () => {

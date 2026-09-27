@@ -3,6 +3,7 @@ import { matchEvents } from '../../matching/event_matcher.js';
 import { RequestGate, retryAfterMs } from '../request_gate.js';
 
 const API_BASE = 'https://api.pulsescore.net/api/melbet';
+const DEFAULT_EVENT_EXPIRY_GRACE_MS = 3 * 60 * 60_000;
 const asArray = (value) => Array.isArray(value) ? value : [];
 const numeric = (value) => {
   const parsed = Number(value);
@@ -11,6 +12,10 @@ const numeric = (value) => {
 const sourceTime = (value, fallback) => {
   const parsed = Date.parse(value);
   return Number.isFinite(parsed) ? Math.min(parsed, fallback) : fallback;
+};
+const eventExpiryGrace = (value) => {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : DEFAULT_EVENT_EXPIRY_GRACE_MS;
 };
 
 async function defaultFetchJson(url, apiKey) {
@@ -26,10 +31,16 @@ async function defaultFetchJson(url, apiKey) {
   throw error;
 }
 
-export function mapPulseScoreEvent(event) {
+export function mapPulseScoreEvent(event, {
+  now = Date.now(),
+  expiryGraceMs = DEFAULT_EVENT_EXPIRY_GRACE_MS
+} = {}) {
   const id = event?.eventId ?? event?.id;
   const startsAt = event?.startTime ?? event?.startsAt;
   if (id === undefined || id === null || !event?.home || !event?.away || !Number.isFinite(Date.parse(startsAt))) return null;
+  const startTime = Date.parse(startsAt);
+  const grace = eventExpiryGrace(expiryGraceMs);
+  if (event.live !== true && Number(now) - startTime > grace) return null;
   return {
     id: `pulsescore:melbet:${id}`,
     providerEventId: String(id),
@@ -54,9 +65,11 @@ export function mapPulseScoreEvent(event) {
 export function mapPulseScoreWinnerQuotes(event, {
   maxStakeRub = 10_000,
   stakeStepRub = 10,
-  observedAt = Date.now()
+  observedAt = Date.now(),
+  now = Date.now(),
+  expiryGraceMs = DEFAULT_EVENT_EXPIRY_GRACE_MS
 } = {}) {
-  const mappedEvent = mapPulseScoreEvent(event);
+  const mappedEvent = mapPulseScoreEvent(event, { now, expiryGraceMs });
   if (!mappedEvent || event.live) return [];
   const market = asArray(event.markets).find((candidate) => {
     const type = String(candidate?.canonicalMarket ?? '').replace(/[\s-]+/g, '_').toUpperCase();
@@ -105,6 +118,7 @@ export class PulseScoreMelbetConnector extends BookmakerConnector {
     apiKey,
     fetchJson = defaultFetchJson,
     cacheMs = 2 * 60 * 60_000,
+    expiryGraceMs = DEFAULT_EVENT_EXPIRY_GRACE_MS,
     maxStakeRub = 10_000,
     stakeStepRub = 10
   } = {}) {
@@ -113,6 +127,7 @@ export class PulseScoreMelbetConnector extends BookmakerConnector {
     this.fetchJson = fetchJson;
     // 2h default stays below 500 calls/month during continuous operation.
     this.cacheMs = Math.max(60_000, Number(cacheMs) || 2 * 60 * 60_000);
+    this.expiryGraceMs = eventExpiryGrace(expiryGraceMs);
     this.maxStakeRub = maxStakeRub;
     this.stakeStepRub = stakeStepRub;
     this.events = [];
@@ -136,7 +151,8 @@ export class PulseScoreMelbetConnector extends BookmakerConnector {
     try {
       const payload = await this.requestGate.run(() => this.fetchJson(this.buildUrl(), this.apiKey));
       const now = Date.now();
-      this.events = asArray(payload?.events ?? payload?.data ?? payload).filter((event) => mapPulseScoreEvent(event));
+      this.events = asArray(payload?.events ?? payload?.data ?? payload)
+        .filter((event) => mapPulseScoreEvent(event, { now, expiryGraceMs: this.expiryGraceMs }));
       this.loadedAt = now;
       this.lastSuccessAt = now;
       this.lastError = null;
@@ -150,19 +166,26 @@ export class PulseScoreMelbetConnector extends BookmakerConnector {
   async getEvents({ events, force = false } = {}) {
     if (events?.length === 0) return [];
     const sourceEvents = await this.refresh({ force });
-    const mapped = sourceEvents.map(mapPulseScoreEvent).filter(Boolean);
+    const now = Date.now();
+    const mapped = sourceEvents.map((event) => mapPulseScoreEvent(event, { now, expiryGraceMs: this.expiryGraceMs })).filter(Boolean);
     return events?.length ? mapped.filter((event) => events.some((candidate) => matchEvents(event, candidate))) : mapped;
   }
 
   async getQuotes({ events, force = false, bookmakerName } = {}) {
     if (events?.length === 0 || (bookmakerName && bookmakerName !== 'MelBet') || !this.apiKey) return [];
     const sourceEvents = await this.refresh({ force });
+    const now = Date.now();
     return sourceEvents
-      .filter((event) => !events?.length || events.some((candidate) => matchEvents(mapPulseScoreEvent(event), candidate)))
+      .filter((event) => {
+        const mapped = mapPulseScoreEvent(event, { now, expiryGraceMs: this.expiryGraceMs });
+        return mapped && (!events?.length || events.some((candidate) => matchEvents(mapped, candidate)));
+      })
       .flatMap((event) => mapPulseScoreWinnerQuotes(event, {
         maxStakeRub: this.maxStakeRub,
         stakeStepRub: this.stakeStepRub,
-        observedAt: this.loadedAt || Date.now()
+        observedAt: this.loadedAt || now,
+        now,
+        expiryGraceMs: this.expiryGraceMs
       }));
   }
 
