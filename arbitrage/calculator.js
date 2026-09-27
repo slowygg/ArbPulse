@@ -4,6 +4,41 @@ import { roundDownToStep } from './rounding.js';
 const safeDivide = (numerator, denominator) => denominator > 0 ? numerator / denominator : 0;
 
 /**
+ * Calculates settlement P&L from the actual capital and payouts of both legs.
+ * Every value is denominated in RUB. This intentionally supports asymmetric
+ * payouts so execution metrics do not assume the theoretical hedge was exact.
+ */
+export function calculateExecutableOutcomeMetrics({
+  bookmakerStakeRub,
+  polymarketCostRub,
+  feesRub = 0,
+  bookmakerPayoutRub,
+  polymarketPayoutRub
+} = {}) {
+  const values = [bookmakerStakeRub, polymarketCostRub, feesRub, bookmakerPayoutRub, polymarketPayoutRub]
+    .map(Number);
+  if (!values.every(Number.isFinite) || values.some((value) => value < 0)) return null;
+
+  const [bookmakerStake, polymarketCost, fees, bookmakerPayout, polymarketPayout] = values;
+  const totalCapitalRequired = bookmakerStake + polymarketCost + fees;
+  if (totalCapitalRequired <= 0) return null;
+
+  const payoutByOutcome = { bookmaker: bookmakerPayout, polymarket: polymarketPayout };
+  const profitByOutcome = {
+    bookmaker: bookmakerPayout - totalCapitalRequired,
+    polymarket: polymarketPayout - totalCapitalRequired
+  };
+  const executableGuaranteedProfit = Math.min(profitByOutcome.bookmaker, profitByOutcome.polymarket);
+  return {
+    totalCapitalRequired,
+    payoutByOutcome,
+    profitByOutcome,
+    executableGuaranteedProfit,
+    executableGuaranteedRoiPct: safeDivide(executableGuaranteedProfit, totalCapitalRequired) * 100
+  };
+}
+
+/**
  * All final P&L values are denominated in RUB. A book stake pays `odds` RUB
  * for each RUB staked. One Polymarket share pays 1 USDC and is converted at
  * `usdcRubRate`, making the two settlement legs comparable.
@@ -31,15 +66,22 @@ export function calculateArbitrage(input) {
     maxQuoteAgeMs = 1_000
   } = input;
 
-  const bestAsk = Math.min(...asks.map((level) => Number(level.price)));
-  if (![odds, bestAsk, usdcRubRate].every((value) => Number.isFinite(Number(value))) || odds <= 1 || bestAsk <= 0 || usdcRubRate <= 0) {
+  const normalizedAsks = Array.isArray(asks) ? asks
+    .map((level) => ({ price: Number(level?.price), shares: Number(level?.shares) }))
+    .filter((level) => Number.isFinite(level.price) && level.price > 0 && level.price <= 1
+      && Number.isFinite(level.shares) && level.shares > 0) : [];
+  const bestAsk = normalizedAsks.length ? Math.min(...normalizedAsks.map((level) => level.price)) : NaN;
+  if (![odds, bestAsk, usdcRubRate, polymarketFeeRate].every((value) => Number.isFinite(Number(value)))
+    || odds <= 1 || bestAsk <= 0 || usdcRubRate <= 0 || polymarketFeeRate < 0) {
     return { state: 'INVALID', reason: 'Invalid odds, order book, or FX rate.' };
   }
 
-  const theoreticalEdge = 1 - (1 / odds + bestAsk);
+  const rawCombinedImpliedProbability = 1 / odds + bestAsk;
+  const theoreticalEdge = 1 - rawCombinedImpliedProbability;
+  const rawArbRoiPct = (safeDivide(1, rawCombinedImpliedProbability) - 1) * 100;
   const effectiveBankRub = Math.max(0, Math.min(bankRub, maxBankPerOpportunityRub, maxSingleOrderRub));
-  const preliminaryReturnRub = safeDivide(effectiveBankRub, 1 / odds + bestAsk);
-  const liquidityLimitedStakeRub = safeDivide(availableShares(asks) * usdcRubRate, odds);
+  const preliminaryReturnRub = safeDivide(effectiveBankRub, rawCombinedImpliedProbability);
+  const liquidityLimitedStakeRub = safeDivide(availableShares(normalizedAsks) * usdcRubRate, odds);
   const cappedBookmakerStakeRub = Math.min(
     safeDivide(preliminaryReturnRub, odds),
     bookmakerMaxStakeRub,
@@ -59,7 +101,7 @@ export function calculateArbitrage(input) {
   while (bookmakerStakeRub > 0) {
     guaranteedReturnRub = bookmakerStakeRub * odds;
     polymarketShares = safeDivide(guaranteedReturnRub, usdcRubRate);
-    order = calculateVwap(asks, polymarketShares);
+    order = calculateVwap(normalizedAsks, polymarketShares);
     polymarketCostRub = order.costUsdc * usdcRubRate;
     feesRub = polymarketCostRub * polymarketFeeRate;
     deployedRub = bookmakerStakeRub + polymarketCostRub + feesRub;
@@ -72,13 +114,23 @@ export function calculateArbitrage(input) {
       state: 'THEORETICAL',
       reason: 'Insufficient order-book liquidity after limits and rounding.',
       theoreticalEdge,
+      rawArbRoiPct,
       bestAsk,
-      availableLiquidityUsdc: asks.reduce((total, level) => total + level.price * level.shares, 0)
+      availableLiquidityUsdc: normalizedAsks.reduce((total, level) => total + level.price * level.shares, 0)
     };
   }
 
-  const potentialProfitRub = guaranteedReturnRub - deployedRub;
-  const executableEdge = safeDivide(potentialProfitRub, deployedRub);
+  const outcomeMetrics = calculateExecutableOutcomeMetrics({
+    bookmakerStakeRub,
+    polymarketCostRub,
+    feesRub,
+    bookmakerPayoutRub: guaranteedReturnRub,
+    polymarketPayoutRub: polymarketShares * usdcRubRate
+  });
+  if (!outcomeMetrics) return { state: 'INVALID', reason: 'Invalid executable stake or payout values.' };
+  const potentialProfitRub = outcomeMetrics.executableGuaranteedProfit;
+  const executableEdge = outcomeMetrics.executableGuaranteedRoiPct / 100;
+  const extremeArb = outcomeMetrics.executableGuaranteedRoiPct >= 20;
   const quoteAgeMs = Math.max(now - bookmakerTimestamp, now - polymarketTimestamp);
   const sourceToReceiveMs = Math.max(0, receivedTimestamp - Math.min(bookmakerTimestamp, polymarketTimestamp));
   const receiveToProcessMs = Math.max(0, processedTimestamp - receivedTimestamp);
@@ -97,12 +149,15 @@ export function calculateArbitrage(input) {
       : suspicious ? 'Edge exceeds the safety ceiling and requires independent source verification.'
         : meetsThresholds ? null : 'Below edge or profit threshold.',
     theoreticalEdge,
+    rawArbRoiPct,
     executableEdge,
+    ...outcomeMetrics,
+    extremeArb,
     bestAsk,
     vwap: order.vwap,
     maxConsumedPrice: order.levelsUsed.at(-1)?.price ?? order.vwap,
     slippage: order.vwap - bestAsk,
-    availableLiquidityUsdc: asks.reduce((total, level) => total + level.price * level.shares, 0),
+    availableLiquidityUsdc: normalizedAsks.reduce((total, level) => total + level.price * level.shares, 0),
     bookmakerStakeRub,
     bookmakerMaxStakeRub,
     polymarketShares,

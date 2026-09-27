@@ -11,6 +11,7 @@ const $ = (selector) => document.querySelector(selector);
 const rub = new Intl.NumberFormat('ru-RU', { style: 'currency', currency: 'RUB', maximumFractionDigits: 0 });
 const decimal = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 4 });
 const percent = (value) => `${value >= 0 ? '+' : ''}${(value * 100).toFixed(2)}%`;
+const percentagePoints = (value) => `${value >= 0 ? '+' : ''}${Number(value).toFixed(2)}%`;
 const opportunityNotificationState = new Map();
 let browserAlertsEnabled = localStorage.getItem('arbpulse.browserAlerts') === 'enabled';
 let alertAudioContext = null;
@@ -207,15 +208,21 @@ function cardTemplate(item) {
   const independentlyVerified = item.bookmaker?.verification?.verified === true;
   const liveActionReady = liveReady && independentlyVerified;
   const mappingBlocked = item.status === 'UNVERIFIED_MAPPING';
+  const rawArbRoi = Number.isFinite(Number(item.rawArbRoiPct)) ? percentagePoints(item.rawArbRoiPct) : '—';
+  const guaranteedRoi = Number.isFinite(Number(item.executableGuaranteedRoiPct))
+    ? percentagePoints(item.executableGuaranteedRoiPct)
+    : item.executableEdge == null ? '—' : percent(item.executableEdge);
+  const guaranteedProfit = item.executableGuaranteedProfit ?? item.potentialProfitRub;
+  const totalCapital = item.totalCapitalRequired ?? item.deployedRub;
   const actionLabel = mappingBlocked ? 'TEAM MAPPING BLOCKED' : paper ? 'SIMULATE POLYMARKET' : !liveReady ? 'LIVE LOCKED' : independentlyVerified ? 'BUY ON POLYMARKET' : 'NEEDS 2ND SOURCE';
   return `<article class="opportunity-card ${executable ? 'executable' : ''}">
     <div class="card-head"><span class="sport">${escapeHtml(item.sport)} · ${escapeHtml(item.league)}</span><div class="card-badges"><span class="lifecycle ${escapeHtml(item.lifecycleStatus)}">${escapeHtml(item.lifecycleStatus)}</span><span class="status ${escapeHtml(item.status)}">${escapeHtml(item.status)}</span></div></div>
     <div class="match-line"><b>${escapeHtml(item.homeTeam)}</b><span>vs</span><b>${escapeHtml(item.awayTeam)}</b></div>
     <div class="leg-row"><div><small>${escapeHtml(item.bookmaker.name)} · ${escapeHtml(item.bookmaker.sourceName ?? 'SOURCE')}</small><b>${escapeHtml(item.bookmaker.outcome)}</b></div><b class="leg-price">@ ${decimal.format(item.bookmaker.odds)}</b></div>
     <div class="leg-row"><div><small>POLYMARKET</small><b>${escapeHtml(item.polymarket.outcome)}</b></div><b class="leg-price">${item.bestAsk ? decimal.format(item.bestAsk) : '—'}</b></div>
-    <div class="edge-panel"><div class="edge-box"><small>THEORETICAL EDGE</small><strong>${item.theoreticalEdge == null ? '—' : percent(item.theoreticalEdge)}</strong></div><div class="edge-box primary"><small>EXECUTABLE EDGE</small><strong>${item.executableEdge == null ? '—' : percent(item.executableEdge)}</strong></div></div>
+    <div class="edge-panel"><div class="edge-box"><small>RAW ARB ROI</small><strong>${rawArbRoi}</strong></div><div class="edge-box primary"><small>GUARANTEED ROI</small><strong>${guaranteedRoi}</strong></div></div>
     <div class="stake-row"><div><small>${escapeHtml(item.bookmaker.name)} STAKE</small><b>${item.bookmakerStakeRub ? rub.format(item.bookmakerStakeRub) : '—'}</b></div><div><small>POLYMARKET</small><b>${item.polymarketCostUsdc ? `${decimal.format(item.polymarketCostUsdc)} USDC` : '—'}</b></div></div>
-    <div class="stake-row"><div><small>POTENTIAL PROFIT</small><b class="${item.potentialProfitRub >= 0 ? 'pnl' : ''}">${item.potentialProfitRub == null ? '—' : signedRub(item.potentialProfitRub)}</b></div><div><small>MAX EXECUTABLE</small><b>${item.maxExecutableRub ? rub.format(item.maxExecutableRub) : '—'}</b></div></div>
+    <div class="stake-row"><div><small>GUARANTEED PROFIT</small><b class="${guaranteedProfit >= 0 ? 'pnl' : ''}">${guaranteedProfit == null ? '—' : signedRub(guaranteedProfit)}</b></div><div><small>TOTAL CAPITAL</small><b>${totalCapital ? rub.format(totalCapital) : '—'}</b></div></div>
     <div class="detail-grid"><div><small>VWAP</small><b>${item.vwap ? decimal.format(item.vwap) : '—'}</b></div><div><small>SLIPPAGE</small><b>${item.slippage == null ? '—' : decimal.format(item.slippage)}</b></div><div><small>LIQUIDITY</small><b>${item.availableLiquidityUsdc ? `$${decimal.format(item.availableLiquidityUsdc)}` : '—'}</b></div><div><small>QUOTE AGE</small><b>${item.quoteAgeMs == null ? '—' : `${Math.round(item.quoteAgeMs)} ms`}</b></div><div><small>LATENCY</small><b>${item.latencyMs == null ? '—' : `${Math.round(item.latencyMs)} ms`}</b></div><div><small>FEES</small><b>${item.feesRub == null ? '—' : rub.format(item.feesRub)}</b></div><div><small>LIFETIME</small><b>${formatDuration(item.lifetimeMs)}</b></div><div><small>EXECUTABLE TIME</small><b>${formatDuration(item.executableLifetimeMs)}</b></div><div><small>PEAK EDGE</small><b>${item.peakEdge == null ? '—' : percent(item.peakEdge)}</b></div><div><small>2ND SOURCE</small><b>${independentlyVerified ? 'VERIFIED' : 'REQUIRED'}</b></div></div>
     ${item.reason ? `<div class="card-reason">${escapeHtml(item.reason)}</div>` : ''}
     <div class="card-actions"><button class="execute-button" data-action="execute" data-id="${escapeHtml(item.id)}" ${executable && (paper || liveActionReady) ? '' : 'disabled'}>${actionLabel}</button><button class="link-button" data-action="bookmaker" data-id="${escapeHtml(item.id)}">OPEN ${escapeHtml(item.bookmaker.name)}</button></div>
