@@ -103,7 +103,7 @@ async function mapWithConcurrency(items, limit, mapper) {
 
 /** Public Gamma/CLOB adapter. It never uses a wallet, API key, cookie, or trading endpoint. */
 export class PolymarketPublicMarketDataConnector {
-  constructor({ fetchJson = defaultFetchJson, marketLimit = 100, marketCacheMs = 30_000, bookConcurrency = 4, emptyBookRetryMs = 1_000, bookRefreshMs = 10_000, webSocketFactory = null } = {}) {
+  constructor({ fetchJson = defaultFetchJson, marketLimit = 100, marketCacheMs = 30_000, bookConcurrency = 4, emptyBookRetryMs = 1_000, bookRefreshMs = 10_000, streamReplacementTimeoutMs = 10_000, webSocketFactory = null } = {}) {
     this.fetchJson = fetchJson;
     this.marketLimit = marketLimit;
     this.marketCacheMs = marketCacheMs;
@@ -113,11 +113,15 @@ export class PolymarketPublicMarketDataConnector {
     this.webSocketFactory = webSocketFactory;
     this.markets = [];
     this.marketsLoadedAt = 0;
+    this.marketsSourceDown = false;
     this.bookCache = new Map();
     this.bookFetchedAt = new Map();
     this.streamSocket = null;
     this.streamTokenSignature = '';
     this.streamConnected = false;
+    this.streamReplacementTimeoutMs = streamReplacementTimeoutMs;
+    this.streamTransitioning = false;
+    this.streamTransitionDeadline = 0;
     this.heartbeat = null;
     this.lastError = null;
     this.marketRequest = null;
@@ -147,12 +151,14 @@ export class PolymarketPublicMarketDataConnector {
     try { payload = await this.fetchJson(url.toString()); }
     catch (error) {
       this.lastError = error.message;
+      this.marketsSourceDown = true;
       this.marketRetryAt = Date.now() + 30_000;
       throw error;
     }
     const gammaMarkets = Array.isArray(payload) ? payload : (payload.data ?? payload.markets ?? []);
     this.markets = gammaMarkets.flatMap(mapGammaMarket).filter((market) => market.tokenId);
     this.marketsLoadedAt = now;
+    this.marketsSourceDown = false;
     this.lastError = null;
     return this.markets.map((market) => ({ ...market }));
   }
@@ -204,25 +210,45 @@ export class PolymarketPublicMarketDataConnector {
     });
   }
 
+  /** True while the market stream socket is open, or while a planned socket replacement is still within its grace window. */
+  isTransportConnected() {
+    if (this.streamConnected) return true;
+    return this.streamTransitioning && Date.now() < this.streamTransitionDeadline;
+  }
+
   ensureMarketStream(markets) {
     if (!this.webSocketFactory) return;
     const tokenIds = markets.map((market) => market.tokenId).sort();
     const signature = tokenIds.join(',');
-    if (this.streamSocket && this.streamTokenSignature === signature && this.streamSocket.readyState <= 1) return;
+    // A replacement socket that never opens inside the grace window must fall back to OFFLINE.
+    const transitionStale = this.streamTransitioning && Date.now() >= this.streamTransitionDeadline;
+    const socketUsable = Boolean(this.streamSocket) && this.streamTokenSignature === signature
+      && this.streamSocket.readyState <= 1 && (this.streamSocket.readyState === 1 || !transitionStale);
+    if (socketUsable) return;
     const previous = this.streamSocket;
+    // Only a rotation of an already healthy stream keeps the reported status stable;
+    // reconnecting after a real outage must stay visible as OFFLINE until the socket opens.
+    const keepStatusStable = this.isTransportConnected();
     this.streamSocket = null;
     this.streamConnected = false;
+    this.streamTransitioning = false;
+    this.streamTransitionDeadline = 0;
     if (previous?.readyState <= 1) previous.close();
     if (this.heartbeat) clearInterval(this.heartbeat);
     this.heartbeat = null;
     this.streamTokenSignature = signature;
     if (!markets.length) return;
+    if (keepStatusStable) {
+      this.streamTransitioning = true;
+      this.streamTransitionDeadline = Date.now() + this.streamReplacementTimeoutMs;
+    }
     const socket = this.webSocketFactory('wss://ws-subscriptions-clob.polymarket.com/ws/market');
     this.streamSocket = socket;
-    this.streamTokenSignature = signature;
     socket.addEventListener('open', () => {
       if (this.streamSocket !== socket) return;
       this.streamConnected = true;
+      this.streamTransitioning = false;
+      this.streamTransitionDeadline = 0;
       this.lastStreamMessageAt = Date.now();
       this.lastError = null;
       socket.send(JSON.stringify({ assets_ids: tokenIds, type: 'market', custom_feature_enabled: true }));
@@ -245,13 +271,19 @@ export class PolymarketPublicMarketDataConnector {
     });
     socket.addEventListener('close', () => {
       if (this.streamSocket !== socket) return;
+      // Real close (not a planned swap: a swapped-out socket is detached before close) -> OFFLINE.
       this.streamConnected = false;
+      this.streamTransitioning = false;
+      this.streamTransitionDeadline = 0;
       if (this.heartbeat) clearInterval(this.heartbeat);
       this.heartbeat = null;
     });
     socket.addEventListener('error', () => {
       if (this.streamSocket !== socket) return;
+      // A failed replacement socket also ends the grace window so status becomes OFFLINE.
       this.streamConnected = false;
+      this.streamTransitioning = false;
+      this.streamTransitionDeadline = 0;
       this.lastError = 'Polymarket market WebSocket connection failed.';
     });
   }
@@ -259,7 +291,17 @@ export class PolymarketPublicMarketDataConnector {
   getStatus() {
     const orderBookCount = [...this.bookCache.values()].filter((book) => book.asks.length).length;
     const freshBookCount = [...this.bookCache.values()].filter((book) => book.asks.length && Date.now() - book.receivedTimestamp <= this.bookRefreshMs).length;
-    return { source: 'live', connected: this.streamConnected || freshBookCount > 0 || (this.marketsLoadedAt > 0 && Date.now() - this.marketsLoadedAt <= this.marketCacheMs), realtime: this.streamConnected, lastError: this.lastError, marketCount: this.markets.length, orderBookCount, freshBookCount };
+    const transportConnected = this.isTransportConnected();
+    // Fresh REST books only stand in for status while no market stream is expected.
+    // Once a WebSocket transport is in play it alone decides ONLINE/OFFLINE, so a real
+    // disconnect stays visible and a planned socket swap never flips to OFFLINE.
+    const streamExpected = Boolean(this.webSocketFactory) && Boolean(this.streamTokenSignature);
+    // Market data is healthy while fresh REST books exist or the last Gamma reload succeeded
+    // recently / is in flight. The cache TTL alone must not read as an outage during a routine
+    // reload; a failed reload does, so real source failures stay visible as OFFLINE.
+    const marketSourceHealthy = this.marketsLoadedAt > 0 && (Boolean(this.marketRequest) || Date.now() - this.marketsLoadedAt <= this.marketCacheMs * 2);
+    const dataFresh = (freshBookCount > 0 || marketSourceHealthy) && !this.marketsSourceDown;
+    return { source: 'live', connected: transportConnected || (dataFresh && !streamExpected), transportConnected, realtime: transportConnected, lastError: this.lastError, marketCount: this.markets.length, orderBookCount, freshBookCount };
   }
 }
 
