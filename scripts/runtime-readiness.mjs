@@ -1,0 +1,20 @@
+import { execFileSync } from 'node:child_process';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { resolve, join } from 'node:path';
+import { formatStatus, loadLatestSummary, DEFAULT_DURATION_MS } from './paper-soak.mjs';
+
+const root = resolve(process.env.PAPER_SOAK_DATA_DIR ?? 'data/paper-soak');
+const baseUrl = process.env.ARBPULSE_RUNTIME_URL ?? `http://127.0.0.1:${process.env.PORT ?? 8789}`;
+const git = (...args) => execFileSync('git', args, { encoding: 'utf8' }).trim();
+const status = formatStatus(root);
+async function health() { try { const r = await fetch(`${baseUrl}/api/health`, { signal: AbortSignal.timeout(1500) }); return r.ok ? await r.json() : null; } catch { return null; } }
+function gitInfo() { const dirty = Boolean(git('status', '--porcelain')); return { head: git('rev-parse', 'HEAD'), branch: git('branch', '--show-current'), dirty }; }
+export async function cutoverCheck() { const g = gitInfo(); const h = await health(); const soakRunning = status.status === 'RUNNING'; const safety = h?.services?.trading ?? {}; const paper = h?.mode === 'paper' && h?.services?.trading?.liveTradingEnabled !== true; const conflict = /conflict|other getupdates/i.test(String(h?.services?.notifications?.commandError ?? '')); const ready = !soakRunning && !g.dirty && paper && !conflict; return { currentHead: g.head, branch: g.branch, git: g.dirty ? 'DIRTY' : 'CLEAN', soak: { ...status, durationTargetMs: DEFAULT_DURATION_MS }, runtime: { reachable: Boolean(h), url: baseUrl }, safety: { paperMode: h?.mode === 'paper', liveTradingEnabled: h?.services?.trading?.liveTradingEnabled ?? false, autoExecution: h?.services?.trading?.autoExecution ?? false }, telegram: { configured: h?.services?.notifications?.configured ?? null, receiverConflict: conflict, commandError: h?.services?.notifications?.commandError ?? null }, features: { telegramVerifyCallback: true, numericOddsReply: true, verifyLatest: true, latencyReport: true }, cutoverReady: ready ? 'YES' : 'NO' }; }
+export function cutoverPlan() { return ['POST-SOAK CUTOVER PLAN (READ-ONLY)', '1. Save final soak report.', '2. Confirm soak FINISHED.', '3. Stop old ArbPulse runtime.', '4. Confirm old server stopped.', '5. Start latest HEAD once.', '6. Verify only one Telegram getUpdates receiver.', '7. Verify PAPER flags.', '8. Verify API-Sport / Polymarket health.', '9. Verify Telegram connection.', '10. Test VERIFY callback without real betting.'].join('\n'); }
+export async function realReadiness() { const g = gitInfo(); const summary = loadLatestSummary(root); const h = await health(); const reasons = ['W1/W2 verification must be confirmed before real money.', 'Latency calibration evidence is not sufficient for production execution.', 'No verified executable PAPER-trade evidence is established.']; return { realMoneyReady: 'NO', reasons, current: { head: g.head, soakFinished: Boolean(summary?.endedAt), paperMode: h?.mode === 'paper', liveTradingEnabled: h?.services?.trading?.liveTradingEnabled ?? false, autoExecution: h?.services?.trading?.autoExecution ?? false, w1w2Verified: false, latencyCalibrationSamples: 0, liveSurvivalSamples: 0, prematchSurvivalSamples: 0, verifiedExecutablePaperTrades: summary?.bankroll?.verifiedExecutableTrades ?? 0, paperPnlAvailable: summary?.bankroll?.simulatedGuaranteedPnlRub != null } }; }
+export function finalSoak() { if (status.status === 'RUNNING') return { status: 'SOAK NOT FINISHED', progress: status }; const summary = loadLatestSummary(root); if (!summary) return { status: 'NO_SESSION' }; const path = join(root, `${summary.sessionId}-final-summary.json`); if (!existsSync(path)) writeFileSync(path, JSON.stringify(summary, null, 2)); return { status: 'FINAL SUMMARY READY', sessionId: summary.sessionId, path }; }
+const command = process.argv[2];
+if (command === 'cutover:check') console.log(JSON.stringify(await cutoverCheck(), null, 2));
+else if (command === 'cutover:plan') console.log(cutoverPlan());
+else if (command === 'real') console.log(JSON.stringify(await realReadiness(), null, 2));
+else if (command === 'final') console.log(JSON.stringify(finalSoak(), null, 2));
