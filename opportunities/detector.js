@@ -13,6 +13,23 @@ import {
   RejectionReason
 } from '../diagnostics/funnel.js';
 
+function sourceTime(record) {
+  return Object.hasOwn(record ?? {}, 'sourceTimestamp') ? record.sourceTimestamp : record?.timestamp;
+}
+
+function isFreshSourceRecord(record, now, maxQuoteAgeMs) {
+  const timestamp = Number(sourceTime(record));
+  return Number.isFinite(timestamp) && timestamp > 0 && timestamp <= now && now - timestamp <= maxQuoteAgeMs;
+}
+
+function matchedEventIdentity(record) {
+  if (record?.eventId) return `event:${record.eventId}`;
+  if (record?.conditionId) return `condition:${record.conditionId}`;
+  const teams = [normalizeTeamName(record?.homeTeam), normalizeTeamName(record?.awayTeam)].sort();
+  const startsAt = Date.parse(record?.startsAt);
+  return `${record?.discipline ?? record?.sport ?? 'unknown'}|${teams.join('|')}|${Number.isFinite(startsAt) ? startsAt : 'unknown'}`;
+}
+
 export class OpportunityDetector {
   constructor({ bookmakerConnector, polymarketConnector, repository, getSettings }) {
     this.bookmakerConnector = bookmakerConnector;
@@ -86,9 +103,9 @@ export class OpportunityDetector {
     const reconciledQuotes = reconcilePositionalOutcomeMappings(bookmakerQuotes, orderbooks);
     const selectedQuotes = selectPreferredBookmakerQuotes(reconciledQuotes);
     const maxQuoteAgeMs = settings.maxQuoteAgeMs;
-    const freshBookmakerQuotes = selectedQuotes.filter((quote) => now - (quote.sourceTimestamp ?? quote.timestamp) <= maxQuoteAgeMs).length;
+    const freshBookmakerQuotes = selectedQuotes.filter((quote) => isFreshSourceRecord(quote, now, maxQuoteAgeMs)).length;
     const staleBookmakerQuotes = selectedQuotes.length - freshBookmakerQuotes;
-    const freshPolymarketBooks = orderbooks.filter((book) => now - book.timestamp <= maxQuoteAgeMs).length;
+    const freshPolymarketBooks = orderbooks.filter((book) => isFreshSourceRecord(book, now, maxQuoteAgeMs)).length;
     const stalePolymarketBooks = orderbooks.length - freshPolymarketBooks;
     incrementFunnelCounter('bookmakerQuoteCandidates', selectedQuotes.length);
     incrementFunnelCounter('bookmakerQuotesFresh', freshBookmakerQuotes);
@@ -107,17 +124,24 @@ export class OpportunityDetector {
       );
       incrementFunnelCounter(verification.verified ? 'quotesVerifiedIndependent' : 'quotesVerificationFailed');
       if (!verification.verified) recordRejectionReason(RejectionReason.UNVERIFIED);
-      if (quote.requiresIndependentOrientation === true) {
+      if (typeof quote.orientationVerified === 'boolean' || quote.requiresIndependentOrientation === true) {
         incrementFunnelCounter('mappingCandidates');
-        incrementFunnelCounter(verification.verified ? 'mappingsVerified' : 'mappingsUnverified');
-        if (!verification.verified) recordRejectionReason(RejectionReason.UNVERIFIED_MAPPING);
+        incrementFunnelCounter(quote.orientationVerified === true ? 'mappingsVerified' : 'mappingsUnverified');
+        if (quote.orientationVerified !== true) recordRejectionReason(RejectionReason.UNVERIFIED_MAPPING);
       }
 
+      const eventMatches = orderbooks.filter((orderbook) => matchEvents(quote, orderbook));
+      const eventIdentities = new Set(eventMatches.map(matchedEventIdentity));
+      if (eventIdentities.size > 1) {
+        // Multiple same-participant fixtures inside the provider tolerance are
+        // ambiguous. Do not guess which rematch the quote belongs to.
+        recordRejectionReason(RejectionReason.TIME_WINDOW_MISMATCH);
+        continue;
+      }
       let eventMatched = false;
       let marketMatched = false;
       let oppositeOutcomeMatched = false;
-      for (const orderbook of orderbooks) {
-        if (!matchEvents(quote, orderbook)) continue;
+      for (const orderbook of eventMatches) {
         eventMatched = true;
         if (!matchMarkets(quote.market, orderbook.market)) continue;
         marketMatched = true;
@@ -138,18 +162,21 @@ export class OpportunityDetector {
           minPotentialProfitRub: settings.minPotentialProfitRub,
           minExecutableStakeRub: settings.minExecutableStakeRub,
           now,
-          bookmakerTimestamp: quote.sourceTimestamp ?? quote.timestamp,
-          polymarketTimestamp: orderbook.timestamp,
+          bookmakerTimestamp: sourceTime(quote),
+          polymarketTimestamp: sourceTime(orderbook),
           receivedTimestamp: Math.max(quote.receivedTimestamp, orderbook.receivedTimestamp),
           processedTimestamp: now,
           maxQuoteAgeMs: settings.maxQuoteAgeMs
         });
-        const orientationBlocked = quote.requiresIndependentOrientation === true && !verification.verified;
+        // Participant identity and independent price corroboration are separate
+        // safety properties. Price similarity can never prove which team W1/W2
+        // represents; only explicit orientation evidence may lift this block.
+        const orientationBlocked = quote.requiresIndependentOrientation === true && quote.orientationVerified !== true;
         const status = orientationBlocked && !['INVALID', 'STALE'].includes(calculation.state)
           ? 'UNVERIFIED_MAPPING'
           : calculation.state;
         const reason = orientationBlocked
-          ? 'Соответствие P1/P2 командам не подтверждено независимым источником. Исполнение заблокировано.'
+          ? 'Соответствие P1/P2 командам не подтверждено идентификатором участника или документированным контрактом провайдера. Исполнение заблокировано.'
           : calculation.reason;
         recordOpportunityStatus({ ...calculation, status });
         drafts.push({
@@ -175,14 +202,18 @@ export class OpportunityDetector {
             odds: quote.odds,
             url: quote.url,
             verification,
+            independentQuoteVerified: verification.verified,
+            orientationVerified: quote.orientationVerified === true,
+            orientationEvidence: quote.orientationEvidence ?? 'NONE',
+            orientationConflict: quote.orientationConflict ?? null,
             explicitOutcomeLabels: quote.explicitOutcomeLabels === true,
             providerOutcomeRole: quote.providerOutcomeRole ?? null,
             mappingVerification: quote.mappingVerification ?? null,
             mappingScore: quote.mappingScore ?? null
           },
           polymarket: { outcome: orderbook.outcome, tokenId: orderbook.tokenId, asks: orderbook.asks },
-          sourceTimestamps: { bookmaker: quote.sourceTimestamp ?? quote.timestamp, polymarket: orderbook.sourceTimestamp ?? orderbook.timestamp },
-          observedTimestamps: { bookmaker: quote.sourceTimestamp ?? quote.timestamp, polymarket: orderbook.sourceTimestamp ?? orderbook.timestamp },
+          sourceTimestamps: { bookmaker: sourceTime(quote), polymarket: sourceTime(orderbook) },
+          observedTimestamps: { bookmaker: sourceTime(quote), polymarket: sourceTime(orderbook) },
           ...calculation,
           status,
           reason
@@ -326,6 +357,8 @@ export function reconcilePositionalOutcomeMappings(quotes = [], orderbooks = [],
         candidate.homeTeam = explicitHome.homeTeam;
         candidate.awayTeam = explicitHome.awayTeam;
         candidate.requiresIndependentOrientation = false;
+        candidate.orientationVerified = true;
+        candidate.orientationEvidence = 'EXPLICIT_MAPPING_SOURCE';
         candidate.mappingVerification = `explicit:${explicitHome.sourceName}`;
         candidate.mappingScore = null;
       }

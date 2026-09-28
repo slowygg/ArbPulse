@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { ApiSportBookmakerConnector, applyApiSportStreamMessage, mapApiSportEvent, mapApiSportWinnerQuotes } from '../connectors/bookmakers/api_sport.js';
+import { ApiSportBookmakerConnector, OrientationEvidence, applyApiSportStreamMessage, mapApiSportEvent, mapApiSportWinnerQuotes } from '../connectors/bookmakers/api_sport.js';
 
 const match = {
   id: 17139693,
@@ -69,6 +69,48 @@ test('API-Sport keeps BetBoom and MelBet winner quotes separate', () => {
   assert.equal(quotes[0].maxStakeRub, 8_000);
   assert.equal(quotes[0].sourceTimestamp, 1_100);
   assert.equal(quotes[0].timestamp, 2_000);
+  assert.ok(quotes.every((quote) => quote.orientationVerified === false));
+  assert.ok(quotes.every((quote) => quote.orientationEvidence === OrientationEvidence.NONE));
+  assert.ok(quotes.every((quote) => quote.requiresIndependentOrientation === true));
+});
+
+test('API-Sport verifies orientation from explicit provider participant IDs only when they match the event', () => {
+  const explicit = structuredClone(match);
+  explicit.homeTeam.id = 101;
+  explicit.awayTeam.id = 202;
+  explicit.oddsBk.betboom.markets[0].stakes[0].teamId = 101;
+  explicit.oddsBk.betboom.markets[0].stakes[1].teamId = 202;
+  const quotes = mapApiSportWinnerQuotes(explicit, { bookmakers: ['betboom'] });
+  assert.deepEqual(quotes.map((quote) => [quote.outcome, quote.orientationVerified, quote.orientationEvidence]), [
+    ['BESTIA Academy', true, OrientationEvidence.PROVIDER_TEAM_ID],
+    ['Rush', true, OrientationEvidence.PROVIDER_TEAM_ID]
+  ]);
+  assert.ok(quotes.every((quote) => quote.requiresIndependentOrientation === false));
+
+  const mismatch = structuredClone(explicit);
+  mismatch.oddsBk.betboom.markets[0].stakes[0].teamId = 999;
+  const [blocked] = mapApiSportWinnerQuotes(mismatch, { bookmakers: ['betboom'] });
+  assert.equal(blocked.orientationVerified, false);
+  assert.equal(blocked.orientationEvidence, OrientationEvidence.NONE);
+  assert.equal(blocked.orientationConflict, 'TEAM_ID_MISMATCH');
+  assert.equal(blocked.requiresIndependentOrientation, true);
+});
+
+test('API-Sport verifies explicit participant names and explicit home/away keys without trusting W1/W2', () => {
+  const named = structuredClone(match);
+  named.oddsBk.betboom.markets[0].stakes[0].teamName = 'BESTIA Academy';
+  named.oddsBk.betboom.markets[0].stakes[1].teamName = 'Rush';
+  assert.ok(mapApiSportWinnerQuotes(named, { bookmakers: ['betboom'] })
+    .every((quote) => quote.orientationEvidence === OrientationEvidence.PROVIDER_TEAM_NAME));
+
+  const sided = structuredClone(match);
+  sided.oddsBk.betboom.markets[0].stakeKeys = ['home_win', 'away_win'];
+  sided.oddsBk.betboom.markets[0].stakes = [
+    { key: 'home_win', name: { en: 'Home Win' }, factor: 1.7 },
+    { key: 'away_win', name: { en: 'Away Win' }, factor: 2.02 }
+  ];
+  assert.ok(mapApiSportWinnerQuotes(sided, { bookmakers: ['betboom'] })
+    .every((quote) => quote.orientationEvidence === OrientationEvidence.PROVIDER_EXPLICIT_HOME_AWAY));
 });
 
 test('API-Sport accepts CS2 and Dota 2 but rejects games outside the current scope', () => {
@@ -127,6 +169,18 @@ test('API-Sport preserves bookmaker and line freshness metadata', () => {
   assert.notEqual(quote.mappingOnly, true);
 });
 
+test('API-Sport does not manufacture or clamp source timestamps', () => {
+  const missing = structuredClone(match);
+  delete missing.oddsBk.betboom.updatedAt;
+  assert.equal(mapApiSportWinnerQuotes(missing, { bookmakers: ['betboom'], observedAt: 2_000 })[0].sourceTimestamp, null);
+
+  const future = structuredClone(match);
+  future.oddsBk.betboom.updatedAt = 3_000;
+  const [quote] = mapApiSportWinnerQuotes(future, { bookmakers: ['betboom'], observedAt: 2_000 });
+  assert.equal(quote.sourceTimestamp, 3_000);
+  assert.equal(quote.quoteAgeMs, 0);
+});
+
 test('API-Sport never guesses a winner outcome from array position', () => {
   const ambiguous = structuredClone(match);
   ambiguous.oddsBk.betboom.markets[0].stakeKeys = [];
@@ -142,6 +196,47 @@ test('API-Sport never guesses a winner outcome from array position', () => {
     mapApiSportWinnerQuotes(reversed, { bookmakers: ['betboom'] }).map((quote) => [quote.outcome, quote.odds]),
     [['Rush', 5.5], ['BESTIA Academy', 1.08]]
   );
+});
+
+test('API-Sport never falls back from map/period markets to Match Winner', () => {
+  const variants = [
+    { name: { en: 'Map 1 Winner' }, oddsStage: 'map1' },
+    { name: { en: 'Map 2 Winner' }, oddsStage: 'map2' },
+    { name: { en: 'Series Map Handicap' }, oddsStage: 'match' },
+    { name: { en: 'Round Winner' }, oddsStage: 'round1' },
+    { name: { en: 'Winner' }, oddsStage: 'map' },
+    { name: { en: 'Map Winner' }, oddsStage: null }
+  ];
+  for (const variant of variants) {
+    const fixture = structuredClone(match);
+    Object.assign(fixture.oddsBk.betboom.markets[0], variant);
+    assert.deepEqual(mapApiSportWinnerQuotes(fixture, { bookmakers: ['betboom'] }), []);
+  }
+
+  const reordered = structuredClone(match);
+  const mapMarket = structuredClone(reordered.oddsBk.betboom.markets[0]);
+  mapMarket.name = { en: 'Map 1 Winner' };
+  mapMarket.oddsStage = 'map1';
+  reordered.oddsBk.betboom.markets = [mapMarket, reordered.oddsBk.betboom.markets[0]];
+  assert.equal(mapApiSportWinnerQuotes(reordered, { bookmakers: ['betboom'] }).length, 2);
+  reordered.oddsBk.betboom.markets.reverse();
+  assert.equal(mapApiSportWinnerQuotes(reordered, { bookmakers: ['betboom'] }).length, 2);
+});
+
+test('API-Sport rejects draw-inclusive and wrong-scope winner markets', () => {
+  const drawInclusive = structuredClone(match);
+  drawInclusive.oddsBk.betboom.markets[0].stakeKeys = ['w1', 'x', 'w2'];
+  drawInclusive.oddsBk.betboom.markets[0].stakes = [
+    { key: 'w1', factor: 2.1 }, { key: 'x', name: { en: 'Draw' }, factor: 3.2 }, { key: 'w2', factor: 2.5 }
+  ];
+  assert.deepEqual(mapApiSportWinnerQuotes(drawInclusive, { bookmakers: ['betboom'] }), []);
+
+  for (const [name, stage] of [['Series Handicap', 'match'], ['Total Maps', 'match'], ['Round Moneyline', 'round1']]) {
+    const wrongScope = structuredClone(match);
+    wrongScope.oddsBk.betboom.markets[0].name = { en: name };
+    wrongScope.oddsBk.betboom.markets[0].oddsStage = stage;
+    assert.deepEqual(mapApiSportWinnerQuotes(wrongScope, { bookmakers: ['betboom'] }), []);
+  }
 });
 
 test('API-Sport maps supported live quotes with an explicit live phase', () => {

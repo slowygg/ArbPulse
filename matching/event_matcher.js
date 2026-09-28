@@ -9,10 +9,22 @@ export function matchEvents(bookmakerEvent, polymarketEvent) {
   const bookmakerDiscipline = esportsDiscipline(bookmakerEvent);
   const polymarketDiscipline = esportsDiscipline(polymarketEvent);
   if (bookmakerDiscipline && polymarketDiscipline && bookmakerDiscipline !== polymarketDiscipline) return false;
+  const bookmakerPhase = eventPhase(bookmakerEvent);
+  const polymarketPhase = eventPhase(polymarketEvent);
+  if (bookmakerPhase && polymarketPhase && bookmakerPhase !== polymarketPhase) return false;
   const bookmakerStart = Date.parse(bookmakerEvent.startsAt);
   const polymarketStart = Date.parse(polymarketEvent.startsAt);
   return Number.isFinite(bookmakerStart) && Number.isFinite(polymarketStart)
     && Math.abs(bookmakerStart - polymarketStart) <= 2 * 60 * 60_000;
+}
+
+function eventPhase(event) {
+  const explicit = String(event?.phase ?? '').toLowerCase();
+  if (['live', 'prematch'].includes(explicit)) return explicit;
+  const status = String(event?.providerRawStatus ?? event?.status ?? '').toLowerCase().replace(/[^a-z0-9]+/g, '');
+  if (['inprogress', 'live'].includes(status)) return 'live';
+  if (['notstarted', 'pending', 'scheduled', 'upcoming'].includes(status)) return 'prematch';
+  return null;
 }
 
 function esportsDiscipline(event) {

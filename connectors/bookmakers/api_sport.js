@@ -1,5 +1,6 @@
 import { BookmakerConnector } from './base.js';
 import { matchEvents } from '../../matching/event_matcher.js';
+import { normalizeTeamName } from '../../normalization/teams.js';
 import { RequestGate, retryAfterMs } from '../request_gate.js';
 
 const API_BASE = 'https://api.api-sport.ru/v2';
@@ -16,12 +17,21 @@ const BOOKMAKER_URLS = new Map([
   ['marathon', 'https://www.marathonbet.com/']
 ]);
 
+export const OrientationEvidence = Object.freeze({
+  PROVIDER_TEAM_ID: 'PROVIDER_TEAM_ID',
+  PROVIDER_TEAM_NAME: 'PROVIDER_TEAM_NAME',
+  PROVIDER_EXPLICIT_HOME_AWAY: 'PROVIDER_EXPLICIT_HOME_AWAY',
+  DOCUMENTED_PROVIDER_CONTRACT: 'DOCUMENTED_PROVIDER_CONTRACT',
+  NONE: 'NONE'
+});
+
 const asArray = (value) => Array.isArray(value) ? value : Object.values(value ?? {});
 const numeric = (value) => {
   const parsed = Number(value);
   return Number.isFinite(parsed) ? parsed : null;
 };
 const localized = (value) => typeof value === 'string' ? value : value?.en ?? value?.ru ?? '';
+const compactToken = (value) => String(value ?? '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
 const isoDate = (value) => {
   const date = new Date(value);
   return Number.isNaN(date.getTime()) ? null : date.toISOString();
@@ -98,8 +108,21 @@ async function defaultFetchJson(url, apiKey) {
   if (response.ok) return payload;
   const details = payload?.message ?? payload?.error?.message ?? payload?.error ?? `HTTP ${response.status}`;
   const error = new Error(`API-Sport request failed: ${details}`);
+  error.httpStatus = response.status;
+  error.code = response.status === 401 ? 'AUTH_REJECTED'
+    : response.status === 403 ? 'ENTITLEMENT_OR_FORBIDDEN'
+      : response.status === 429 ? 'RATE_LIMITED' : 'PROVIDER_ERROR';
   error.retryAfterMs = retryAfterMs(response.headers.get('retry-after'));
   throw error;
+}
+
+function classifyApiSportError(error) {
+  if (error?.code) return String(error.code);
+  if (error?.httpStatus === 401 || /unauthori[sz]ed|invalid.+key/i.test(error?.message ?? '')) return 'AUTH_REJECTED';
+  if (error?.httpStatus === 403 || /forbidden|entitlement/i.test(error?.message ?? '')) return 'ENTITLEMENT_OR_FORBIDDEN';
+  if (error?.httpStatus === 429 || isDailyQuotaError(error) || /rate.?limit|quota/i.test(error?.message ?? '')) return 'RATE_LIMITED';
+  if (/timeout|timed out|network|fetch failed|econn|enotfound|abort/i.test(error?.message ?? '')) return 'NETWORK_ERROR';
+  return 'PROVIDER_ERROR';
 }
 
 export function mapApiSportEvent(match) {
@@ -150,6 +173,84 @@ function winnerIndex(stake, market, index) {
   return meanings.size === 1 ? [...meanings][0] : -1;
 }
 
+function explicitParticipantIds(stake) {
+  return [
+    stake?.teamId,
+    stake?.participantId,
+    stake?.team?.id,
+    stake?.participant?.id,
+    stake?.outcome?.teamId,
+    stake?.outcome?.participantId,
+    stake?.selection?.teamId,
+    stake?.selection?.participantId
+  ].filter((value) => value !== undefined && value !== null && value !== '').map(String);
+}
+
+function explicitParticipantNames(stake) {
+  return [
+    stake?.teamName,
+    stake?.participantName,
+    stake?.team?.name,
+    stake?.participant?.name,
+    stake?.outcome?.teamName,
+    stake?.outcome?.participantName,
+    stake?.outcome?.name,
+    stake?.selection?.teamName,
+    stake?.selection?.participantName,
+    stake?.selection?.name,
+    stake?.label,
+    stake?.choice,
+    typeof stake?.outcome === 'string' ? stake.outcome : null,
+    localized(stake?.name)
+  ].filter((value) => typeof value === 'string' && value.trim());
+}
+
+function explicitHomeAwayIndex(stake, market, index) {
+  const values = [stake?.key, stake?.stakeKey, stake?.code, localized(stake?.name), asArray(market?.stakeKeys)[index]]
+    .map(compactToken)
+    .filter(Boolean);
+  const meanings = new Set(values.flatMap((value) => {
+    if (['home', 'homewin', 'winhome', 'победахозяев'].includes(value)) return [0];
+    if (['away', 'awaywin', 'winaway', 'победагостей'].includes(value)) return [1];
+    return [];
+  }));
+  return meanings.size === 1 ? [...meanings][0] : -1;
+}
+
+/**
+ * Resolve participant orientation only from identity-bearing provider fields.
+ * Positional W1/W2 labels intentionally remain unverified until API-Sport
+ * publishes a contract that binds them to Match.homeTeam/awayTeam.
+ */
+export function resolveApiSportOrientation(match, stake, market, index) {
+  const homeId = match?.homeTeam?.id;
+  const awayId = match?.awayTeam?.id;
+  const ids = explicitParticipantIds(stake);
+  if (ids.length) {
+    const matches = new Set(ids.flatMap((id) => {
+      const sides = [];
+      if (homeId !== undefined && homeId !== null && String(homeId) === id) sides.push(0);
+      if (awayId !== undefined && awayId !== null && String(awayId) === id) sides.push(1);
+      return sides;
+    }));
+    if (matches.size === 1) return { teamIndex: [...matches][0], verified: true, evidence: OrientationEvidence.PROVIDER_TEAM_ID, conflict: null };
+    return { teamIndex: winnerIndex(stake, market, index), verified: false, evidence: OrientationEvidence.NONE, conflict: 'TEAM_ID_MISMATCH' };
+  }
+
+  const homeName = normalizeTeamName(match?.homeTeam?.name);
+  const awayName = normalizeTeamName(match?.awayTeam?.name);
+  const names = explicitParticipantNames(stake).map(normalizeTeamName).filter(Boolean);
+  if (names.length && homeName && awayName && homeName !== awayName) {
+    const matches = new Set(names.flatMap((name) => name === homeName ? [0] : name === awayName ? [1] : []));
+    if (matches.size === 1) return { teamIndex: [...matches][0], verified: true, evidence: OrientationEvidence.PROVIDER_TEAM_NAME, conflict: null };
+    if (matches.size > 1) return { teamIndex: winnerIndex(stake, market, index), verified: false, evidence: OrientationEvidence.NONE, conflict: 'AMBIGUOUS_TEAM_NAME' };
+  }
+
+  const explicitSide = explicitHomeAwayIndex(stake, market, index);
+  if (explicitSide >= 0) return { teamIndex: explicitSide, verified: true, evidence: OrientationEvidence.PROVIDER_EXPLICIT_HOME_AWAY, conflict: null };
+  return { teamIndex: winnerIndex(stake, market, index), verified: false, evidence: OrientationEvidence.NONE, conflict: null };
+}
+
 function optionalSourceTime(value, observedAt) {
   if (value === undefined || value === null || value === '') return null;
   let parsed = typeof value === 'string' && !/^\d+(?:\.\d+)?$/.test(value)
@@ -158,19 +259,27 @@ function optionalSourceTime(value, observedAt) {
   if (!Number.isFinite(parsed) || parsed <= 0) return null;
   // API providers sometimes serialize Unix seconds even when the documented field is milliseconds.
   if (parsed >= 1_000_000_000 && parsed < 1_000_000_000_000) parsed *= 1_000;
-  return Math.min(parsed, observedAt);
+  return parsed;
 }
 
 function wholeMatchMarket(candidate) {
-  const keys = asArray(candidate?.stakeKeys).map((key) => String(key).toLowerCase());
+  const keys = asArray(candidate?.stakeKeys).map(compactToken);
   const name = localized(candidate?.name);
-  if (/\b(map|карта|round|period|set)\b/i.test(name)) return false;
+  if (/\b(map|карта|round|period|set|handicap|spread|total)\b/i.test(name)) return false;
   const rawStage = candidate?.oddsStage ?? candidate?.stage ?? candidate?.period;
   if (rawStage !== undefined && rawStage !== null && rawStage !== '') {
     const stage = String(rawStage?.slug ?? rawStage?.key ?? rawStage?.name ?? rawStage).toLowerCase().replace(/[^a-z0-9]+/g, '');
     if (!['match', 'matchwinner', 'fullmatch', 'fullgame', 'overall'].includes(stage)) return false;
   }
-  return !candidate?.hasArgument && keys.includes('w1') && keys.includes('w2');
+  const hasWinnerPair = (keys.includes('w1') && keys.includes('w2'))
+    || (keys.includes('homewin') && keys.includes('awaywin'));
+  const stakeLabels = asArray(candidate?.stakes).flatMap((stake, index) => [
+    stake?.key, stake?.stakeKey, stake?.code, localized(stake?.name), asArray(candidate?.stakeKeys)[index]
+  ]).map(compactToken).filter(Boolean);
+  const drawInclusive = [...keys, ...stakeLabels].some((key) => ['x', 'draw', 'tie', 'ничья'].includes(key));
+  // A draw-inclusive 3-way board is not equivalent to the two-outcome hedge.
+  // Extra provider outcomes are rejected rather than silently ignored.
+  return !candidate?.hasArgument && hasWinnerPair && !drawInclusive && asArray(candidate?.stakes).length === 2;
 }
 
 function isActiveMatch(match, now = Date.now()) {
@@ -198,14 +307,17 @@ export function mapApiSportWinnerQuotes(match, {
     if (!market) continue;
     const teams = [event.homeTeam, event.awayTeam];
     asArray(market.stakes).forEach((stake, index) => {
-      const teamIndex = winnerIndex(stake, market, index);
+      const orientation = resolveApiSportOrientation(match, stake, market, index);
+      const teamIndex = orientation.teamIndex;
       const line = asArray(stake?.lines).find((candidate) => candidate?.argument === undefined || candidate?.argument === null || candidate?.argument === '')
         ?? (asArray(stake?.lines).length === 1 ? asArray(stake?.lines)[0] : null);
       const odds = numeric(stake?.factor) ?? numeric(line?.factor);
       if (teamIndex < 0 || !teams[teamIndex] || odds === null || odds <= 1) return;
       const bookmakerUpdatedAt = optionalSourceTime(board.updatedAt ?? board.changedAt, observedAt);
       const lineUpdatedAt = optionalSourceTime(line?.dateUpdateMs ?? line?.changedAt ?? stake?.dateUpdateMs ?? stake?.changedAt, observedAt);
-      const sourceTimestamp = lineUpdatedAt ?? bookmakerUpdatedAt ?? observedAt;
+      // Receipt time is not source freshness. Missing provider timestamps stay
+      // unknown so the detector can fail closed instead of rejuvenating a line.
+      const sourceTimestamp = lineUpdatedAt ?? bookmakerUpdatedAt ?? null;
       const outcomeKey = teamIndex === 0 ? 'w1' : 'w2';
       quotes.push({
         ...event,
@@ -227,12 +339,17 @@ export function mapApiSportWinnerQuotes(match, {
         timestamp: observedAt,
         receivedTimestamp: observedAt,
         receivedAt: observedAt,
-        quoteAgeMs: Math.max(0, observedAt - sourceTimestamp),
+        quoteAgeMs: Number.isFinite(sourceTimestamp) ? Math.max(0, observedAt - sourceTimestamp) : null,
         processedTimestamp: Date.now(),
         url: BOOKMAKER_URLS.get(bookmakerSlug) ?? null,
         sourcePriority: 10,
-        requiresIndependentOrientation: true,
-        providerOutcomeRole: outcomeKey
+        orientationVerified: orientation.verified,
+        orientationEvidence: orientation.evidence,
+        orientationConflict: orientation.conflict,
+        requiresIndependentOrientation: !orientation.verified,
+        providerOutcomeRole: orientation.verified ? (teamIndex === 0 ? 'home' : 'away') : outcomeKey,
+        providerOutcomeKey: outcomeKey,
+        independentQuoteVerified: false
       });
     });
   }
@@ -275,6 +392,7 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
     this.lastStreamMessageAt = 0;
     this.streamError = null;
     this.lastError = apiKey ? null : 'API_SPORT_API_KEY is not configured.';
+    this.lastErrorClass = apiKey ? null : 'NOT_CONFIGURED';
     this.lastSuccessAt = 0;
     this.quotaBlockedUntil = 0;
     this.requestGate = new RequestGate();
@@ -313,9 +431,11 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
         const matches = asArray(payload?.matches ?? payload?.data ?? payload).filter((match) => mapApiSportEvent(match)).map((match) => ({ ...match, receivedTimestamp: fetchedAt }));
         this.batches.set(date, { fetchedAt, matches });
         this.lastSuccessAt = fetchedAt;
+        this.lastErrorClass = null;
         this.streamNeedsResync = false;
         this.quotaBlockedUntil = 0;
       } catch (error) {
+        this.lastErrorClass = classifyApiSportError(error);
         errors.push(`${date}: ${String(error.message).split(this.apiKey).join('[redacted]')}`);
         if (isDailyQuotaError(error)) {
           const now = Date.now();
@@ -483,9 +603,32 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
       BOOKMAKER_NAMES.get(slug) ?? slug,
       matches.filter((match) => match.hasBkOdds?.[slug]).length
     ]));
+    const now = Date.now();
+    const configured = Boolean(this.apiKey && this.bookmakers.length);
+    const retryAt = Math.max(this.quotaBlockedUntil, this.requestGate.retryAt) || null;
+    const retryInFlight = this.requestGate.inFlight > 0;
+    const authPaused = ['AUTH_REJECTED', 'ENTITLEMENT_OR_FORBIDDEN', 'RATE_LIMITED'].includes(this.lastErrorClass);
+    const realFailure = ['NETWORK_ERROR', 'PROVIDER_ERROR'].includes(this.lastErrorClass);
+    const connected = this.streamConnected || Boolean(configured && this.lastSuccessAt && now >= this.quotaBlockedUntil && !this.requestGate.blocked && !realFailure);
+    const status = !configured ? 'PAUSED'
+      : retryInFlight ? 'RETRYING'
+        : authPaused ? 'PAUSED'
+          : connected ? 'ONLINE'
+            : realFailure ? 'OFFLINE' : 'CONNECTING';
+    const quoteCount = matches.reduce((total, match) => total + mapApiSportWinnerQuotes(match, {
+      bookmakers: this.bookmakers,
+      observedAt: match.receivedTimestamp ?? now
+    }).length, 0);
     return {
       source: this.streamConnected ? 'api-sport-websocket' : 'api-sport-rest',
-      connected: this.streamConnected || Boolean(this.apiKey && this.lastSuccessAt && Date.now() >= this.quotaBlockedUntil && !this.requestGate.blocked),
+      configured,
+      credentialPresent: Boolean(this.apiKey),
+      status,
+      statusReason: !configured ? 'NOT_CONFIGURED' : this.lastErrorClass,
+      connected,
+      transportConnected: this.streamConnected,
+      transportStatus: this.streamConnected ? 'ONLINE' : retryInFlight ? 'CONNECTING' : connected ? 'SNAPSHOT' : 'OFFLINE',
+      dataStatus: quoteCount > 0 ? 'FRESH_OR_CACHED' : matches.length ? 'EMPTY' : 'NO_EVENTS',
       realtime: this.streamConnected && this.streamReady,
       streamSubscribed: this.streamSubscribed,
       streamReady: this.streamReady,
@@ -493,12 +636,19 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
       bookmaker: this.name,
       bookmakers: this.bookmakers.map((slug) => BOOKMAKER_NAMES.get(slug) ?? slug),
       availability,
-      quotaBlocked: Date.now() < this.quotaBlockedUntil,
+      quotaBlocked: now < this.quotaBlockedUntil,
       quotaBlockedUntil: this.quotaBlockedUntil || null,
-      nextRetryAt: Math.max(this.quotaBlockedUntil, this.requestGate.retryAt) || null,
-      retryPaused: Date.now() < this.quotaBlockedUntil || this.requestGate.blocked,
+      nextRetryAt: retryAt,
+      retryAt,
+      retryPaused: now < this.quotaBlockedUntil || this.requestGate.blocked || authPaused,
+      retryInFlight,
       lastError: this.streamError ?? this.lastError,
+      lastErrorClass: this.streamError ? 'NETWORK_ERROR' : this.lastErrorClass,
       fixtureCount: matches.length,
+      eventCount: matches.length,
+      quoteCount,
+      quotesFetched: quoteCount,
+      bookmakerCoverage: availability,
       lastSuccessAt: this.lastSuccessAt || null,
       realtimeMatchCount: this.streamMatches.size,
       lastStreamMessageAt: this.lastStreamMessageAt || null

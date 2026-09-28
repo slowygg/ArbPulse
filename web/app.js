@@ -1,4 +1,5 @@
 import { acceptSnapshot, isPositiveOpportunity, withFreshness } from './realtime.js';
+import { bookmakerProviderModel, meaningfulProviderTransition, polymarketProviderModel } from './provider-status.js';
 import { KNOWN_BOOKMAKERS, KNOWN_DISCIPLINES, getBookmakerLabel, getDisciplineLabel, matchesBookmakerFilter, matchesDisciplineFilter } from '../utils/alert-filters.js';
 
 const FILTER_KEY = 'arbpulse.liveFilters.v2';
@@ -166,20 +167,9 @@ function renderProviders() {
 function providerModels() {
   const bookmaker = state.health?.services?.bookmaker ?? {};
   const sources = Array.isArray(bookmaker.sources) ? bookmaker.sources : (bookmaker.source ? [bookmaker] : []);
-  const models = sources.map((source) => {
-    const name = sourceName(source);
-    const reference = source.referenceOnly === true;
-    const limited = source.mappingOnly === true;
-    const connected = source.connected === true;
-    const tone = connected ? reference ? 'reference' : limited ? 'limited' : 'online' : source.nextRetryAt > Date.now() ? 'degraded' : 'offline';
-    const quotes = source.actionableQuoteCount ?? source.quoteCount ?? source.quotesFetched;
-    const detail = connected
-      ? `${source.realtime ? 'realtime' : 'snapshot'} · ${source.fixtureCount ?? source.eventsFetched ?? 0} events${Number.isFinite(Number(quotes)) ? ` · ${quotes} quotes` : ''}`
-      : source.nextRetryAt > Date.now() ? `retry ${formatClock(source.nextRetryAt)}` : cleanProviderError(source.lastError ?? 'not configured');
-    return { name, tone, label: reference ? 'REFERENCE' : limited ? 'LIMITED' : connected ? 'ONLINE' : tone === 'degraded' ? 'PAUSED' : 'OFFLINE', detail, raw: source };
-  });
+  const models = sources.map((source) => bookmakerProviderModel(source));
   const polymarket = state.health?.services?.polymarket ?? {};
-  models.push({ name: 'Polymarket', tone: polymarket.connected ? 'online' : 'offline', label: polymarket.connected ? (polymarket.realtime ? 'REALTIME' : 'ONLINE') : 'OFFLINE', detail: polymarket.connected ? `${polymarket.freshBookCount ?? polymarket.marketCount ?? 0} fresh books` : cleanProviderError(polymarket.lastError ?? 'market data unavailable'), raw: polymarket });
+  models.push(polymarketProviderModel(polymarket));
   return models;
 }
 
@@ -236,7 +226,8 @@ function recordProviderActivity(providers) {
   for (const provider of providers) {
     const previous = state.providerStates.get(provider.name);
     state.providerStates.set(provider.name, provider.label);
-    if (previous && previous !== provider.label) pushActivity(provider.tone === 'online' ? 'confirmed' : 'warning', `${provider.name} · ${previous} → ${provider.label}`);
+    const transition = meaningfulProviderTransition(previous, provider.label);
+    if (transition) pushActivity(provider.tone === 'online' ? 'confirmed' : 'warning', `${provider.name} · ${transition}`);
   }
 }
 
@@ -389,8 +380,6 @@ function normalizePhase(value, startsAt) { const normalized = String(value ?? ''
 function guaranteedRoi(item) { const direct = Number(item.executableGuaranteedRoiPct); return Number.isFinite(direct) ? direct : Number(item.executableEdge) * 100; }
 function guaranteedProfit(item) { const direct = Number(item.executableGuaranteedProfit ?? item.potentialProfitRub); return Number.isFinite(direct) ? direct : -Infinity; }
 function serviceConnected(service, sourcePattern) { return (service.sources ?? [service]).some((source) => source.connected && String(source.source ?? '').includes(sourcePattern)); }
-function sourceName(source) { return ({ 'api-sport-rest': 'API-Sport', 'api-sport-websocket': 'API-Sport' })[source.source] ?? source.bookmaker ?? source.source ?? 'API-Sport'; }
-function cleanProviderError(value) { return String(value ?? '').replace(/https?:\/\/\S+/gi, '[redacted-url]').replace(/[?&](token|key|api_key)=[^&\s]+/gi, '$1=[redacted]').slice(0, 120); }
 function funnelLabel(key) { return ({ bookmakerEventsFetched: 'Bookmaker events fetched', bookmakerQuotesFetched: 'Bookmaker quotes fetched', bookmakerQuoteCandidates: 'Quote candidates', bookmakerQuotesFresh: 'Fresh candidate quotes', bookmakerQuotesStale: 'Stale candidate quotes', polymarketEventsFetched: 'Polymarket events fetched', eventCandidatePairs: 'Comparison attempts', eventsMatched: 'Events matched', marketCandidates: 'Market candidates', marketsMatched: 'Markets matched', positiveOpportunities: 'Positive opportunities', executableOpportunities: 'Executable opportunities', telegramEligible: 'Telegram eligible' })[key] ?? key.replace(/([A-Z])/g, ' $1').toLowerCase(); }
 function numberOrDash(value) { return Number.isFinite(Number(value)) ? decimal.format(Number(value)) : '—'; }
 function moneyOrDash(value) { return Number.isFinite(value) ? rub.format(value) : '—'; }

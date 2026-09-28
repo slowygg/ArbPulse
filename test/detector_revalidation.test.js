@@ -69,6 +69,26 @@ test('detector blocks an executable P1/P2 quote until its team mapping is indepe
   database.close();
 });
 
+test('detector fails closed when two rematches are both inside the matching tolerance', () => {
+  const database = openDatabase(':memory:');
+  const repository = new Repository(database);
+  const now = Date.now();
+  const base = { sport: 'esports', discipline: 'cs2', phase: 'prematch', league: 'CS2', homeTeam: 'Alpha', awayTeam: 'Beta', market: 'winner' };
+  const quote = {
+    ...base, id: 'quote', startsAt: new Date(now + 60 * 60_000).toISOString(), outcome: 'Alpha', odds: 2.4,
+    bookmakerName: 'BetBoom', bookmakerSlug: 'betboom', sourceName: 'API-Sport', maxStakeRub: 10_000, stakeStepRub: 10,
+    timestamp: now, sourceTimestamp: now, receivedTimestamp: now, orientationVerified: true, requiresIndependentOrientation: false
+  };
+  const book = (eventId, offsetMs) => ({
+    ...base, id: `book:${eventId}`, eventId, startsAt: new Date(now + 60 * 60_000 + offsetMs).toISOString(), outcome: 'Beta',
+    tokenId: `token:${eventId}`, source: 'polymarket-live', asks: [{ price: 0.35, shares: 1_000 }],
+    timestamp: now, sourceTimestamp: now, receivedTimestamp: now
+  });
+  const detector = new OpportunityDetector({ repository, getSettings: () => ({ ...defaults, minPotentialProfitRub: 0 }), bookmakerConnector: {}, polymarketConnector: {} });
+  assert.deepEqual(detector.buildDrafts([quote], [book('first', 0), book('second', 30 * 60_000)], now), []);
+  database.close();
+});
+
 test('positional team mapping is reconciled per event only when the complete price pairs clearly agree', () => {
   const event = { sport: 'esports', league: 'CS2', startsAt: '2030-01-01T12:00:00Z', market: 'winner', sourceName: 'API-Sport', bookmakerName: 'MelBet', requiresIndependentOrientation: true };
   const k27Quotes = [

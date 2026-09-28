@@ -13,17 +13,21 @@ export class RequestGate {
     this.retryAt = 0;
     this.lastAttemptAt = null;
     this.failures = 0;
+    this.pending = 0;
+    this.inFlight = 0;
     this.tail = Promise.resolve();
   }
 
   get blocked() { return this.now() < this.retryAt; }
 
   run(operation) {
+    this.pending += 1;
     const result = this.tail.then(async () => {
       if (this.blocked) throw new Error('Provider requests are paused until the next retry.');
       const wait = this.lastAttemptAt === null ? 0 : this.minGapMs - (this.now() - this.lastAttemptAt);
       if (wait > 0) await this.sleep(wait);
       this.lastAttemptAt = this.now();
+      this.inFlight += 1;
       try {
         const value = await operation();
         this.failures = 0;
@@ -35,8 +39,11 @@ export class RequestGate {
         const delay = Math.max(Number(error.retryAfterMs) || 0, quota ? 60 * 60_000 : Math.min(30_000 * 2 ** (this.failures - 1), 5 * 60_000));
         this.retryAt = this.now() + delay;
         throw error;
+      } finally {
+        this.inFlight = Math.max(0, this.inFlight - 1);
       }
     });
+    result.finally(() => { this.pending = Math.max(0, this.pending - 1); }).catch(() => {});
     this.tail = result.catch(() => {});
     return result;
   }
