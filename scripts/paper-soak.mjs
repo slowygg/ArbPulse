@@ -1,0 +1,256 @@
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+export const DEFAULT_DURATION_MS = 24 * 60 * 60_000;
+export const DEFAULT_INTERVAL_MS = 3_000;
+export const PAPER_BANKROLL_RUB = 20_000;
+
+const sleep = (ms) => new Promise((resolvePromise) => setTimeout(resolvePromise, ms));
+const finite = (value) => Number.isFinite(Number(value)) ? Number(value) : null;
+
+function percentile(values, ratio) {
+  const sorted = values.filter(Number.isFinite).sort((a, b) => a - b);
+  if (!sorted.length) return null;
+  const index = Math.min(sorted.length - 1, Math.max(0, Math.ceil(ratio * sorted.length) - 1));
+  return sorted[index];
+}
+
+export function isUnverifiedCandidate(candidate) {
+  return candidate?.bookmaker?.orientationVerified !== true
+    || String(candidate?.status ?? '').toUpperCase() === 'UNVERIFIED_MAPPING'
+    || String(candidate?.blockReason ?? '').toUpperCase() === 'UNVERIFIED_MAPPING';
+}
+
+export function normalizeCandidate(candidate, observedAt = Date.now()) {
+  const unverified = isUnverifiedCandidate(candidate);
+  const bookmakerTimestamp = finite(candidate?.observedTimestamps?.bookmaker);
+  const polymarketTimestamp = finite(candidate?.observedTimestamps?.polymarket);
+  const executable = !unverified && candidate?.status === 'EXECUTABLE' && candidate?.actionable !== false;
+  const capitalRequiredRub = finite(candidate?.totalCapitalRequired ?? candidate?.deployedRub ?? candidate?.capitalRequiredRub);
+  return {
+    candidateId: String(candidate?.id ?? candidate?.matchKey ?? ''),
+    firstSeenAt: finite(candidate?.firstSeenAt ?? candidate?.firstSeen) ?? observedAt,
+    lastSeenAt: finite(candidate?.lastSeenAt ?? candidate?.lastSeen) ?? observedAt,
+    lifetimeMs: finite(candidate?.lifetimeMs),
+    discipline: candidate?.discipline ?? null,
+    phase: candidate?.phase ?? null,
+    teamA: candidate?.homeTeam ?? null,
+    teamB: candidate?.awayTeam ?? null,
+    bookmaker: candidate?.bookmaker?.name ?? null,
+    bookmakerSelection: candidate?.bookmaker?.outcome ?? null,
+    bookmakerOdds: finite(candidate?.bookmaker?.odds),
+    polymarketSelection: candidate?.polymarket?.outcome ?? null,
+    polymarketPrice: finite(candidate?.bestAsk ?? candidate?.vwap),
+    rawRoiPct: finite(candidate?.rawArbRoiPct),
+    bookmakerQuoteAgeMs: bookmakerTimestamp === null ? null : Math.max(0, observedAt - bookmakerTimestamp),
+    polymarketBookAgeMs: polymarketTimestamp === null ? null : Math.max(0, observedAt - polymarketTimestamp),
+    polymarketLiquidity: finite(candidate?.availableLiquidityUsdc),
+    orientationVerified: !unverified,
+    blockReason: unverified ? 'UNVERIFIED_MAPPING' : (candidate?.blockReason ?? candidate?.status ?? null),
+    actionable: executable,
+    capitalRequiredRub,
+    executableProfit: executable ? finite(candidate?.executableGuaranteedProfit ?? candidate?.potentialProfitRub) : null,
+    guaranteedProfit: executable ? finite(candidate?.executableGuaranteedProfit ?? candidate?.potentialProfitRub) : null,
+    guaranteedRoiPct: executable ? finite(candidate?.executableGuaranteedRoiPct) : null,
+    alertAttempted: null,
+    alertSent: null,
+    alertFailed: null
+  };
+}
+
+function emptySummary(startedAt, sessionId) {
+  return {
+    sessionId,
+    startedAt,
+    lastSampleAt: startedAt,
+    endedAt: null,
+    durationMs: 0,
+    uptimeMs: 0,
+    downtimeMs: 0,
+    downtimePeriods: [],
+    runtimeErrors: 0,
+    samples: 0,
+    providerExtraRequests: 0,
+    paperMode: true,
+    liveTradingEnabled: false,
+    autoExecution: false,
+    bankroll: {
+      initialRub: PAPER_BANKROLL_RUB,
+      theoreticalCandidates: 0,
+      potentialTurnoverRub: 0,
+      potentialRawRoiPct: { min: null, average: null, median: null, p75: null, p90: null, max: null },
+      verifiedExecutableTrades: 0,
+      simulatedGuaranteedPnlRub: 0
+    },
+    providers: { apiSport: {}, polymarket: {} },
+    matching: {},
+    candidates: {
+      totalObservations: 0, uniqueCandidateIds: 0, theoretical: 0, blocked: 0,
+      unverifiedMapping: 0, verifiedActionable: 0, candidatesPerHour: 0, candidatesPer24h: 0
+    },
+    rawRoiPct: { min: null, average: null, median: null, p75: null, p90: null, max: null },
+    candidateLifetimeMs: { median: null, p75: null, p90: null, max: null },
+    byBookmaker: {}, byDiscipline: {}, byPhase: {}, telegram: { configured: false, alertsAttempted: 0, alertsSent: 0, alertsFailed: 0 },
+    _candidateIds: {}, _rawRois: [], _lifetimes: [], _lastTelegramAttemptAt: null, _lastTelegramSuccessAt: null, _lastTelegramError: null
+  };
+}
+
+export function createSoakAggregator({ sessionId = 'paper-soak', startedAt = Date.now() } = {}) {
+  return emptySummary(startedAt, sessionId);
+}
+
+function updateStats(stats, values) {
+  const finiteValues = values.filter(Number.isFinite);
+  if (!finiteValues.length) return { min: null, average: null, median: null, p75: null, p90: null, max: null };
+  return {
+    min: Math.min(...finiteValues), average: finiteValues.reduce((sum, value) => sum + value, 0) / finiteValues.length,
+    median: percentile(finiteValues, 0.5), p75: percentile(finiteValues, 0.75), p90: percentile(finiteValues, 0.9), max: Math.max(...finiteValues)
+  };
+}
+
+export function updateAggregator(summary, sample, observedAt = Date.now()) {
+  summary.lastSampleAt = observedAt;
+  summary.samples += 1;
+  summary.durationMs = Math.max(0, observedAt - summary.startedAt);
+  const online = sample?.health?.services?.bookmaker?.connected === true || sample?.health?.services?.polymarket?.connected === true;
+  if (online) summary.uptimeMs += sample.sampleIntervalMs ?? 0;
+  if (sample?.error) {
+    summary.runtimeErrors += 1;
+    if (!summary.downtimePeriods.length || summary.downtimePeriods.at(-1).endedAt) summary.downtimePeriods.push({ startedAt: observedAt, endedAt: null });
+  } else if (summary.downtimePeriods.at(-1)?.endedAt === null) {
+    summary.downtimePeriods.at(-1).endedAt = observedAt;
+  }
+  summary.downtimeMs = summary.downtimePeriods.reduce((total, period) => total + (period.endedAt ?? observedAt) - period.startedAt, 0);
+  const health = sample.health ?? {};
+  const api = health.services?.bookmaker ?? {};
+  const poly = health.services?.polymarket ?? {};
+  summary.providers.apiSport = {
+    status: api.status ?? null, restRequestsSession: finite(api.restRequestsSession) ?? 0, restRequestsToday: finite(api.restRequestsToday) ?? 0,
+    wsFrames: finite(api.wsFrames) ?? 0, wsOddsDeltas: finite(api.wsOddsDeltas) ?? 0, freshQuotes: finite(api.bookmakerCoverage ? Object.values(api.bookmakerCoverage).reduce((sum, item) => sum + (finite(item.freshQuotes) ?? 0), 0) : null),
+    staleQuotes: finite(sample.funnel?.current?.counts?.bookmakerQuotesStale) ?? 0, lastWsUpdateAt: api.lastWsUpdateAt ?? null
+  };
+  summary.providers.polymarket = { status: poly.status ?? null, freshBooks: finite(poly.freshBookCount) ?? 0, staleBooks: finite(poly.staleBookCount) ?? 0, lastBookUpdateAt: poly.lastOrderBookUpdateAt ?? null };
+  summary.matching = { ...(sample.funnel?.current?.counts ?? {}) };
+  const candidates = Array.isArray(sample.opportunities) ? sample.opportunities : [];
+  for (const raw of candidates) {
+    const candidate = normalizeCandidate(raw, observedAt);
+    if (!candidate.candidateId) continue;
+    summary.candidates.totalObservations += 1;
+    summary._candidateIds[candidate.candidateId] = candidate;
+    summary._rawRois.push(candidate.rawRoiPct);
+    summary._lifetimes.push(candidate.lifetimeMs);
+    if (candidate.orientationVerified) summary.candidates.verifiedActionable += candidate.actionable ? 1 : 0;
+    else { summary.candidates.theoretical += 1; summary.candidates.blocked += 1; }
+    if (String(candidate.blockReason).toUpperCase() === 'UNVERIFIED_MAPPING') summary.candidates.unverifiedMapping += 1;
+    for (const [bucket, value] of [['byBookmaker', candidate.bookmaker], ['byDiscipline', candidate.discipline], ['byPhase', candidate.phase]]) {
+      if (!value) continue;
+      summary[bucket][value] = (summary[bucket][value] ?? 0) + 1;
+    }
+    if (Number.isFinite(candidate.capitalRequiredRub)) summary.bankroll.potentialTurnoverRub += candidate.capitalRequiredRub;
+    if (candidate.actionable) {
+      summary.bankroll.verifiedExecutableTrades += 1;
+      summary.bankroll.simulatedGuaranteedPnlRub += candidate.guaranteedProfit ?? 0;
+    }
+  }
+  summary.candidates.uniqueCandidateIds = Object.keys(summary._candidateIds).length;
+  summary.bankroll.theoreticalCandidates = summary.candidates.theoretical;
+  const hours = Math.max(summary.durationMs / 3_600_000, 1 / 3_600_000);
+  summary.candidates.candidatesPerHour = summary.candidates.uniqueCandidateIds / hours;
+  summary.candidates.candidatesPer24h = summary.candidates.candidatesPerHour * 24;
+  summary.rawRoiPct = updateStats(summary, summary._rawRois);
+  summary.bankroll.potentialRawRoiPct = summary.rawRoiPct;
+  summary.candidateLifetimeMs = updateStats(summary, summary._lifetimes);
+  const notifications = health.services?.notifications ?? {};
+  summary.telegram.configured = notifications.configured === true;
+  if (notifications.lastAttemptAt && notifications.lastAttemptAt !== summary._lastTelegramAttemptAt) summary.telegram.alertsAttempted += 1;
+  if (notifications.lastSuccessAt && notifications.lastSuccessAt !== summary._lastTelegramSuccessAt) summary.telegram.alertsSent += 1;
+  if (notifications.lastError && notifications.lastError !== summary._lastTelegramError) summary.telegram.alertsFailed += 1;
+  summary._lastTelegramAttemptAt = notifications.lastAttemptAt ?? summary._lastTelegramAttemptAt;
+  summary._lastTelegramSuccessAt = notifications.lastSuccessAt ?? summary._lastTelegramSuccessAt;
+  summary._lastTelegramError = notifications.lastError ?? summary._lastTelegramError;
+  return summary;
+}
+
+export function publicSummary(summary) {
+  const { _candidateIds, _rawRois, _lifetimes, _lastTelegramAttemptAt, _lastTelegramSuccessAt, _lastTelegramError, ...safe } = summary;
+  return { ...safe, candidates: { ...safe.candidates, uniqueCandidateIds: Object.keys(_candidateIds ?? {}).length } };
+}
+
+function localFiles(root = resolve('data', 'paper-soak')) {
+  mkdirSync(root, { recursive: true });
+  return root;
+}
+
+function sessionId(now = Date.now()) { return new Date(now).toISOString().replace(/[-:.TZ]/g, '').slice(0, 14); }
+function latestSession(root) {
+  if (!existsSync(root)) return null;
+  const files = readdirSync(root).filter((file) => file.endsWith('.jsonl')).sort();
+  return files.at(-1) ? join(root, files.at(-1)) : null;
+}
+
+async function readRuntime(baseUrl) {
+  const get = async (path) => {
+    const response = await fetch(`${baseUrl}${path}`, { signal: AbortSignal.timeout(8_000) });
+    if (!response.ok) throw new Error(`runtime HTTP ${response.status}`);
+    return response.json();
+  };
+  const [health, funnel, opportunities] = await Promise.all([
+    get('/api/health'), get('/api/diagnostics/funnel'), get('/api/opportunities?includeStale=true&includeDisappeared=true')
+  ]);
+  return { health, funnel, opportunities: opportunities.opportunities ?? [] };
+}
+
+export async function runSoak({ baseUrl = process.env.ARBPULSE_RUNTIME_URL ?? `http://127.0.0.1:${process.env.PORT ?? 8789}`, durationMs = DEFAULT_DURATION_MS, intervalMs = DEFAULT_INTERVAL_MS, root = resolve('data', 'paper-soak'), now = Date.now } = {}) {
+  const startedAt = now();
+  const id = sessionId(startedAt);
+  const directory = localFiles(root);
+  const jsonlPath = join(directory, `${id}.jsonl`);
+  const summaryPath = join(directory, `${id}-summary.json`);
+  let summary = createSoakAggregator({ sessionId: id, startedAt });
+  appendFileSync(jsonlPath, `${JSON.stringify({ type: 'session', sessionId: id, startedAt, durationMs, intervalMs, bankrollRub: PAPER_BANKROLL_RUB, providerExtraRequests: 0 })}\n`);
+  let previousAt = startedAt;
+  while (now() - startedAt < durationMs) {
+    const sampleAt = now();
+    try {
+      const runtime = await readRuntime(baseUrl);
+      summary = updateAggregator(summary, { ...runtime, sampleIntervalMs: sampleAt - previousAt }, sampleAt);
+      appendFileSync(jsonlPath, `${JSON.stringify({ type: 'sample', observedAt: sampleAt, ...runtime, opportunities: runtime.opportunities.map((item) => normalizeCandidate(item, sampleAt)) })}\n`);
+    } catch (error) {
+      summary = updateAggregator(summary, { error: String(error.message).slice(0, 200), sampleIntervalMs: sampleAt - previousAt }, sampleAt);
+      appendFileSync(jsonlPath, `${JSON.stringify({ type: 'downtime', observedAt: sampleAt, error: 'RUNTIME_UNAVAILABLE' })}\n`);
+    }
+    previousAt = sampleAt;
+    writeFileSync(summaryPath, JSON.stringify(publicSummary(summary), null, 2));
+    await sleep(Math.max(1_000, intervalMs));
+  }
+  summary.endedAt = now();
+  summary.durationMs = summary.endedAt - summary.startedAt;
+  writeFileSync(summaryPath, JSON.stringify(publicSummary(summary), null, 2));
+  return { id, jsonlPath, summaryPath, summary: publicSummary(summary) };
+}
+
+export function loadLatestSummary(root = resolve('data', 'paper-soak')) {
+  const file = latestSession(root);
+  if (!file) return null;
+  const summaryPath = file.replace(/\.jsonl$/, '-summary.json');
+  return existsSync(summaryPath) ? JSON.parse(readFileSync(summaryPath, 'utf8')) : null;
+}
+
+export function formatStatus(root = resolve('data', 'paper-soak')) {
+  const file = latestSession(root);
+  if (!file) return { status: 'STOPPED', sessionId: null };
+  const first = readFileSync(file, 'utf8').split(/\r?\n/).find(Boolean);
+  const session = first ? JSON.parse(first) : {};
+  const summary = loadLatestSummary(root);
+  const running = !summary?.endedAt;
+  return { status: running ? 'RUNNING' : 'STOPPED', sessionId: session.sessionId ?? basename(file, '.jsonl'), elapsedMs: (summary?.lastSampleAt ?? Date.now()) - (session.startedAt ?? Date.now()), samples: summary?.samples ?? 0, lastSampleAt: summary?.lastSampleAt ?? null, dataPath: file };
+}
+
+if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
+  const command = process.argv[2] ?? 'soak';
+  const root = resolve(process.env.PAPER_SOAK_DATA_DIR ?? 'data/paper-soak');
+  if (command === 'report') console.log(JSON.stringify(loadLatestSummary(root) ?? { status: 'NO_SESSION' }, null, 2));
+  else if (command === 'status') console.log(JSON.stringify(formatStatus(root), null, 2));
+  else runSoak({ root }).then((result) => console.log(JSON.stringify({ status: 'STOPPED', ...result }, null, 2))).catch((error) => { console.error(error.message); process.exitCode = 1; });
+}

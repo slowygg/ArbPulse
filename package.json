@@ -15,6 +15,9 @@
     "check:runtime": "node scripts/check-runtime.mjs",
     "check:api-sport": "node scripts/check-provider-access.mjs",
     "check:api-sport-live": "node scripts/check-api-sport-live.mjs",
+    "paper:soak": "node scripts/paper-soak.mjs soak",
+    "paper:soak:report": "node scripts/paper-soak.mjs report",
+    "paper:soak:status": "node scripts/paper-soak.mjs status",
     "test": "node --test"
   },
   "engines": {
