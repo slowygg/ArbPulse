@@ -17,7 +17,7 @@ function parseList(value) {
 }
 
 function numeric(value) { const parsed = Number(value); return Number.isFinite(parsed) ? parsed : null; }
-function sourceTimestamp(value, fallback) { const parsed = numeric(value); return parsed && parsed > 0 ? parsed : fallback; }
+function sourceTimestamp(value, fallback = null) { const parsed = numeric(value); return parsed && parsed > 0 ? parsed : fallback; }
 
 /** Converts a Gamma API market into one neutral record per tradable outcome token. */
 export function mapGammaMarket(market) {
@@ -45,7 +45,7 @@ export function mapClobOrderBook(book, receivedTimestamp = Date.now()) {
     .map((level) => ({ price: numeric(level.price), shares: numeric(level.size ?? level.shares) }))
     .filter((level) => level.price !== null && level.price > 0 && level.price < 1 && level.shares !== null && level.shares > 0)
     .sort((a, b) => a.price - b.price);
-  return { tokenId: String(book?.asset_id ?? book?.assetId ?? book?.token_id ?? book?.tokenId ?? ''), conditionId: book?.market ?? book?.condition_id ?? null, timestamp: sourceTimestamp(book?.timestamp, receivedTimestamp), receivedTimestamp, processedTimestamp: Date.now(), asks };
+  return { tokenId: String(book?.asset_id ?? book?.assetId ?? book?.token_id ?? book?.tokenId ?? ''), conditionId: book?.market ?? book?.condition_id ?? null, timestamp: sourceTimestamp(book?.timestamp), receivedTimestamp, processedTimestamp: Date.now(), asks };
 }
 
 /** Applies public market-stream events to a token-indexed order-book cache. */
@@ -127,6 +127,7 @@ export class PolymarketPublicMarketDataConnector {
     this.marketRequest = null;
     this.marketRetryAt = 0;
     this.lastStreamMessageAt = 0;
+    this.lastSuccessAt = 0;
   }
 
   async getMarkets({ force = false } = {}) {
@@ -158,6 +159,7 @@ export class PolymarketPublicMarketDataConnector {
     const gammaMarkets = Array.isArray(payload) ? payload : (payload.data ?? payload.markets ?? []);
     this.markets = gammaMarkets.flatMap(mapGammaMarket).filter((market) => market.tokenId);
     this.marketsLoadedAt = now;
+    this.lastSuccessAt = now;
     this.marketsSourceDown = false;
     this.lastError = null;
     return this.markets.map((market) => ({ ...market }));
@@ -189,6 +191,7 @@ export class PolymarketPublicMarketDataConnector {
         const book = mapClobOrderBook(await this.fetchJson(url.toString()), Date.now());
         if (book.tokenId !== market.tokenId) throw new Error('CLOB book token does not match the requested token.');
         this.bookCache.set(market.tokenId, book);
+        this.lastSuccessAt = Date.now();
         return book;
       });
       const rejected = results.find((result) => result.status === 'rejected');
@@ -250,6 +253,7 @@ export class PolymarketPublicMarketDataConnector {
       this.streamTransitioning = false;
       this.streamTransitionDeadline = 0;
       this.lastStreamMessageAt = Date.now();
+      this.lastSuccessAt = this.lastStreamMessageAt;
       this.lastError = null;
       socket.send(JSON.stringify({ assets_ids: tokenIds, type: 'market', custom_feature_enabled: true }));
       this.heartbeat = setInterval(() => {
@@ -263,6 +267,7 @@ export class PolymarketPublicMarketDataConnector {
     socket.addEventListener('message', (message) => {
       if (this.streamSocket !== socket) return;
       this.lastStreamMessageAt = Date.now();
+      this.lastSuccessAt = this.lastStreamMessageAt;
       if (message.data === 'PONG') return;
       try {
         const parsed = JSON.parse(String(message.data));
@@ -281,16 +286,23 @@ export class PolymarketPublicMarketDataConnector {
     socket.addEventListener('error', () => {
       if (this.streamSocket !== socket) return;
       // A failed replacement socket also ends the grace window so status becomes OFFLINE.
+      this.streamSocket = null;
       this.streamConnected = false;
       this.streamTransitioning = false;
       this.streamTransitionDeadline = 0;
+      if (this.heartbeat) clearInterval(this.heartbeat);
+      this.heartbeat = null;
       this.lastError = 'Polymarket market WebSocket connection failed.';
+      if (socket.readyState <= 1) socket.close();
     });
   }
 
   getStatus() {
     const orderBookCount = [...this.bookCache.values()].filter((book) => book.asks.length).length;
-    const freshBookCount = [...this.bookCache.values()].filter((book) => book.asks.length && Date.now() - book.receivedTimestamp <= this.bookRefreshMs).length;
+    const now = Date.now();
+    const freshBookCount = [...this.bookCache.values()].filter((book) => book.asks.length
+      && Number.isFinite(book.timestamp) && book.timestamp > 0 && book.timestamp <= now
+      && now - book.timestamp <= this.bookRefreshMs).length;
     const transportConnected = this.isTransportConnected();
     // Fresh REST books only stand in for status while no market stream is expected.
     // Once a WebSocket transport is in play it alone decides ONLINE/OFFLINE, so a real
@@ -299,9 +311,33 @@ export class PolymarketPublicMarketDataConnector {
     // Market data is healthy while fresh REST books exist or the last Gamma reload succeeded
     // recently / is in flight. The cache TTL alone must not read as an outage during a routine
     // reload; a failed reload does, so real source failures stay visible as OFFLINE.
-    const marketSourceHealthy = this.marketsLoadedAt > 0 && (Boolean(this.marketRequest) || Date.now() - this.marketsLoadedAt <= this.marketCacheMs * 2);
+    const marketSourceHealthy = this.marketsLoadedAt > 0 && (Boolean(this.marketRequest) || now - this.marketsLoadedAt <= this.marketCacheMs * 2);
     const dataFresh = (freshBookCount > 0 || marketSourceHealthy) && !this.marketsSourceDown;
-    return { source: 'live', connected: transportConnected || (dataFresh && !streamExpected), transportConnected, realtime: transportConnected, lastError: this.lastError, marketCount: this.markets.length, orderBookCount, freshBookCount };
+    const connected = transportConnected || (dataFresh && !streamExpected);
+    const dataStatus = this.marketsSourceDown ? 'SOURCE_DOWN'
+      : freshBookCount > 0 ? 'FRESH'
+        : orderBookCount > 0 ? 'STALE'
+          : this.markets.length > 0 ? 'EMPTY' : marketSourceHealthy ? 'NO_MARKETS' : 'STALE';
+    return {
+      source: 'live',
+      status: connected ? 'ONLINE' : 'OFFLINE',
+      connected,
+      transportConnected,
+      transportStatus: transportConnected ? 'ONLINE' : this.streamTransitioning ? 'REPLACING' : 'OFFLINE',
+      dataStatus,
+      realtime: transportConnected,
+      lastError: this.lastError,
+      marketCount: this.markets.length,
+      orderBookCount,
+      freshBookCount,
+      lastSuccessAt: this.lastSuccessAt || null,
+      marketsLoadedAt: this.marketsLoadedAt || null,
+      marketReloadInFlight: Boolean(this.marketRequest),
+      marketRetryAt: this.marketRetryAt || null,
+      streamTransitioning: this.streamTransitioning,
+      streamTransitionDeadline: this.streamTransitionDeadline || null,
+      lastStreamMessageAt: this.lastStreamMessageAt || null
+    };
   }
 }
 

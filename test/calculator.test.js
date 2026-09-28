@@ -145,6 +145,72 @@ test('zero, NaN, and infinite odds fail closed', () => {
   }
 });
 
+test('missing, future, and out-of-order timestamps fail closed', () => {
+  const cases = [
+    { bookmakerTimestamp: undefined },
+    { bookmakerTimestamp: 1_001 },
+    { polymarketTimestamp: 1_001 },
+    { receivedTimestamp: 900 },
+    { processedTimestamp: 999, receivedTimestamp: 1_000 }
+  ];
+  for (const timestamps of cases) {
+    const result = calculateArbitrage(executableInput(timestamps));
+    assert.equal(result.state, 'INVALID');
+    assert.match(result.reason, /timestamp/i);
+  }
+});
+
+test('invalid capital limits and stake steps fail closed without looping', () => {
+  for (const override of [
+    { bankRub: 0 }, { bookmakerMaxStakeRub: Number.POSITIVE_INFINITY },
+    { bookmakerStakeStepRub: 0 }, { maxBankPerOpportunityRub: NaN }, { maxSingleOrderRub: -1 }
+  ]) assert.equal(calculateArbitrage(executableInput(override)).state, 'INVALID');
+});
+
+test('boundary prices, liquidity, fees, and extreme edges remain fail-safe', () => {
+  const nearOne = calculateArbitrage(executableInput({ odds: 1.01, asks: [{ price: 0.01, shares: 10_000 }] }));
+  assert.notEqual(nearOne.state, 'EXECUTABLE');
+
+  const tinyLiquidity = calculateArbitrage(executableInput({ asks: [{ price: 0.2, shares: 0.001 }] }));
+  assert.equal(tinyLiquidity.state, 'THEORETICAL');
+
+  const feeErased = calculateArbitrage(executableInput({ odds: 2.1, asks: [{ price: 0.45, shares: 10_000 }], polymarketFeeRate: 0.3 }));
+  assert.ok(feeErased.rawArbRoiPct > 0);
+  assert.ok(feeErased.executableGuaranteedRoiPct <= 0);
+  assert.notEqual(feeErased.state, 'EXECUTABLE');
+
+  const extreme = calculateArbitrage(executableInput({ odds: 6, asks: [{ price: 0.1, shares: 10_000 }] }));
+  assert.equal(extreme.state, 'EXECUTABLE');
+  assert.ok(extreme.executableGuaranteedRoiPct > 40);
+  assert.equal(extreme.extremeArb, true);
+});
+
+test('deterministic executable samples preserve settlement invariants', () => {
+  let seed = 0x5eed1234;
+  const random = () => {
+    seed = (1664525 * seed + 1013904223) >>> 0;
+    return seed / 0x1_0000_0000;
+  };
+  let executableSamples = 0;
+  for (let index = 0; index < 250; index += 1) {
+    const odds = 1.2 + random() * 4.8;
+    const ask = 0.02 + random() * 0.9;
+    const result = calculateArbitrage(executableInput({
+      odds,
+      asks: [{ price: ask, shares: 10 + random() * 2_000 }],
+      bookmakerStakeStepRub: [1, 10, 50, 100][index % 4],
+      polymarketFeeRate: random() * 0.02
+    }));
+    if (result.state !== 'EXECUTABLE') continue;
+    executableSamples += 1;
+    const minimum = Math.min(...Object.values(result.profitByOutcome));
+    assert.ok(minimum >= -1e-7, 'an executable sample must not hide a losing outcome');
+    assert.ok(Math.abs(result.executableGuaranteedProfit - minimum) < 1e-7);
+    assert.ok(Math.abs(result.executableGuaranteedRoiPct - minimum / result.totalCapitalRequired * 100) < 1e-7);
+  }
+  assert.ok(executableSamples > 10, 'the deterministic sample should exercise executable outcomes');
+});
+
 test('event aliases match only after normalisation', () => {
   assert.equal(normalizeTeamName('NAVI'), 'natus vincere');
   assert.equal(matchEvents(
@@ -170,6 +236,19 @@ test('event matching infers esports from a Polymarket league when sport is unkno
 test('event matching rejects same-team rematches outside a two-hour window', () => {
   const event = { sport: 'esports', league: 'CS2', homeTeam: 'Spirit', awayTeam: 'NAVI', startsAt: '2026-09-23T18:00:00.000Z' };
   assert.equal(matchEvents(event, { ...event, startsAt: '2026-09-23T20:00:01.000Z' }), false);
+});
+
+test('event matching keeps LIVE and PREMATCH phases separate when both providers identify phase', () => {
+  const event = { sport: 'esports', league: 'CS2', homeTeam: 'Alpha', awayTeam: 'Beta', startsAt: '2026-09-23T18:00:00.000Z' };
+  assert.equal(matchEvents({ ...event, phase: 'live' }, { ...event, phase: 'prematch' }), false);
+  assert.equal(matchEvents({ ...event, status: 'inprogress' }, { ...event, status: 'notstarted' }), false);
+  assert.equal(matchEvents({ ...event, phase: 'live' }, { ...event, phase: 'live' }), true);
+});
+
+test('event matching accepts reversed participants but still rejects ambiguous duplicates', () => {
+  const event = { sport: 'esports', league: 'Dota 2', homeTeam: 'Alpha', awayTeam: 'Beta', startsAt: '2026-09-23T18:00:00.000Z' };
+  assert.equal(matchEvents(event, { ...event, homeTeam: 'Beta', awayTeam: 'Alpha' }), true);
+  assert.equal(matchEvents(event, { ...event, homeTeam: 'Alpha', awayTeam: 'Team Alpha' }), false);
 });
 
 test('event matching treats a generic Team prefix as optional', () => {

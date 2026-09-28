@@ -59,9 +59,9 @@ export function calculateArbitrage(input) {
     minPotentialProfitRub = 0,
     minExecutableStakeRub = 0,
     now = Date.now(),
-    bookmakerTimestamp = now,
-    polymarketTimestamp = now,
-    receivedTimestamp = now,
+    bookmakerTimestamp,
+    polymarketTimestamp,
+    receivedTimestamp,
     processedTimestamp = now,
     maxQuoteAgeMs = 1_000
   } = input;
@@ -71,9 +71,20 @@ export function calculateArbitrage(input) {
     .filter((level) => Number.isFinite(level.price) && level.price > 0 && level.price <= 1
       && Number.isFinite(level.shares) && level.shares > 0) : [];
   const bestAsk = normalizedAsks.length ? Math.min(...normalizedAsks.map((level) => level.price)) : NaN;
+  const capitalInputs = [bankRub, bookmakerMaxStakeRub, bookmakerStakeStepRub, maxBankPerOpportunityRub, maxSingleOrderRub]
+    .map(Number);
   if (![odds, bestAsk, usdcRubRate, polymarketFeeRate].every((value) => Number.isFinite(Number(value)))
+    || !capitalInputs.every((value) => Number.isFinite(value) && value > 0)
     || odds <= 1 || bestAsk <= 0 || usdcRubRate <= 0 || polymarketFeeRate < 0) {
     return { state: 'INVALID', reason: 'Invalid odds, order book, or FX rate.' };
+  }
+  const timestamps = [bookmakerTimestamp, polymarketTimestamp, receivedTimestamp, processedTimestamp].map(Number);
+  if (!timestamps.every((value) => Number.isFinite(value) && value > 0)
+    || Number(bookmakerTimestamp) > now || Number(polymarketTimestamp) > now
+    || Number(receivedTimestamp) > now || Number(processedTimestamp) > now
+    || Number(receivedTimestamp) < Math.min(Number(bookmakerTimestamp), Number(polymarketTimestamp))
+    || Number(processedTimestamp) < Number(receivedTimestamp)) {
+    return { state: 'INVALID', reason: 'Missing, future, or out-of-order quote timestamps.' };
   }
 
   const rawCombinedImpliedProbability = 1 / odds + bestAsk;
@@ -131,7 +142,7 @@ export function calculateArbitrage(input) {
   const potentialProfitRub = outcomeMetrics.executableGuaranteedProfit;
   const executableEdge = outcomeMetrics.executableGuaranteedRoiPct / 100;
   const extremeArb = outcomeMetrics.executableGuaranteedRoiPct >= 20;
-  const quoteAgeMs = Math.max(now - bookmakerTimestamp, now - polymarketTimestamp);
+  const quoteAgeMs = Math.max(0, now - bookmakerTimestamp, now - polymarketTimestamp);
   const sourceToReceiveMs = Math.max(0, receivedTimestamp - Math.min(bookmakerTimestamp, polymarketTimestamp));
   const receiveToProcessMs = Math.max(0, processedTimestamp - receivedTimestamp);
   const latencyMs = sourceToReceiveMs + receiveToProcessMs;

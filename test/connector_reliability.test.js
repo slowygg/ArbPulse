@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { RequestGate, retryAfterMs } from '../connectors/request_gate.js';
 import { ApiSportBookmakerConnector } from '../connectors/bookmakers/api_sport.js';
-import { PolymarketPublicMarketDataConnector, applyMarketStreamEvent } from '../connectors/polymarket/market_data.js';
+import { PolymarketPublicMarketDataConnector, applyMarketStreamEvent, mapClobOrderBook } from '../connectors/polymarket/market_data.js';
 
 const market = { id: '1', conditionId: 'condition', outcomes: ['Alpha', 'Beta'], clobTokenIds: ['a', 'b'], sportsMarketType: 'moneyline', gameStartTime: '2030-01-01T18:00:00Z', sports: { sport: 'esports', league: 'CS2', homeTeam: 'Alpha', awayTeam: 'Beta' } };
 function pmHarness(options = {}) {
@@ -63,6 +63,15 @@ test('a stream delta without a full snapshot is not an executable book', () => {
   const cache = new Map();
   applyMarketStreamEvent(cache, { event_type: 'price_change', price_changes: [{ asset_id: 'x', side: 'SELL', price: '.3', size: '100' }] });
   assert.equal(cache.size, 0);
+});
+
+test('missing or old stream timestamps cannot rejuvenate a Polymarket line', () => {
+  const missing = mapClobOrderBook({}, 10_000);
+  assert.equal(missing.timestamp, null);
+  const cache = new Map([['x', { tokenId: 'x', timestamp: 1_000, receivedTimestamp: 1_000, asks: [{ price: 0.4, shares: 10 }] }]]);
+  applyMarketStreamEvent(cache, { event_type: 'price_change', timestamp: 500, price_changes: [{ asset_id: 'x', side: 'SELL', price: '0.4', size: '9' }] }, 20_000);
+  assert.equal(cache.get('x').timestamp, 500);
+  assert.equal(cache.get('x').receivedTimestamp, 20_000);
 });
 
 test('replaced stream events cannot disconnect the new socket; empty targets unsubscribe', async () => {

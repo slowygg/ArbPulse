@@ -3,6 +3,7 @@ import { createReadStream, existsSync, readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { extname, resolve, sep } from 'node:path';
 import { sendWebSocket, handleWebSocketControls } from './websocket.js';
+import { buildHealthServices } from './health.js';
 
 loadDotEnv();
 
@@ -100,6 +101,12 @@ async function refreshAndBroadcast() {
 }
 
 function heartbeatPayload() {
+  const services = buildHealthServices({
+    bookmaker: bookmakerConnector.getStatus?.(),
+    polymarket: polymarketConnector.getStatus?.(),
+    trading: polymarketTrader.getStatus(),
+    notifications: notifier.getStatus()
+  });
   return {
     now: Date.now(),
     refreshInFlight,
@@ -107,7 +114,7 @@ function heartbeatPayload() {
     lastSuccessfulRefreshAt: lastSuccessfulRefreshAt || null,
     lastRefreshDurationMs,
     lastRefreshError,
-    services: { bookmaker: bookmakerConnector.getStatus?.(), polymarket: polymarketConnector.getStatus?.(), trading: polymarketTrader.getStatus(), notifications: notifier.getStatus() }
+    services
   };
 }
 
@@ -181,7 +188,8 @@ server.on('upgrade', (request, socket, head) => {
 async function handleApi(request, response, url) {
   const { pathname } = url;
   if (request.method === 'GET' && pathname === '/api/health') {
-    json(response, 200, { status: 'ok', mode: settings.paperMode ? 'paper' : settings.liveTradingEnabled ? 'live' : 'read-only', services: { bookmaker: bookmakerConnector.getStatus?.() ?? { source: 'mock', connected: true }, polymarket: polymarketConnector.getStatus?.() ?? { source: 'unknown', connected: false }, trading: polymarketTrader.getStatus(), notifications: notifier.getStatus() }, runtime: heartbeatPayload(), now: Date.now() });
+    const runtime = heartbeatPayload();
+    json(response, 200, { status: 'ok', mode: settings.paperMode ? 'paper' : settings.liveTradingEnabled ? 'live' : 'read-only', services: runtime.services, runtime, now: Date.now() });
     return;
   }
   if (request.method === 'GET' && pathname === '/api/settings') return json(response, 200, publicSettings(settings));

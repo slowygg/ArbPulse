@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { PolymarketPublicMarketDataConnector } from '../connectors/polymarket/market_data.js';
+import { meaningfulProviderTransition, polymarketProviderModel } from '../web/provider-status.js';
 
 const market = { id: '1', conditionId: 'condition', outcomes: ['Alpha', 'Beta'], clobTokenIds: ['a', 'b'], sportsMarketType: 'moneyline', gameStartTime: '2030-01-01T18:00:00Z', sports: { sport: 'esports', league: 'CS2', homeTeam: 'Alpha', awayTeam: 'Beta' } };
 const subscribed = [{ tokenId: 'a' }, { tokenId: 'b' }];
@@ -200,4 +201,23 @@ test('a replacement socket error reports OFFLINE without waiting for the grace w
   sockets[1].emit('error');
   assert.equal(connector.getStatus().connected, false);
   assert.equal(label(connector.getStatus()), 'OFFLINE');
+});
+
+test('standalone socket error recovers OFFLINE to ONLINE exactly once', async () => {
+  const { connector, sockets } = await setup();
+  openSocket(sockets[0]);
+  const labels = [];
+  const sample = () => labels.push(polymarketProviderModel(connector.getStatus()).label);
+  sample();
+  sockets[0].emit('error');
+  sample();
+  sample();
+  connector.ensureMarketStream(subscribed);
+  assert.equal(sockets.length, 2, 'a standalone error must detach the failed socket so reconnect can start');
+  sample();
+  openSocket(sockets[1]);
+  sample();
+  sample();
+  const transitions = labels.slice(1).map((next, index) => meaningfulProviderTransition(labels[index], next)).filter(Boolean);
+  assert.deepEqual(transitions, ['REALTIME → OFFLINE', 'OFFLINE → REALTIME']);
 });
