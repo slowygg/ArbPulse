@@ -88,7 +88,7 @@ test('UNVERIFIED_MAPPING is only ever presented as a blocked TEST CANDIDATE', ()
   assert.match(text, /Bookmaker stake: 2\s460 ₽/);
   assert.match(text, /Polymarket: Beta @ 0\.468/);
   assert.match(text, /Polymarket stake: \$33\.42/);
-  assert.match(text, /Candidate lifetime: 12\.5 s/);
+  assert.match(text, /Candidate lifetime: N\/A/);
   assert.match(text, /Reason:/);
 
   // Never claim confirmation for an unverified mapping.

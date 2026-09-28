@@ -10,7 +10,7 @@ import { createWsOddsRefreshScheduler } from './ws_refresh_scheduler.js';
 
 loadDotEnv();
 
-const [{ settings, publicSettings }, { openDatabase }, { Repository }, { ApiSportBookmakerConnector }, { PolymarketPublicMarketDataConnector, MockPolymarketMarketDataConnector }, { OpportunityDetector }, { ExecutionEngine }, { PolymarketTrader }, { TelegramNotifier }] = await Promise.all([
+const [{ settings, publicSettings }, { openDatabase }, { Repository }, { ApiSportBookmakerConnector }, { PolymarketPublicMarketDataConnector, MockPolymarketMarketDataConnector }, { OpportunityDetector }, { ExecutionEngine }, { PolymarketTrader }, { TelegramNotifier }, { CalibrationStore }, { BookmakerObserver }] = await Promise.all([
   import('../config/settings.js'),
   import('../storage/database.js'),
   import('../storage/repositories.js'),
@@ -19,7 +19,9 @@ const [{ settings, publicSettings }, { openDatabase }, { Repository }, { ApiSpor
   import('../opportunities/detector.js'),
   import('../execution/engine.js'),
   import('../execution/polymarket_trader.js'),
-  import('../notifications/telegram.js')
+  import('../notifications/telegram.js'),
+  import('../calibration/store.js'),
+  import('../bookmaker/observer.js')
 ]);
 
 const database = openDatabase();
@@ -68,6 +70,8 @@ const polymarketTrader = new PolymarketTrader({
   apiSecret: settings.polymarketApiSecret,
   apiPassphrase: settings.polymarketApiPassphrase
 });
+const calibrationStore = new CalibrationStore();
+const bookmakerObserver = new BookmakerObserver({ store: calibrationStore, getLocalPolymarketBook: (tokenId) => polymarketConnector.getCachedOrderBook?.(tokenId) });
 const notifier = new TelegramNotifier({
   token: settings.telegramBotToken,
   chatId: settings.telegramChatId,
@@ -82,6 +86,11 @@ const notifier = new TelegramNotifier({
   alertBookmakers: settings.alertBookmakers,
   alertDisciplines: settings.alertDisciplines,
   alertPhases: settings.alertPhases,
+  onAlertEvent: ({ event, item, at, signalId }) => {
+    if (event === 'attempt' && item.status !== 'EXECUTABLE') { const signal = calibrationStore.recordSignal(item, { signalCreatedAt: at, telegramAttemptAt: at }); void bookmakerObserver.enqueue(signal); return signal.signalId; }
+    if (event === 'sent' && signalId) calibrationStore.markTelegramSent(signalId, at);
+    return null;
+  },
   onAlertPreferencesChange: ({ enabled, verifiedEnabled, testCandidatesEnabled, minEdge, bookmakers, disciplines, phases }) => {
     settings.alertsEnabled = enabled;
     settings.alertVerifiedEnabled = verifiedEnabled;
@@ -207,7 +216,7 @@ const server = createServer(async (request, response) => {
       serveUtils(response, url.pathname);
       return;
     }
-    serveStatic(response, url.pathname);
+    serveStatic(response, url.pathname === '/verify/latest' || url.pathname.startsWith('/verify/') ? '/verify.html' : url.pathname);
   } catch (error) {
     console.error('Request failed:', error);
     json(response, 500, { error: 'INTERNAL_ERROR', message: 'Unexpected server error.' });
@@ -266,6 +275,21 @@ async function handleApi(request, response, url) {
     if (!notifier.isConfigured()) return json(response, 409, { error: 'TELEGRAM_NOT_CONFIGURED', message: 'Telegram is not configured.' });
     await notifier.sendConnectionTest();
     return json(response, 200, { sent: true });
+  }
+  const calibrationSignalMatch = pathname.match(/^\/api\/calibration\/signals\/([^/]+)$/);
+  if (request.method === 'GET' && calibrationSignalMatch) {
+    const signal = calibrationStore.get(decodeURIComponent(calibrationSignalMatch[1]));
+    return signal ? json(response, 200, signal) : json(response, 404, { error: 'NOT_FOUND' });
+  }
+  if (request.method === 'GET' && pathname === '/api/calibration/report') return json(response, 200, calibrationStore.report());
+  if (request.method === 'GET' && pathname === '/api/calibration/latest') return json(response, 200, calibrationStore.listUnresolved());
+  if (request.method === 'POST' && pathname === '/api/calibration/verify') {
+    if (!settings.paperMode || settings.liveTradingEnabled || settings.autoExecution) return json(response, 409, { error: 'PAPER_MODE_REQUIRED' });
+    const payload = await readJson(request);
+    const signal = calibrationStore.get(String(payload.signalId ?? ''));
+    if (!signal) return json(response, 404, { error: 'NOT_FOUND' });
+    const book = signal.polymarketTokenId && typeof polymarketConnector.getCachedOrderBook === 'function' ? polymarketConnector.getCachedOrderBook(signal.polymarketTokenId) : null;
+    return json(response, 200, calibrationStore.verify(signal.signalId, { observedAt: Number(payload.observedAt) || Date.now(), actualBookmakerOdds: payload.actualBookmakerOdds, note: payload.note, polymarketBook: book }));
   }
   if (request.method === 'GET' && pathname === '/api/events') {
     return json(response, 200, detector.getSourceEvents());

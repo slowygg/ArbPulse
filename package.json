@@ -18,6 +18,8 @@
     "paper:soak": "node scripts/paper-soak.mjs soak",
     "paper:soak:report": "node scripts/paper-soak.mjs report",
     "paper:soak:status": "node scripts/paper-soak.mjs status",
+    "paper:latency:report": "node scripts/paper-latency-report.mjs",
+    "paper:bookmaker-verification:report": "node scripts/paper-latency-report.mjs",
     "test": "node --test"
   },
   "engines": {

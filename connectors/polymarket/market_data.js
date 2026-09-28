@@ -347,6 +347,12 @@ export class PolymarketPublicMarketDataConnector {
       lastStreamMessageAt: this.lastStreamMessageAt || null
     };
   }
+
+  /** Returns only the locally cached book; never performs network I/O. */
+  getCachedOrderBook(tokenId) {
+    const book = this.bookCache.get(String(tokenId));
+    return book ? { ...book, asks: book.asks.map((level) => ({ ...level })) } : null;
+  }
 }
 
 /** Keeps local development usable when live data is unavailable; its source stays explicit. */
@@ -362,5 +368,6 @@ export class MockPolymarketMarketDataConnector {
       return { ...market, source: 'polymarket-mock', timestamp: now - 30 - index * 11, receivedTimestamp: now - 6, processedTimestamp: now, asks: [{ price: bestAsk, shares: 72 + index * 8 }, { price: Number((bestAsk + 0.0025).toFixed(4)), shares: 95 + index * 15 }, { price: Number((bestAsk + 0.006).toFixed(4)), shares: 180 + index * 20 }] };
     });
   }
+  getCachedOrderBook() { return null; }
   getStatus() { return { source: 'mock', connected: true, lastError: null, marketCount: mockMarkets.length }; }
 }

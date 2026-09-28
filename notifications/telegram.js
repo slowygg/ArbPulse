@@ -40,7 +40,7 @@ export function formatTelegramOpportunity(item, type, now = Date.now()) {
     `Bookmaker quote age: ${bookmakerAge}`,
     `Polymarket book age: ${polymarketAge}`,
     `Liquidity: ${Number.isFinite(liquidity) ? `$${liquidity.toFixed(2)}` : 'unavailable'}`,
-    `Candidate lifetime: ${duration(item.lifetimeMs)}`,
+    `Candidate lifetime: ${duration(verified ? item.lifetimeMs : item.currentLifetimeMs)}`,
     '',
     `Status: ${verified ? '✅ EXECUTABLE' : 'BLOCKED / MONITORING'}`,
     '',
@@ -66,7 +66,7 @@ function previewOpportunity(now = Date.now()) {
 }
 
 export class TelegramNotifier {
-  constructor({ token = '', chatId = '', baseUrl = 'http://localhost:8787', cooldownMs = 60_000, reappearanceTtlMs = 5 * 60_000, roiChangeThreshold = 0.01, fetchImpl = fetch, statusProvider = null, cardRenderer = renderOpportunityCard, alertsEnabled = true, verifiedAlertsEnabled = true, testCandidateAlertsEnabled = true, minAlertEdge = 0.02, alertBookmakers = [], alertDisciplines = [], alertPhases = [], onAlertPreferencesChange = null } = {}) {
+  constructor({ token = '', chatId = '', baseUrl = 'http://localhost:8787', cooldownMs = 60_000, reappearanceTtlMs = 5 * 60_000, roiChangeThreshold = 0.01, fetchImpl = fetch, statusProvider = null, cardRenderer = renderOpportunityCard, alertsEnabled = true, verifiedAlertsEnabled = true, testCandidateAlertsEnabled = true, minAlertEdge = 0.02, alertBookmakers = [], alertDisciplines = [], alertPhases = [], onAlertPreferencesChange = null, onAlertEvent = null } = {}) {
     this.token = token;
     this.chatId = chatId;
     this.baseUrl = baseUrl.replace(/\/$/, '');
@@ -84,6 +84,7 @@ export class TelegramNotifier {
     this.alertDisciplines = Array.isArray(alertDisciplines) ? alertDisciplines : [];
     this.alertPhases = Array.isArray(alertPhases) ? alertPhases : [];
     this.onAlertPreferencesChange = onAlertPreferencesChange;
+    this.onAlertEvent = onAlertEvent;
     this.candidateState = new Map();
     this.inFlight = false;
     this.lastAttemptAt = null;
@@ -138,7 +139,14 @@ export class TelegramNotifier {
     const sent = [];
     try {
       for (const { item, key, alertType, metric } of candidates) {
-        await this.send(item, alertType, now);
+        let sendItem = item;
+        let signalId = null;
+        if (this.onAlertEvent) {
+          try { signalId = await this.onAlertEvent({ event: 'attempt', item, alertType, at: now }); } catch {}
+          if (signalId) sendItem = { ...item, calibrationSignalId: signalId };
+        }
+        await this.send(sendItem, alertType, now);
+        if (signalId && this.onAlertEvent) { try { await this.onAlertEvent({ event: 'sent', item: sendItem, alertType, signalId, at: now }); } catch {} }
         this.candidateState.set(key, { sentAt: now, lastSeenAt: now, missingSince: null, metric, type: alertType });
         sent.push(item.id);
       }
@@ -163,6 +171,7 @@ export class TelegramNotifier {
     const text = formatTelegramOpportunity(item, alertType, now);
     const buttons = [];
     if (/^https:\/\//i.test(item.bookmaker.url ?? '')) buttons.push([{ text: `Открыть ${item.bookmaker.name}`, url: item.bookmaker.url }]);
+    if (item.calibrationSignalId && /^https:\/\//i.test(this.baseUrl) && !/localhost|127\.0\.0\.1/i.test(this.baseUrl)) buttons.push([{ text: 'Проверить кэф', url: `${this.baseUrl}/verify/${encodeURIComponent(item.calibrationSignalId)}` }]);
     if (/^https:\/\//i.test(this.baseUrl)) buttons.push([{ text: 'Открыть в ArbPulse', url: `${this.baseUrl}/#live` }]);
     const replyMarkup = buttons.length ? { inline_keyboard: buttons } : null;
     try {
