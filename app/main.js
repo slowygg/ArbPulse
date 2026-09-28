@@ -97,6 +97,7 @@ const notifier = new TelegramNotifier({
     const book = signal.polymarketTokenId && typeof polymarketConnector.getCachedOrderBook === 'function' ? polymarketConnector.getCachedOrderBook(signal.polymarketTokenId) : null;
     return calibrationStore.verify(signalId, { observedAt: manualObservedAt, actualBookmakerOdds, polymarketBook: book });
   },
+  runtimePort: settings.port,
   onAlertPreferencesChange: ({ enabled, verifiedEnabled, testCandidatesEnabled, minEdge, bookmakers, disciplines, phases }) => {
     settings.alertsEnabled = enabled;
     settings.alertVerifiedEnabled = verifiedEnabled;

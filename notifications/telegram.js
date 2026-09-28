@@ -1,4 +1,5 @@
 import { renderOpportunityCard } from './opportunity-card.js';
+import { acquireReceiverLock } from './receiver_lock.js';
 import { matchesAlertFilters, KNOWN_BOOKMAKERS, KNOWN_DISCIPLINES, KNOWN_PHASES, getDisciplineLabel, getBookmakerLabel } from '../utils/alert-filters.js';
 
 const TELEGRAM_API = 'https://api.telegram.org';
@@ -67,7 +68,7 @@ function previewOpportunity(now = Date.now()) {
 }
 
 export class TelegramNotifier {
-  constructor({ token = '', chatId = '', baseUrl = 'http://localhost:8787', cooldownMs = 60_000, reappearanceTtlMs = 5 * 60_000, roiChangeThreshold = 0.01, fetchImpl = fetch, statusProvider = null, cardRenderer = renderOpportunityCard, alertsEnabled = true, verifiedAlertsEnabled = true, testCandidateAlertsEnabled = true, minAlertEdge = 0.02, alertBookmakers = [], alertDisciplines = [], alertPhases = [], onAlertPreferencesChange = null, onAlertEvent = null, onCalibrationVerify = null } = {}) {
+  constructor({ token = '', chatId = '', baseUrl = 'http://localhost:8787', cooldownMs = 60_000, reappearanceTtlMs = 5 * 60_000, roiChangeThreshold = 0.01, fetchImpl = fetch, statusProvider = null, cardRenderer = renderOpportunityCard, alertsEnabled = true, verifiedAlertsEnabled = true, testCandidateAlertsEnabled = true, minAlertEdge = 0.02, alertBookmakers = [], alertDisciplines = [], alertPhases = [], onAlertPreferencesChange = null, onAlertEvent = null, onCalibrationVerify = null, receiverLockFile = 'data/telegram-inbound.lock', runtimePort = null } = {}) {
     this.token = token;
     this.chatId = chatId;
     this.baseUrl = baseUrl.replace(/\/$/, '');
@@ -76,6 +77,7 @@ export class TelegramNotifier {
     this.roiChangeThreshold = Math.max(0, Number(roiChangeThreshold) || 0.01);
     this.fetchImpl = fetchImpl;
     this.statusProvider = statusProvider;
+    process.once('exit', () => this.receiverLock?.release?.());
     this.cardRenderer = cardRenderer;
     this.alertsEnabled = alertsEnabled !== false;
     this.verifiedAlertsEnabled = verifiedAlertsEnabled !== false;
@@ -88,6 +90,7 @@ export class TelegramNotifier {
     this.onAlertEvent = onAlertEvent;
     this.onCalibrationVerify = onCalibrationVerify;
     this.pendingCalibration = new Map();
+    this.receiverLockFile = receiverLockFile; this.runtimePort = runtimePort; this.receiverLock = null; this.receiverLockStatus = 'DISABLED';
     this.candidateState = new Map();
     this.inFlight = false;
     this.lastAttemptAt = null;
@@ -224,6 +227,9 @@ export class TelegramNotifier {
 
   startCommandPolling(statusProvider = this.statusProvider) {
     if (!this.isConfigured() || this.commandPolling) return false;
+    this.receiverLock = acquireReceiverLock({ file: this.receiverLockFile, runtimePort: this.runtimePort });
+    this.receiverLockStatus = this.receiverLock.status;
+    if (!this.receiverLock.acquired) { this.commandError = `Receiver already owned by PID ${this.receiverLock.owner?.pid ?? 'unknown'}`; console.warn(`TELEGRAM INBOUND DISABLED: ${this.commandError}`); return false; }
     this.statusProvider = statusProvider;
     this.commandPolling = true;
     void this.configureCommands();
@@ -259,6 +265,7 @@ export class TelegramNotifier {
 
   stopCommandPolling() {
     this.commandPolling = false;
+    this.receiverLock?.release?.(); this.receiverLock = null; this.receiverLockStatus = 'DISABLED';
   }
 
   async pollCommands() {
@@ -487,6 +494,7 @@ export class TelegramNotifier {
       lastError: this.lastError,
       nextRetryAt: this.nextRetryAt || null,
       commandPolling: this.commandPolling,
+      telegramInbound: { enabled: this.commandPolling, polling: this.commandPolling, ownerPid: this.receiverLock?.metadata?.pid ?? (this.receiverLock?.owner?.pid ?? null), ownerPort: this.receiverLock?.metadata?.runtimePort ?? (this.receiverLock?.owner?.runtimePort ?? null), lockStatus: this.receiverLockStatus },
       lastCommandAt: this.lastCommandAt,
       commandError: this.commandError,
       commandsConfigured: this.commandsConfigured,
