@@ -1,8 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { openDatabase } from '../storage/database.js';
 import { Repository } from '../storage/repositories.js';
 import { settings as defaults } from '../config/settings.js';
+
+test('settings inputs accept normal round RUB amounts', () => {
+  const html = readFileSync(new URL('../web/index.html', import.meta.url), 'utf8');
+  assert.match(html, /<input required min="0" name="bankRub" type="number" step="100"/);
+  assert.match(html, /<input required min="0" name="maxBankPerOpportunityRub" type="number" step="100"/);
+  for (const value of [1_000, 5_000, 10_000, 50_000, 100_000]) assert.equal(value % 100, 0);
+});
 
 test('preferences: old JSON without new fields loads with defaults', () => {
   const database = openDatabase(':memory:');

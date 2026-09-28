@@ -271,12 +271,37 @@ test('API-Sport stream replaces a complete bookmaker board instead of retaining 
   assert.equal(applyApiSportStreamMessage(cache, { type: 'match_snapshot', matchId: match.id, data: match }, 2_000), true);
   const replacement = { isBettingActive: false, markets: {} };
   assert.equal(applyApiSportStreamMessage(cache, {
-    type: 'match_delta', matchId: match.id, changes: { updated: { oddsBk: { betboom: replacement } } }
+    type: 'match_delta', matchId: match.id, timestamp: 3_000, changes: { updated: { oddsBk: { betboom: replacement } } }
   }, 3_000), true);
   assert.deepEqual(cache.get(String(match.id)).oddsBk.betboom, replacement);
   assert.equal(cache.get(String(match.id)).receivedTimestamp, 3_000);
   assert.equal(applyApiSportStreamMessage(cache, { type: 'match_deleted', matchId: match.id }, 4_000), true);
   assert.equal(cache.has(String(match.id)), false);
+});
+
+test('API-Sport stream ignores an older delta after a newer provider update', () => {
+  const cache = new Map();
+  assert.equal(applyApiSportStreamMessage(cache, {
+    type: 'match_snapshot', matchId: match.id, timestamp: 2_000, data: match
+  }, 2_000), true);
+  assert.equal(applyApiSportStreamMessage(cache, {
+    type: 'match_delta', matchId: match.id, timestamp: 3_000,
+    changes: { updated: { status: 'inprogress' } }
+  }, 3_000), true);
+  assert.equal(applyApiSportStreamMessage(cache, {
+    type: 'match_delta', matchId: match.id, timestamp: 2_500,
+    changes: { updated: { status: 'notstarted' } }
+  }, 4_000), false);
+  assert.equal(cache.get(String(match.id)).status, 'inprogress');
+  assert.equal(cache.get(String(match.id)).receivedTimestamp, 3_000);
+});
+
+test('API-Sport stream rejects an unsequenced delta once a baseline exists', () => {
+  const cache = new Map([[String(match.id), { ...match, receivedTimestamp: 2_000, streamTimestamp: 2_000 }]]);
+  assert.equal(applyApiSportStreamMessage(cache, {
+    type: 'match_delta', matchId: match.id, changes: { updated: { status: 'inprogress' } }
+  }, 3_000), false);
+  assert.equal(cache.get(String(match.id)).status, match.status);
 });
 
 test('API-Sport REST URL requests bookmaker odds for exactly the supported esports books', () => {
@@ -308,9 +333,14 @@ test('API-Sport realtime uses one esports sport subscription with bookmaker odds
   }]);
   assert.equal(connector.getStatus().realtime, false);
   socket.emit('message', { data: JSON.stringify({ type: 'subscribed' }) });
-  socket.emit('message', { data: JSON.stringify({ type: 'match_snapshot', matchId: match.id, data: fixture }) });
   assert.equal(connector.getStatus().realtime, true);
   assert.equal(connector.getStatus().streamSubscribed, true);
+  assert.equal(connector.streamMatches.get(String(fixture.id)).receivedTimestamp, connector.streamTargets.get(String(fixture.id)).receivedTimestamp);
+  socket.emit('message', { data: JSON.stringify({
+    type: 'match_delta', matchId: match.id, timestamp: Date.now(),
+    changes: { updated: { status: 'inprogress' } }
+  }) });
+  assert.equal(connector.streamMatches.get(String(fixture.id)).status, 'inprogress');
   connector.stopRealtime();
 });
 

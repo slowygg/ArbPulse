@@ -78,14 +78,17 @@ function mergeObjects(current, changes) {
 export function applyApiSportStreamMessage(cache, message, receivedAt = Date.now()) {
   const matchId = String(message?.matchId ?? message?.data?.id ?? '');
   if (!matchId) return false;
+  const streamTimestamp = optionalSourceTime(message?.timestamp, receivedAt);
+  const previous = cache.get(matchId);
+  if (streamTimestamp !== null && Number.isFinite(previous?.streamTimestamp) && streamTimestamp < previous.streamTimestamp) return false;
   if (message.type === 'match_deleted') return cache.delete(matchId);
   if (message.type === 'match_snapshot' && message.data) {
-    cache.set(matchId, { ...message.data, receivedTimestamp: receivedAt });
+    cache.set(matchId, { ...message.data, receivedTimestamp: receivedAt, streamTimestamp: streamTimestamp ?? receivedAt });
     return true;
   }
   if (message.type !== 'match_delta') return false;
-  const previous = cache.get(matchId);
   if (!previous) return false;
+  if (Number.isFinite(previous.streamTimestamp) && streamTimestamp === null) return false;
   let next = previous;
   for (const changes of [message.changes?.added, message.changes?.updated]) {
     if (!changes) continue;
@@ -95,7 +98,7 @@ export function applyApiSportStreamMessage(cache, message, receivedAt = Date.now
       for (const [bookmaker, board] of Object.entries(changes.oddsBk)) next.oddsBk[bookmaker] = board;
     }
   }
-  cache.set(matchId, { ...next, receivedTimestamp: receivedAt });
+  cache.set(matchId, { ...next, receivedTimestamp: receivedAt, streamTimestamp: streamTimestamp ?? previous.streamTimestamp ?? null });
   return true;
 }
 
@@ -495,6 +498,7 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
     const removed = [...this.streamTargets.keys()].filter((id) => !nextTargets.has(id));
     this.streamTargets = nextTargets;
     for (const id of removed) this.streamMatches.delete(id);
+    if (this.streamConnected && this.streamReady) this.seedStreamFromTargets();
     if (!nextTargets.size) {
       this.stopRealtime();
       return;
@@ -528,6 +532,12 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
         } else if (message.type === 'subscribed' || message.type === 'already_subscribed') {
           this.streamSubscribed = true;
           this.streamSubscriptionRequested = false;
+          // Sport subscriptions are delta streams and do not promise an initial
+          // match_snapshot. The REST response is the documented initial state;
+          // after the ACK it becomes the baseline for subsequent WS deltas.
+          this.seedStreamFromTargets();
+          this.streamReady = true;
+          this.streamNeedsResync = false;
         } else if (message.type === 'error') {
           this.streamError = `API-Sport WebSocket: ${message.code ?? 'provider error'}`;
         } else {
@@ -569,6 +579,17 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
   subscribeSport() {
     if (this.streamSubscribed || this.streamSubscriptionRequested) return;
     this.streamSubscriptionRequested = this.sendStream({ action: 'subscribe', type: 'sport', sportSlug: 'esports', withBkOdds: true });
+  }
+
+  seedStreamFromTargets() {
+    for (const [id, match] of this.streamTargets) {
+      if (this.streamMatches.has(id)) continue;
+      this.streamMatches.set(id, {
+        ...match,
+        receivedTimestamp: match.receivedTimestamp ?? 0,
+        streamTimestamp: Number.isFinite(match.receivedTimestamp) ? match.receivedTimestamp : null
+      });
+    }
   }
 
   sendStream(message) {

@@ -90,6 +90,18 @@ test('demo and legacy records do not count as real actionable windows', () => {
   assert.equal(quality.stats.actionableWindows, 0);
   assert.equal(quality.stats.mockObserved, 1);
   assert.equal(quality.records[0].qualityOutcome, 'DEMO_ONLY');
+  assert.equal(quality.records[0].dataOrigin, 'DEMO');
+  database.close();
+});
+
+test('quality history exposes live paper and unverified legacy origins without guessing', () => {
+  const database = openDatabase(':memory:');
+  const repository = new Repository(database);
+  repository.syncOpportunities([draft({ matchKey: 'live', sourceMode: 'live' })], 1_000);
+  repository.syncOpportunities([draft({ matchKey: 'legacy', sourceMode: undefined })], 1_000);
+  const origins = Object.fromEntries(repository.listOpportunityQuality().records.map((item) => [item.id, item.dataOrigin]));
+  assert.ok(Object.values(origins).includes('REAL_PAPER'));
+  assert.ok(Object.values(origins).includes('UNVERIFIED_LEGACY'));
   database.close();
 });
 

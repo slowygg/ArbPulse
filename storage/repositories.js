@@ -239,6 +239,7 @@ function qualityRecord(opportunity) {
     : opportunity.executableLifetimeMs >= 3_000 ? 'ACTIONABLE_WINDOW'
       : everExecutable ? 'FLEETING' : 'NEVER_EXECUTABLE';
   const sourceMode = opportunity.sourceMode ?? (/mock/i.test(opportunity.polymarket?.tokenId ?? '') ? 'mock' : 'unknown');
+  const dataOrigin = sourceMode === 'live' ? 'REAL_PAPER' : sourceMode === 'mock' ? 'DEMO' : 'UNVERIFIED_LEGACY';
   const qualityOutcome = sourceMode === 'mock' ? 'DEMO_ONLY' : opportunity.qualityVersion !== 2 || sourceMode !== 'live' ? 'UNVERIFIED_HISTORY' : measuredOutcome;
   return {
     id: opportunity.id,
@@ -253,6 +254,7 @@ function qualityRecord(opportunity) {
     lifecycleStatus: opportunity.lifecycleStatus,
     qualityOutcome,
     sourceMode,
+    dataOrigin,
     qualityVersion: opportunity.qualityVersion ?? 1,
     everExecutable,
     firstSeen: opportunity.qualityMeasuredSince ?? opportunity.firstSeen,
