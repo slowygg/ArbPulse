@@ -14,6 +14,7 @@
     "preview:telegram": "node scripts/send-telegram-preview.mjs",
     "check:runtime": "node scripts/check-runtime.mjs",
     "check:api-sport": "node scripts/check-provider-access.mjs",
+    "check:api-sport-live": "node scripts/check-api-sport-live.mjs",
     "test": "node --test"
   },
   "engines": {

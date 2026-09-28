@@ -11,6 +11,18 @@
 
 Других внешних bookmaker-провайдеров в production pipeline нет. Общие интерфейсы коннекторов, сопоставление событий, проверка ориентации участников, контроль свежести, VWAP и preflight остаются частью ядра.
 
+Поток данных устроен так:
+
+```text
+API-Sport (BetBoom / MelBet / PARI / Marathon) ─┐
+                                                ├─ event match ─ market match ─ orientation proof ─ arbitrage/VWAP ─ PAPER opportunity
+Polymarket (Gamma / CLOB order books) ──────────┘
+```
+
+### Текущий blocker ориентации API-Sport
+
+Публичные материалы API-Sport описывают `homeTeam`/`awayTeam` и исходы `w1`/`w2`, но не дают явной гарантии, что для esports `w1 = homeTeam`, а `w2 = awayTeam`. Поэтому такие позиционные коэффициенты остаются `UNVERIFIED_MAPPING` и не становятся исполнимыми. Явные participant/team ID, имя участника или явно именованные `home`/`away` исходы могут безопасно подтвердить ориентацию. Сходство цен и порядок массива доказательством не считаются.
+
 ## Запуск
 
 Требуется Node.js 24 или новее.
@@ -63,11 +75,14 @@ ARBPULSE_ALERT_DISCIPLINES=
 node --test
 npm run check:runtime
 npm run check:api-sport
+# Только после осознанного получения активной подписки:
+npm run check:api-sport-live
 ```
 
 - `node --test` запускает полный набор тестов без реальных ставок.
 - `check:runtime` проверяет локальный HTTP/WebSocket runtime и принимает только loopback-адрес.
 - `check:api-sport` выполняет read-only диагностику доступа к API-Sport и не выводит ключ.
+- `check:api-sport-live` — будущая read-only проверка реального payload. Она требует локальный `API_SPORT_API_KEY`, жёстко ограничена двумя REST-запросами, не запускает trading и выводит только redacted структурные сведения. Не запускайте её без необходимости: запросы расходуют квоту.
 
 ## Диагностика
 
