@@ -9,6 +9,11 @@ export const ACTIVE_BOOKMAKERS = new Set(['BetBoom', 'MelBet', 'PARI', 'Marathon
 
 const sleep = (ms) => new Promise((resolvePromise) => setTimeout(resolvePromise, ms));
 const finite = (value) => Number.isFinite(Number(value)) ? Number(value) : null;
+const counterDelta = (current, baseline) => {
+  const value = finite(current) ?? 0;
+  const start = finite(baseline) ?? 0;
+  return value >= start ? value - start : value;
+};
 
 function percentile(values, ratio) {
   const sorted = values.filter(Number.isFinite).sort((a, b) => a - b);
@@ -99,8 +104,14 @@ function emptySummary(startedAt, sessionId) {
   };
 }
 
-export function createSoakAggregator({ sessionId = 'paper-soak', startedAt = Date.now() } = {}) {
-  return emptySummary(startedAt, sessionId);
+export function createSoakAggregator({ sessionId = 'paper-soak', startedAt = Date.now(), runtimeBaseline = {} } = {}) {
+  const summary = emptySummary(startedAt, sessionId);
+  summary.runtimeBaseline = runtimeBaseline;
+  summary._baseline = runtimeBaseline;
+  summary._lastTelegramAttemptAt = runtimeBaseline.telegram?.lastAttemptAt ?? null;
+  summary._lastTelegramSuccessAt = runtimeBaseline.telegram?.lastSuccessAt ?? null;
+  summary._lastTelegramError = runtimeBaseline.telegram?.lastError ?? null;
+  return summary;
 }
 
 function updateStats(stats, values) {
@@ -129,8 +140,12 @@ export function updateAggregator(summary, sample, observedAt = Date.now()) {
   const api = health.services?.bookmaker ?? {};
   const poly = health.services?.polymarket ?? {};
   summary.providers.apiSport = {
-    status: api.status ?? null, restRequestsSession: finite(api.restRequestsSession) ?? 0, restRequestsToday: finite(api.restRequestsToday) ?? 0,
-    wsFrames: finite(api.wsFrames) ?? 0, wsOddsDeltas: finite(api.wsOddsDeltas) ?? 0, freshQuotes: finite(api.bookmakerCoverage ? Object.values(api.bookmakerCoverage).reduce((sum, item) => sum + (finite(item.freshQuotes) ?? 0), 0) : null),
+    status: api.status ?? null,
+    restRequestsSession: counterDelta(api.restRequestsSession, summary._baseline.apiSport?.restRequestsSession),
+    restRequestsToday: counterDelta(api.restRequestsToday, summary._baseline.apiSport?.restRequestsToday),
+    wsFrames: counterDelta(api.wsFrames, summary._baseline.apiSport?.wsFrames),
+    wsOddsDeltas: counterDelta(api.wsOddsDeltas, summary._baseline.apiSport?.wsOddsDeltas),
+    freshQuotes: finite(api.bookmakerCoverage ? Object.values(api.bookmakerCoverage).reduce((sum, item) => sum + (finite(item.freshQuotes) ?? 0), 0) : null),
     staleQuotes: finite(sample.funnel?.current?.counts?.bookmakerQuotesStale) ?? 0, lastWsUpdateAt: api.lastWsUpdateAt ?? null
   };
   summary.providers.polymarket = { status: poly.status ?? null, freshBooks: finite(poly.freshBookCount) ?? 0, staleBooks: finite(poly.staleBookCount) ?? 0, lastBookUpdateAt: poly.lastOrderBookUpdateAt ?? null };
@@ -199,7 +214,7 @@ export function updateAggregator(summary, sample, observedAt = Date.now()) {
 }
 
 export function publicSummary(summary) {
-  const { _candidateIds, _rawRois, _lifetimes, _lastTelegramAttemptAt, _lastTelegramSuccessAt, _lastTelegramError, ...safe } = summary;
+  const { _candidateIds, _rawRois, _lifetimes, _baseline, _lastTelegramAttemptAt, _lastTelegramSuccessAt, _lastTelegramError, ...safe } = summary;
   return { ...safe, candidates: { ...safe.candidates, uniqueCandidateIds: Object.keys(_candidateIds ?? {}).length } };
 }
 
@@ -233,8 +248,25 @@ export async function runSoak({ baseUrl = process.env.ARBPULSE_RUNTIME_URL ?? `h
   const directory = localFiles(root);
   const jsonlPath = join(directory, `${id}.jsonl`);
   const summaryPath = join(directory, `${id}-summary.json`);
-  let summary = createSoakAggregator({ sessionId: id, startedAt });
-  appendFileSync(jsonlPath, `${JSON.stringify({ type: 'session', sessionId: id, startedAt, durationMs, intervalMs, bankrollRub: PAPER_BANKROLL_RUB, providerExtraRequests: 0 })}\n`);
+  let baselineRuntime = {};
+  try {
+    const baseline = await readRuntime(baseUrl);
+    baselineRuntime = {
+      apiSport: {
+        restRequestsSession: baseline.health?.services?.bookmaker?.restRequestsSession ?? 0,
+        restRequestsToday: baseline.health?.services?.bookmaker?.restRequestsToday ?? 0,
+        wsFrames: baseline.health?.services?.bookmaker?.wsFrames ?? 0,
+        wsOddsDeltas: baseline.health?.services?.bookmaker?.wsOddsDeltas ?? 0
+      },
+      telegram: {
+        lastAttemptAt: baseline.health?.services?.notifications?.lastAttemptAt ?? null,
+        lastSuccessAt: baseline.health?.services?.notifications?.lastSuccessAt ?? null,
+        lastError: baseline.health?.services?.notifications?.lastError ?? null
+      }
+    };
+  } catch { /* The first normal sample will record downtime; baseline remains zero-safe. */ }
+  let summary = createSoakAggregator({ sessionId: id, startedAt, runtimeBaseline: baselineRuntime });
+  appendFileSync(jsonlPath, `${JSON.stringify({ type: 'session', sessionId: id, startedAt, durationMs, intervalMs, bankrollRub: PAPER_BANKROLL_RUB, providerExtraRequests: 0, runtimeBaseline: baselineRuntime })}\n`);
   let previousAt = startedAt;
   while (now() - startedAt < durationMs) {
     const sampleAt = now();

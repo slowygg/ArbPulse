@@ -88,3 +88,29 @@ test('paper soak excludes legacy Pinnacle candidates', () => {
   updateAggregator(summary, { health: health(), funnel: funnel(), opportunities: [candidate({ bookmaker: { name: 'Pinnacle', orientationVerified: false } })] }, 1_100);
   assert.equal(publicSummary(summary).candidates.uniqueCandidates, 0);
 });
+
+test('paper soak reports only runtime counter deltas while keeping gauges current', () => {
+  const summary = createSoakAggregator({ sessionId: 'test', startedAt: 1_000, runtimeBaseline: {
+    apiSport: { restRequestsSession: 4, wsFrames: 10, wsOddsDeltas: 3 },
+    telegram: { lastAttemptAt: 900, lastSuccessAt: 900, lastError: null }
+  } });
+  const runtimeHealth = health({ services: {
+    bookmaker: { connected: true, status: 'ONLINE', restRequestsSession: 7, wsFrames: 18, wsOddsDeltas: 5, lastWsUpdateAt: 1_995 },
+    polymarket: { connected: true, status: 'ONLINE', freshBookCount: 9, staleBookCount: 2, lastOrderBookUpdateAt: 1_995 },
+    notifications: { configured: true, lastAttemptAt: 1_500, lastSuccessAt: 1_500, lastError: null }
+  } });
+  updateAggregator(summary, { health: runtimeHealth, funnel: funnel(), opportunities: [] }, 2_000);
+  const safe = publicSummary(summary);
+  assert.equal(safe.providers.apiSport.wsFrames, 8);
+  assert.equal(safe.providers.apiSport.wsOddsDeltas, 2);
+  assert.equal(safe.providers.apiSport.restRequestsSession, 3);
+  assert.equal(safe.providers.polymarket.freshBooks, 9);
+  assert.equal(safe.telegram.alertsAttempted, 1);
+  assert.equal(safe.telegram.alertsSent, 1);
+});
+
+test('paper soak handles a runtime counter reset without negative deltas', () => {
+  const summary = createSoakAggregator({ sessionId: 'test', startedAt: 1_000, runtimeBaseline: { apiSport: { wsFrames: 10 } } });
+  updateAggregator(summary, { health: health({ services: { bookmaker: { connected: true, status: 'ONLINE', wsFrames: 2 }, polymarket: { connected: true, freshBookCount: 1, staleBookCount: 0 }, notifications: {} } }), funnel: funnel(), opportunities: [] }, 2_000);
+  assert.equal(publicSummary(summary).providers.apiSport.wsFrames, 2);
+});
