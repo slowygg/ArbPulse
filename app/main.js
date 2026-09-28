@@ -91,6 +91,12 @@ const notifier = new TelegramNotifier({
     if (event === 'sent' && signalId) calibrationStore.markTelegramSent(signalId, at);
     return null;
   },
+  onCalibrationVerify: ({ signalId, manualObservedAt, actualBookmakerOdds }) => {
+    const signal = calibrationStore.get(signalId);
+    if (!signal) return { error: 'NOT_FOUND' };
+    const book = signal.polymarketTokenId && typeof polymarketConnector.getCachedOrderBook === 'function' ? polymarketConnector.getCachedOrderBook(signal.polymarketTokenId) : null;
+    return calibrationStore.verify(signalId, { observedAt: manualObservedAt, actualBookmakerOdds, polymarketBook: book });
+  },
   onAlertPreferencesChange: ({ enabled, verifiedEnabled, testCandidatesEnabled, minEdge, bookmakers, disciplines, phases }) => {
     settings.alertsEnabled = enabled;
     settings.alertVerifiedEnabled = verifiedEnabled;

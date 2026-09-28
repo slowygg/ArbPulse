@@ -3,6 +3,7 @@ import { matchesAlertFilters, KNOWN_BOOKMAKERS, KNOWN_DISCIPLINES, KNOWN_PHASES,
 
 const TELEGRAM_API = 'https://api.telegram.org';
 export const TelegramAlertType = Object.freeze({ VERIFIED: 'VERIFIED_ARBITRAGE', TEST: 'TEST_CANDIDATE' });
+export function parseTelegramOdds(value) { const odds = Number(String(value ?? '').trim().replace(',', '.')); return odds > 1 && odds < 100 ? odds : null; }
 
 export function candidateIdentity(item) {
   const event = item.eventId ?? `${item.homeTeam ?? ''}|${item.awayTeam ?? ''}`;
@@ -66,7 +67,7 @@ function previewOpportunity(now = Date.now()) {
 }
 
 export class TelegramNotifier {
-  constructor({ token = '', chatId = '', baseUrl = 'http://localhost:8787', cooldownMs = 60_000, reappearanceTtlMs = 5 * 60_000, roiChangeThreshold = 0.01, fetchImpl = fetch, statusProvider = null, cardRenderer = renderOpportunityCard, alertsEnabled = true, verifiedAlertsEnabled = true, testCandidateAlertsEnabled = true, minAlertEdge = 0.02, alertBookmakers = [], alertDisciplines = [], alertPhases = [], onAlertPreferencesChange = null, onAlertEvent = null } = {}) {
+  constructor({ token = '', chatId = '', baseUrl = 'http://localhost:8787', cooldownMs = 60_000, reappearanceTtlMs = 5 * 60_000, roiChangeThreshold = 0.01, fetchImpl = fetch, statusProvider = null, cardRenderer = renderOpportunityCard, alertsEnabled = true, verifiedAlertsEnabled = true, testCandidateAlertsEnabled = true, minAlertEdge = 0.02, alertBookmakers = [], alertDisciplines = [], alertPhases = [], onAlertPreferencesChange = null, onAlertEvent = null, onCalibrationVerify = null } = {}) {
     this.token = token;
     this.chatId = chatId;
     this.baseUrl = baseUrl.replace(/\/$/, '');
@@ -85,6 +86,8 @@ export class TelegramNotifier {
     this.alertPhases = Array.isArray(alertPhases) ? alertPhases : [];
     this.onAlertPreferencesChange = onAlertPreferencesChange;
     this.onAlertEvent = onAlertEvent;
+    this.onCalibrationVerify = onCalibrationVerify;
+    this.pendingCalibration = new Map();
     this.candidateState = new Map();
     this.inFlight = false;
     this.lastAttemptAt = null;
@@ -171,7 +174,8 @@ export class TelegramNotifier {
     const text = formatTelegramOpportunity(item, alertType, now);
     const buttons = [];
     if (/^https:\/\//i.test(item.bookmaker.url ?? '')) buttons.push([{ text: `Открыть ${item.bookmaker.name}`, url: item.bookmaker.url }]);
-    if (item.calibrationSignalId && /^https:\/\//i.test(this.baseUrl) && !/localhost|127\.0\.0\.1/i.test(this.baseUrl)) buttons.push([{ text: 'Проверить кэф', url: `${this.baseUrl}/verify/${encodeURIComponent(item.calibrationSignalId)}` }]);
+    if (item.calibrationSignalId) buttons.push([{ text: 'ПРОВЕРИТЬ КЭФ', callback_data: `calibration:verify:${item.calibrationSignalId}` }, { text: 'ОТМЕНА', callback_data: 'calibration:cancel' }]);
+    if (item.calibrationSignalId && /^https:\/\//i.test(this.baseUrl) && !/localhost|127\.0\.0\.1/i.test(this.baseUrl)) buttons.push([{ text: 'Проверить в браузере', url: `${this.baseUrl}/verify/${encodeURIComponent(item.calibrationSignalId)}` }]);
     if (/^https:\/\//i.test(this.baseUrl)) buttons.push([{ text: 'Открыть в ArbPulse', url: `${this.baseUrl}/#live` }]);
     const replyMarkup = buttons.length ? { inline_keyboard: buttons } : null;
     try {
@@ -283,6 +287,16 @@ export class TelegramNotifier {
     if (update?.callback_query) return this.handleCallbackQuery(update.callback_query);
     const message = update?.message;
     if (!message?.text || String(message.chat?.id) !== String(this.chatId) || message.chat?.type !== 'private') return false;
+    const chatKey = String(message.chat.id);
+    if (this.pendingCalibration.has(chatKey)) {
+      const input = String(message.text).trim();
+      if (input.toLowerCase() === '/cancel') { this.pendingCalibration.delete(chatKey); await this.sendText('Проверка отменена.'); return true; }
+      const odds = parseTelegramOdds(input);
+      if (odds == null) { await this.sendText('Введите только коэффициент больше 1, например 1.18, или /cancel.'); return true; }
+      const pending = this.pendingCalibration.get(chatKey); this.pendingCalibration.delete(chatKey);
+      const result = await this.onCalibrationVerify?.({ ...pending, chatId: chatKey, manualObservedAt: Number(message.date) * 1000 || Date.now(), actualBookmakerOdds: odds });
+      await this.sendText(formatCalibrationResult(result)); return true;
+    }
     const command = String(message.text).trim().split(/\s+/)[0].toLowerCase().split('@')[0];
     if (command === '/preview') {
       await this.send(previewOpportunity());
@@ -332,6 +346,12 @@ export class TelegramNotifier {
     const message = query?.message;
     if (!query?.id || String(message?.chat?.id) !== String(this.chatId) || message?.chat?.type !== 'private') return false;
     const data = String(query.data ?? '');
+    if (data.startsWith('calibration:verify:')) {
+      const signalId = data.slice('calibration:verify:'.length); this.pendingCalibration.set(String(message.chat.id), { signalId, userId: query.from?.id ?? null });
+      await this.telegramJson('answerCallbackQuery', { callback_query_id: query.id, text: 'Ожидаю коэффициент' });
+      await this.sendText('Какой коэффициент сейчас показывает букмекер?\nОтветьте только числом, например 1.18.\n/cancel — отмена.'); return true;
+    }
+    if (data === 'calibration:cancel') { this.pendingCalibration.delete(String(message.chat.id)); await this.telegramJson('answerCallbackQuery', { callback_query_id: query.id, text: 'Отменено' }); await this.sendText('Проверка отменена.'); return true; }
     if (data === 'alerts:toggle') {
       this.setAlertPreferences({ enabled: !this.alertsEnabled });
     } else if (data === 'alerts:verified') {
@@ -512,4 +532,11 @@ function duration(value) {
   if (!Number.isFinite(milliseconds) || milliseconds < 0) return 'N/A';
   if (milliseconds < 60_000) return `${(milliseconds / 1_000).toFixed(1)} s`;
   return `${Math.floor(milliseconds / 60_000)}m ${Math.floor((milliseconds % 60_000) / 1_000)}s`;
+}
+
+function formatCalibrationResult(result) {
+  if (!result || result.error) return 'Не удалось сохранить проверку.';
+  const pct = (v) => Number.isFinite(Number(v)) ? `${Number(v) >= 0 ? '+' : ''}${Number(v).toFixed(2)}%` : 'N/A';
+  if (result.status === 'POLYMARKET_VERIFICATION_UNAVAILABLE') return `✅ Проверка сохранена\n\nPolymarket: POLYMARKET_VERIFICATION_UNAVAILABLE\nКоэффициент букмекера: ${result.actualBookmakerOdds ?? 'N/A'}\nЗначения ROI не рассчитаны.`;
+  return ['✅ Проверка сохранена', '', `Signal odds: ${result.signalBookmakerOdds ?? 'N/A'}`, `Actual odds: ${result.actualBookmakerOdds ?? 'N/A'}`, `Bookmaker movement: ${pct(result.bookmakerOddsChangePct)}`, `Signal ROI: ${pct(result.signalRawRoiPct)}`, `Verification ROI: ${pct(result.verificationRawRoiPct)}`, `ROI decay: ${pct(result.roiDecayPctPoints)} pp`, `ARB SURVIVED: ${result.survived ? 'YES' : 'NO'}`, `Delay: ${result.manualDelayMs != null ? (result.manualDelayMs / 1000).toFixed(1) : 'N/A'} sec`, 'PAPER MODE'].join('\n');
 }

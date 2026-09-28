@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import sharp from 'sharp';
-import { TelegramAlertType, TelegramNotifier, formatTelegramOpportunity } from '../notifications/telegram.js';
+import { TelegramAlertType, TelegramNotifier, formatTelegramOpportunity, parseTelegramOdds } from '../notifications/telegram.js';
 import { opportunityCardSvg, renderOpportunityCard } from '../notifications/opportunity-card.js';
 
 function candidate(at, changes = {}) {
@@ -28,6 +28,13 @@ function candidate(at, changes = {}) {
     ...changes
   };
 }
+
+test('Telegram calibration accepts decimal comma and rejects invalid odds', () => {
+  assert.equal(parseTelegramOdds('1.18'), 1.18);
+  assert.equal(parseTelegramOdds('1,18'), 1.18);
+  assert.equal(parseTelegramOdds('1'), null);
+  assert.equal(parseTelegramOdds('hello'), null);
+});
 
 function harness(options = {}) {
   const requests = [];
