@@ -323,8 +323,10 @@ test('API-Sport realtime uses one esports sport subscription with bookmaker odds
   const fixture = structuredClone(match);
   fixture.startTimestamp = Date.now() + 60_000;
   const socket = new Socket();
+  const timing = [];
   const connector = new ApiSportBookmakerConnector({
-    apiKey: 'test', horizonDays: 1, fetchJson: async () => [fixture], webSocketFactory: () => socket
+    apiKey: 'test', horizonDays: 1, fetchJson: async () => [fixture], webSocketFactory: () => socket,
+    onOddsDelta: (entry) => timing.push(entry)
   });
   await connector.getEvents();
   socket.emit('message', { data: JSON.stringify({ type: 'connected' }) });
@@ -347,6 +349,10 @@ test('API-Sport realtime uses one esports sport subscription with bookmaker odds
   assert.equal(status.wsFrames, 3);
   assert.equal(status.wsAcks, 1);
   assert.equal(status.wsOddsDeltas, 1);
+  assert.equal(timing.length, 1);
+  assert.ok(Number.isFinite(timing[0].receivedAt));
+  assert.equal(timing[0].quoteCacheUpdatedAt, timing[0].receivedAt);
+  assert.equal(status.recentWsOddsDeltaTiming.length, 1);
   assert.equal(status.bookmakerCoverage.BetBoom.configured, true);
   assert.ok(status.bookmakerCoverage.BetBoom.quotes >= 2);
   connector.stopRealtime();
@@ -374,6 +380,44 @@ test('API-Sport disconnect blocks streamed quotes until snapshot resync', async 
   assert.equal(connector.getStatus().streamNeedsResync, true);
   assert.equal(connector.streamMatches.size, 0);
   assert.deepEqual(await connector.getQuotes(), []);
+  connector.stopRealtime();
+});
+
+test('a fresh API-Sport odds delta is available from the quote cache before the 15 second freshness limit', async () => {
+  class Socket {
+    constructor() { this.readyState = 1; this.events = new Map(); }
+    addEventListener(type, handler) { this.events.set(type, handler); }
+    send() {}
+    close() { this.readyState = 3; }
+    emit(type, data = {}) { this.events.get(type)?.(data); }
+  }
+  const now = Date.now();
+  const fixture = structuredClone(match);
+  fixture.startTimestamp = now + 60_000;
+  fixture.oddsBk.betboom.updatedAt = now - 20_000;
+  const socket = new Socket();
+  const connector = new ApiSportBookmakerConnector({
+    apiKey: 'test', horizonDays: 1, bookmakers: ['betboom'], fetchJson: async () => [fixture], webSocketFactory: () => socket
+  });
+  await connector.getEvents();
+  socket.emit('message', { data: JSON.stringify({ type: 'connected' }) });
+  socket.emit('message', { data: JSON.stringify({ type: 'subscribed' }) });
+
+  const freshBoard = structuredClone(fixture.oddsBk.betboom);
+  freshBoard.updatedAt = now;
+  freshBoard.markets[0].stakes = freshBoard.markets[0].stakes.map((stake) => ({
+    ...stake,
+    lines: [{ argument: null, factor: stake.factor, dateUpdateMs: now }]
+  }));
+  socket.emit('message', { data: JSON.stringify({
+    type: 'match_delta', matchId: fixture.id, timestamp: now,
+    changes: { updated: { oddsBk: { betboom: freshBoard } } }
+  }) });
+
+  const quotes = await connector.getQuotes();
+  assert.ok(quotes.length > 0);
+  assert.ok(quotes.every((quote) => quote.sourceTimestamp === now));
+  assert.ok(quotes.every((quote) => Date.now() - quote.sourceTimestamp < 15_000));
   connector.stopRealtime();
 });
 

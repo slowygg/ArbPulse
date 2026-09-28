@@ -6,6 +6,7 @@ import { sendWebSocket, handleWebSocketControls } from './websocket.js';
 import { buildHealthServices } from './health.js';
 import { calculatePaperStats, readPaperStatsResetAt, resetPaperStats } from './paper-stats.js';
 import { CbrFxProvider } from '../fx/cbr.js';
+import { createWsOddsRefreshScheduler } from './ws_refresh_scheduler.js';
 
 loadDotEnv();
 
@@ -52,7 +53,8 @@ const apiSportConnector = new ApiSportBookmakerConnector({
   horizonDays: settings.apiSportHorizonDays,
   maxStakeRub: settings.apiSportMaxStakeRub,
   freshnessMs: settings.maxQuoteAgeMs,
-  webSocketFactory: (url) => new WebSocket(url)
+  webSocketFactory: (url) => new WebSocket(url),
+  onOddsDelta: (timing) => wsOddsRefreshScheduler.notify(timing)
 });
 const bookmakerConnector = apiSportConnector;
 const polymarketConnector = settings.polymarketMode === 'live'
@@ -100,16 +102,30 @@ let lastRefreshStartedAt = 0;
 let lastSuccessfulRefreshAt = 0;
 let lastRefreshDurationMs = null;
 let lastRefreshError = null;
+let queuedWsOddsRefresh = null;
+let lastWsOddsScanStartedAt = 0;
+let lastWsOddsScanLatencyMs = null;
+let lastWsOddsScanDeltaCount = 0;
 
 const isPositiveOpportunity = (item) => item?.status === 'EXECUTABLE'
   ? Number(item?.executableEdge) > 0 && Number(item?.potentialProfitRub) > 0
   : Number(item?.rawArbRoiPct) > 0;
 const publicOpportunities = (opportunities) => opportunities.filter(isPositiveOpportunity);
 
-async function refreshAndBroadcast() {
-  if (refreshInFlight) return;
+async function refreshAndBroadcast({ wsOddsTrigger = null } = {}) {
+  if (refreshInFlight) {
+    if (wsOddsTrigger) queuedWsOddsRefresh = wsOddsTrigger;
+    return;
+  }
   refreshInFlight = true;
   lastRefreshStartedAt = Date.now();
+  if (wsOddsTrigger) {
+    lastWsOddsScanStartedAt = lastRefreshStartedAt;
+    lastWsOddsScanLatencyMs = Number.isFinite(wsOddsTrigger.receivedAt)
+      ? Math.max(0, lastRefreshStartedAt - wsOddsTrigger.receivedAt)
+      : null;
+    lastWsOddsScanDeltaCount = wsOddsTrigger.deltaCount;
+  }
   try {
     const opportunities = await detector.refresh();
     void notifier.notifyOpportunities(opportunities, Date.now(), { maxQuoteAgeMs: settings.maxQuoteAgeMs });
@@ -125,8 +141,18 @@ async function refreshAndBroadcast() {
   } finally {
     lastRefreshDurationMs = Date.now() - lastRefreshStartedAt;
     refreshInFlight = false;
+    if (queuedWsOddsRefresh) {
+      const queued = queuedWsOddsRefresh;
+      queuedWsOddsRefresh = null;
+      queueMicrotask(() => { void refreshAndBroadcast({ wsOddsTrigger: queued }); });
+    }
   }
 }
+
+const wsOddsRefreshScheduler = createWsOddsRefreshScheduler({
+  delayMs: 200,
+  refresh: (wsOddsTrigger) => refreshAndBroadcast({ wsOddsTrigger })
+});
 
 function heartbeatPayload() {
   const services = buildHealthServices({
@@ -143,6 +169,9 @@ function heartbeatPayload() {
     lastSuccessfulRefreshAt: lastSuccessfulRefreshAt || null,
     lastRefreshDurationMs,
     lastRefreshError,
+    lastWsOddsScanStartedAt: lastWsOddsScanStartedAt || null,
+    lastWsOddsScanLatencyMs,
+    lastWsOddsScanDeltaCount,
     services
   };
 }

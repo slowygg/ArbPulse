@@ -370,7 +370,8 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
     stakeStepRub = 10,
     freshnessMs = 15_000,
     webSocketFactory = null,
-    webSocketUrl = 'wss://ws.api.api-sport.ru/'
+    webSocketUrl = 'wss://ws.api.api-sport.ru/',
+    onOddsDelta = null
   } = {}) {
     super(bookmakers.map((slug) => BOOKMAKER_NAMES.get(slug) ?? slug).join(' + '));
     this.apiKey = apiKey;
@@ -383,6 +384,7 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
     this.freshnessMs = Math.max(1_000, Number(freshnessMs) || 15_000);
     this.webSocketFactory = webSocketFactory;
     this.webSocketUrl = webSocketUrl;
+    this.onOddsDelta = typeof onOddsDelta === 'function' ? onOddsDelta : null;
     this.batches = new Map();
     this.streamMatches = new Map();
     this.streamTargets = new Map();
@@ -403,6 +405,7 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
     this.wsFrames = 0;
     this.wsAcks = 0;
     this.wsOddsDeltas = 0;
+    this.recentWsOddsDeltaTiming = [];
     this.streamError = null;
     this.lastError = apiKey ? null : 'API_SPORT_API_KEY is not configured.';
     this.lastErrorClass = apiKey ? null : 'NOT_CONFIGURED';
@@ -557,7 +560,10 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
         } else {
           const applied = applyApiSportStreamMessage(this.streamMatches, message, Date.now());
           if (applied) this.lastWsUpdateAt = this.lastStreamMessageAt;
-          if (applied && message.type === 'match_delta' && hasOddsDelta(message)) this.wsOddsDeltas += 1;
+          if (applied && message.type === 'match_delta' && hasOddsDelta(message)) {
+            this.wsOddsDeltas += 1;
+            this.recordWsOddsDeltaTiming(message, this.lastStreamMessageAt);
+          }
           if (applied && message.type === 'match_snapshot') {
             this.streamReady = true;
             this.streamNeedsResync = false;
@@ -630,6 +636,27 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
     if (socket?.readyState <= 1) socket.close();
   }
 
+  recordWsOddsDeltaTiming(message, receivedAt) {
+    const matchId = String(message?.matchId ?? message?.data?.id ?? '');
+    const cachedMatch = this.streamMatches.get(matchId);
+    const quoteSourceTimestamps = cachedMatch
+      ? [...new Set(mapApiSportWinnerQuotes(cachedMatch, {
+        bookmakers: this.bookmakers,
+        observedAt: receivedAt
+      }).map((quote) => quote.sourceTimestamp).filter(Number.isFinite))].sort((a, b) => a - b)
+      : [];
+    const timing = {
+      matchId: matchId || null,
+      frameReceivedAt: receivedAt,
+      frameSourceTimestamp: optionalSourceTime(message?.timestamp, receivedAt),
+      quoteCacheUpdatedAt: cachedMatch?.receivedTimestamp ?? receivedAt,
+      quoteSourceTimestamps
+    };
+    this.recentWsOddsDeltaTiming.push(timing);
+    if (this.recentWsOddsDeltaTiming.length > 10) this.recentWsOddsDeltaTiming.shift();
+    try { this.onOddsDelta?.({ receivedAt, ...timing }); } catch { /* Refresh scheduling must not disrupt the stream. */ }
+  }
+
   async getLimit(quote) {
     return { maxStakeRub: quote.maxStakeRub, stakeStepRub: quote.stakeStepRub };
   }
@@ -646,7 +673,7 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
 
   getStatus() {
     const now = Date.now();
-    const matches = [...this.batches.values()].flatMap((batch) => batch.matches);
+    const matches = [...this.batches.values()].flatMap((batch) => batch.matches).map((match) => this.freshestMatch(match));
     const availability = Object.fromEntries(this.bookmakers.map((slug) => [BOOKMAKER_NAMES.get(slug) ?? slug, matches.filter((match) => match.hasBkOdds?.[slug]).length]));
     const bookmakerCoverage = Object.fromEntries(this.bookmakers.map((slug) => {
       const name = BOOKMAKER_NAMES.get(slug) ?? slug;
@@ -709,7 +736,8 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
       restRequestsToday: this.restRequestsToday,
       wsFrames: this.wsFrames,
       wsAcks: this.wsAcks,
-      wsOddsDeltas: this.wsOddsDeltas
+      wsOddsDeltas: this.wsOddsDeltas,
+      recentWsOddsDeltaTiming: this.recentWsOddsDeltaTiming.map((timing) => ({ ...timing, quoteSourceTimestamps: [...timing.quoteSourceTimestamps] }))
     };
   }
 }
