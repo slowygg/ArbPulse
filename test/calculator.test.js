@@ -80,6 +80,16 @@ test('raw theoretical ROI is separate from executable guaranteed ROI', () => {
   assert.equal(result.totalCapitalRequired, result.deployedRub);
 });
 
+test('missing FX preserves raw theory but never invents executable RUB economics', () => {
+  const result = calculateArbitrage(executableInput({ usdcRubRate: null }));
+  assert.equal(result.state, 'THEORETICAL');
+  assert.ok(Math.abs(result.rawArbRoiPct - 30.7) < 0.1);
+  assert.equal(result.executableGuaranteedRoiPct, null);
+  assert.equal(result.executableGuaranteedProfit, null);
+  assert.equal(result.totalCapitalRequired, null);
+  assert.match(result.reason, /FX unavailable/i);
+});
+
 test('guaranteed profit is the minimum profit across asymmetric outcomes', () => {
   const metrics = calculateExecutableOutcomeMetrics({
     bookmakerStakeRub: 1_200,

@@ -1,6 +1,6 @@
 import { acceptSnapshot, isPositiveOpportunity, withFreshness } from './realtime.js';
 import { bookmakerProviderModel, meaningfulProviderTransition, polymarketProviderModel } from './provider-status.js';
-import { KNOWN_BOOKMAKERS, KNOWN_DISCIPLINES, getBookmakerLabel, getDisciplineLabel, matchesBookmakerFilter, matchesDisciplineFilter } from '../utils/alert-filters.js';
+import { KNOWN_BOOKMAKERS, KNOWN_DISCIPLINES, KNOWN_PHASES, getBookmakerLabel, getDisciplineLabel, matchesBookmakerFilter, matchesDisciplineFilter } from '../utils/alert-filters.js';
 
 const FILTER_KEY = 'arbpulse.liveFilters.v2';
 const defaultFilters = { discipline: 'all', phase: 'all', bookmaker: 'all', minRoi: 0, maxAge: 15, state: 'all', extreme: false, sort: 'edge' };
@@ -54,7 +54,29 @@ async function load() {
 function render() {
   renderRoute(); renderStats(); renderCards(); renderProviders(); renderDiagnostics();
   renderQuality(); renderHistory(); renderActivity(); renderNotificationButton();
-  renderRealtimeClock(); populateSettings();
+  renderRealtimeClock(); populateSettings(); renderFx(); renderSettingsActions();
+}
+
+function renderFx() {
+  const fx = state.settings?.fx ?? state.health?.services?.fx ?? null;
+  const rate = Number(fx?.rate);
+  const node = $('#fx-rate');
+  if (!node) return;
+  node.textContent = Number.isFinite(rate) && rate > 0 ? rate.toFixed(2) : '—';
+  $('#fx-source').textContent = fx?.source ?? 'CBR';
+  $('#fx-status').dataset.state = fx?.status ?? 'UNAVAILABLE';
+  $('#fx-updated').textContent = fx?.updatedAt ? `updated ${formatClock(fx.updatedAt)}${fx.status === 'STALE' ? ' · cached' : ''}` : 'no CBR rate received yet';
+  const dashboardRate = $('#dashboard-fx-rate');
+  if (dashboardRate) dashboardRate.textContent = Number.isFinite(rate) && rate > 0 ? rate.toFixed(2) : '—';
+  const dashboardMeta = $('#dashboard-fx-meta');
+  if (dashboardMeta) dashboardMeta.textContent = `${fx?.source ?? 'CBR'} · ${fx?.status === 'STALE' ? 'STALE' : fx?.updatedAt ? `updated ${formatClock(fx.updatedAt)}` : 'unavailable'}`;
+}
+
+function renderSettingsActions() {
+  const telegramTest = $('#telegram-test');
+  if (telegramTest) telegramTest.disabled = !state.settings?.notificationsConfigured;
+  const telegramStatus = $('#telegram-status');
+  if (telegramStatus) telegramStatus.textContent = state.settings?.notificationsConfigured ? 'Telegram: CONFIGURED' : 'Telegram: NOT CONFIGURED';
 }
 
 function baseOpportunities() {
@@ -71,7 +93,7 @@ function filteredOpportunities() {
     const discipline = normalizeDiscipline(item.discipline ?? item.sport);
     const phase = normalizePhase(item.phase, item.startsAt);
     const operationalState = cardState(item);
-    const roi = guaranteedRoi(item);
+    const roi = displayRoi(item);
     const ageSeconds = Number(item.quoteAgeMs) / 1000;
     return (filters.discipline === 'all' || discipline === filters.discipline)
       && (filters.phase === 'all' || phase === filters.phase)
@@ -82,7 +104,7 @@ function filteredOpportunities() {
       && (!filters.extreme || item.extremeArb === true || roi >= 20);
   });
   const sorters = {
-    edge: (a, b) => guaranteedRoi(b) - guaranteedRoi(a),
+    edge: (a, b) => displayRoi(b) - displayRoi(a),
     profit: (a, b) => guaranteedProfit(b) - guaranteedProfit(a),
     freshness: (a, b) => (a.quoteAgeMs ?? Infinity) - (b.quoteAgeMs ?? Infinity),
     time: (a, b) => (b.lifetimeMs ?? 0) - (a.lifetimeMs ?? 0)
@@ -93,8 +115,9 @@ function filteredOpportunities() {
 function renderStats() {
   const positive = baseOpportunities().filter((item) => item.lifecycleStatus !== 'DISAPPEARED');
   const confirmed = positive.filter((item) => cardState(item) === 'CONFIRMED');
+  const blocked = positive.filter((item) => cardState(item) !== 'CONFIRMED');
   $('#bank-value').textContent = rub.format(state.settings?.bankRub ?? 0);
-  $('#opportunity-count').textContent = positive.length;
+  $('#opportunity-count').textContent = blocked.length;
   $('#executable-count').textContent = confirmed.length;
   $('#top-live-count').textContent = positive.length;
   $('#top-confirmed-count').textContent = confirmed.length;
@@ -128,16 +151,16 @@ function cardTemplate(item) {
   const bookmakerStake = Number(item.bookmakerStakeRub);
   const polymarketStake = Number(item.polymarketCostUsdc);
   const bestAsk = Number(item.bestAsk);
-  const extreme = item.extremeArb === true || roi >= 20;
-  const verified = item.bookmaker?.verification?.verified === true;
   const confirmed = stateName === 'CONFIRMED';
+  const extreme = item.extremeArb === true || (confirmed ? roi : raw) >= 20;
+  const verified = confirmed && item.bookmaker?.orientationVerified === true && item.bookmaker?.verification?.verified === true;
   const polymarketUrl = item.polymarket?.url ?? null;
   return `<article class="opportunity-card ${stateName.toLowerCase()}">
     <div class="card-head"><div class="card-badges"><span class="discipline-badge">${escapeHtml(disciplineLabel(discipline))}</span><span class="phase-badge ${phase}">${escapeHtml(phase.toUpperCase())}</span><span class="state-badge ${stateName.toLowerCase()}">${escapeHtml(stateName)}</span>${extreme ? '<span class="extreme-badge">EXTREME</span>' : ''}</div><span class="card-source">${escapeHtml(item.bookmaker?.sourceName ?? 'source')}</span></div>
     <div class="match-title"><h3>${escapeHtml(item.homeTeam)} <span>vs</span> ${escapeHtml(item.awayTeam)}</h3><span>${formatStart(item.startsAt)}</span></div><p class="tournament">${escapeHtml(item.league ?? 'Tournament')} · ${escapeHtml(item.marketType ?? 'winner')}</p>
     <div class="legs"><div class="leg"><div><small>${escapeHtml(item.bookmaker?.name ?? 'Bookmaker')}</small><b>${escapeHtml(item.bookmaker?.outcome ?? '—')}</b><em>Stake ${moneyOrDash(bookmakerStake)}</em></div><div class="leg-price"><strong>${numberOrDash(item.bookmaker?.odds)}</strong><span>decimal odds</span></div></div>
     <div class="leg"><div><small>Polymarket</small><b>${escapeHtml(item.polymarket?.outcome ?? '—')}</b><em>Stake ${Number.isFinite(polymarketStake) ? `${decimal.format(polymarketStake)} USDC` : '—'}</em></div><div class="leg-price"><strong>${Number.isFinite(bestAsk) ? decimal.format(bestAsk) : '—'}</strong><span>${bestAsk > 0 ? `≈ ${decimal.format(1 / bestAsk)} odds` : 'market price'}</span></div></div></div>
-    <div class="roi-grid"><div class="roi-metric primary"><small>Guaranteed ROI</small><strong>${pct(roi)}</strong></div><div class="roi-metric"><small>Guaranteed profit</small><strong class="${profit >= 0 ? 'pnl' : ''}">${Number.isFinite(profit) ? signedRub(profit) : '—'}</strong></div><div class="roi-metric neutral"><small>Raw arb ROI</small><strong>${pct(raw)}</strong><small>Capital ${Number.isFinite(capital) ? rub.format(capital) : '—'}</small></div></div>
+    <div class="roi-grid"><div class="roi-metric primary"><small>Guaranteed ROI</small><strong>${confirmed ? pct(roi) : 'UNVERIFIED'}</strong></div><div class="roi-metric"><small>Guaranteed profit</small><strong class="${confirmed && profit >= 0 ? 'pnl' : ''}">${confirmed && Number.isFinite(profit) ? signedRub(profit) : 'N/A'}</strong></div><div class="roi-metric neutral"><small>Raw arb ROI</small><strong>${pct(raw)}</strong><small>${confirmed ? `Capital ${Number.isFinite(capital) ? rub.format(capital) : '—'}` : 'ACTIONABLE: NO'}</small></div></div>
     <div class="card-meta"><div><small>Quote age</small><b>${formatAge(item.quoteAgeMs)}</b></div><div><small>Liquidity</small><b>${liquidityLabel(item)}</b></div><div><small>Verification</small><b class="verification ${verified ? 'verified' : 'required'}">${verified ? 'VERIFIED' : 'REQUIRED'}</b></div><div><small>Last seen</small><b>${formatClock(item.lastSeen)}</b></div></div>
     ${item.reason && !confirmed ? `<div class="card-reason">${escapeHtml(item.reason)}</div>` : ''}
     <div class="card-actions"><button class="action-button" data-action="copy" data-id="${escapeHtml(item.id)}">COPY</button><button class="action-button" data-action="bookmaker" data-id="${escapeHtml(item.id)}" ${item.bookmaker?.url ? '' : 'disabled'}>BOOKMAKER</button><button class="action-button" data-action="polymarket" data-id="${escapeHtml(item.id)}" ${polymarketUrl ? '' : 'disabled'}>POLYMARKET</button><button class="primary-button" data-action="inspect" data-id="${escapeHtml(item.id)}" ${confirmed ? '' : 'disabled'}>INSPECT</button></div>
@@ -191,8 +214,27 @@ function renderDiagnostics() {
 
 function providerDetailTemplate(provider) {
   const raw = provider.raw ?? {};
-  const metrics = [['Status', provider.label], ['Transport', raw.realtime ? 'WebSocket' : raw.transport ?? 'REST'], ['Events', raw.fixtureCount ?? raw.eventsFetched], ['Quotes', raw.quotesFetched ?? raw.quoteCount], ['Actionable', raw.actionableQuoteCount], ['Reference', raw.referenceQuoteCount], ['Mapping only', raw.mappingOnlyQuoteCount], ['Last update', raw.lastStreamMessageAt ? formatClock(raw.lastStreamMessageAt) : '—'], ['Resync', raw.streamNeedsResync == null ? '—' : raw.streamNeedsResync ? 'REQUIRED' : 'OK']];
-  return `<details class="provider-detail" open><summary><i></i><b>${escapeHtml(provider.name)}</b><span>${escapeHtml(provider.detail)}</span></summary><dl>${metrics.map(([label, value]) => `<div><dt>${escapeHtml(label)}</dt><dd>${value ?? '—'}</dd></div>`).join('')}</dl></details>`;
+  const metrics = [['Status', provider.label], ['Transport', raw.realtime ? 'WebSocket' : raw.transport ?? 'REST'], ['Data', raw.dataStatus], ['Events', raw.fixtureCount ?? raw.eventsFetched], ['Quotes', raw.quotesFetched ?? raw.quoteCount], ['Fresh books', raw.freshBookCount], ['Stale books', raw.staleBookCount], ['Last received book', raw.lastOrderBookUpdateAt ? formatClock(raw.lastOrderBookUpdateAt) : '—'], ['Last source book', raw.lastOrderBookSourceAt ? formatClock(raw.lastOrderBookSourceAt) : '—'], ['Gamma loaded', raw.marketsLoadedAt ? formatClock(raw.marketsLoadedAt) : '—'], ['Actionable', raw.actionableQuoteCount], ['Reference', raw.referenceQuoteCount], ['Mapping only', raw.mappingOnlyQuoteCount], ['Last update', raw.lastStreamMessageAt ? formatClock(raw.lastStreamMessageAt) : '—'], ['Resync', raw.streamNeedsResync == null ? '—' : raw.streamNeedsResync ? 'REQUIRED' : 'OK']];
+  const usage = [
+    ['REST requests', formatRequestCount(raw.restRequestsSession, raw.restRequestsToday)],
+    ['WS frames', raw.wsFrames],
+    ['WS ACKs', raw.wsAcks],
+    ['WS odds deltas', raw.wsOddsDeltas],
+    ['Last REST snapshot', raw.lastRestSnapshotAt ? formatClock(raw.lastRestSnapshotAt) : '—'],
+    ['Last WS update', raw.lastWsUpdateAt ? formatClock(raw.lastWsUpdateAt) : '—']
+  ].filter(([, value]) => value !== undefined && value !== null);
+  return `<details class="provider-detail" open><summary><i></i><b>${escapeHtml(provider.name)}</b><span>${escapeHtml(provider.detail)}</span></summary><dl>${[...metrics, ...usage, ...bookmakerCoverageRows(raw)].map(([label, value]) => `<div><dt>${escapeHtml(label)}</dt><dd>${value ?? '—'}</dd></div>`).join('')}</dl></details>`;
+}
+
+function formatRequestCount(session, today) {
+  if (session == null && today == null) return null;
+  return [session != null ? `${session} session` : null, today != null ? `${today} today` : null].filter(Boolean).join(' · ');
+}
+
+function bookmakerCoverageRows(raw) {
+  const coverage = raw.bookmakerCoverage;
+  if (!coverage || typeof coverage !== 'object') return [];
+  return Object.entries(coverage).map(([name, entry]) => [name, `${entry?.rawOddsEvents ?? entry?.oddsEvents ?? 0} odds events · ${entry?.winnerMarkets ?? 0} winner markets · ${entry?.quotes ?? 0} parsed · ${entry?.freshQuotes ?? 0} fresh`]);
 }
 
 function renderQuality() {
@@ -200,9 +242,25 @@ function renderQuality() {
   $('#quality-summary').textContent = `${stats.liveObserved ?? 0} live · ${stats.actionableWindows ?? 0} actionable windows · ${stats.mockObserved ?? 0} demo`;
   const rows = [...(state.quality?.records ?? [])];
   const sort = $('#history-sort')?.value ?? 'newest';
-  const sorters = { newest: (a, b) => (b.lastSeen ?? 0) - (a.lastSeen ?? 0), roi: (a, b) => Number(b.executableGuaranteedRoiPct ?? -Infinity) - Number(a.executableGuaranteedRoiPct ?? -Infinity), profit: (a, b) => Number(b.executableGuaranteedProfit ?? -Infinity) - Number(a.executableGuaranteedProfit ?? -Infinity), lifetime: (a, b) => (b.lifetimeMs ?? 0) - (a.lifetimeMs ?? 0) };
+  const sorters = { newest: (a, b) => (b.lastSeen ?? 0) - (a.lastSeen ?? 0), roi: (a, b) => guaranteedSortValue(b, 'executableGuaranteedRoiPct') - guaranteedSortValue(a, 'executableGuaranteedRoiPct'), profit: (a, b) => guaranteedSortValue(b, 'executableGuaranteedProfit') - guaranteedSortValue(a, 'executableGuaranteedProfit'), lifetime: (a, b) => (b.lifetimeMs ?? 0) - (a.lifetimeMs ?? 0) };
   rows.sort(sorters[sort] ?? sorters.newest);
-  $('#quality-body').innerHTML = rows.length ? rows.map((item) => `<tr><td>${formatClock(item.lastSeen)}<small>${formatDate(item.lastSeen)}</small></td><td><span class="quality-status ${escapeHtml(item.dataOrigin)}">${escapeHtml(item.dataOrigin ?? 'UNVERIFIED_LEGACY')}</span></td><td>${escapeHtml((item.phase ?? '—').toUpperCase())}</td><td>${escapeHtml(disciplineLabel(normalizeDiscipline(item.discipline)))}</td><td><b>${escapeHtml(item.homeTeam)} — ${escapeHtml(item.awayTeam)}</b><small>${escapeHtml(item.marketType ?? 'winner')} · ${escapeHtml(item.id)}</small></td><td>${escapeHtml(item.bookmaker)}</td><td>${pct(item.rawArbRoiPct)}</td><td>${pct(item.executableGuaranteedRoiPct)}</td><td class="${Number(item.executableGuaranteedProfit) >= 0 ? 'pnl' : ''}">${Number.isFinite(Number(item.executableGuaranteedProfit)) ? signedRub(Number(item.executableGuaranteedProfit)) : '—'}</td><td>${formatDuration(item.lifetimeMs)}</td><td><span class="quality-status ${escapeHtml(item.qualityOutcome)}">${escapeHtml(item.qualityOutcome)}</span><small>${escapeHtml(item.reasonDisappeared ?? (item.lifecycleStatus === 'DISAPPEARED' ? 'No longer observed' : 'Monitoring'))}</small></td></tr>`).join('') : '<tr><td colspan="11" class="empty-inline">Opportunity history is empty.</td></tr>';
+  $('#quality-body').innerHTML = rows.length ? rows.map((item) => {
+    // Fail-safe presentation: an unverified P1/P2 mapping must never read as a confirmed payout.
+    const unverified = item.orientationVerified === false || item.status === 'UNVERIFIED_MAPPING';
+    const guaranteedRoi = unverified ? '<b class="unverified-value" title="P1/P2 mapping is not independently verified">UNVERIFIED</b>' : pct(item.executableGuaranteedRoiPct);
+    const guaranteedProfit = unverified ? '<b class="unverified-value">N/A</b>'
+      : Number.isFinite(Number(item.executableGuaranteedProfit)) ? signedRub(Number(item.executableGuaranteedProfit)) : '—';
+    const stateReason = unverified && item.status === 'UNVERIFIED_MAPPING'
+      ? 'UNVERIFIED_MAPPING'
+      : item.reasonDisappeared ?? (item.lifecycleStatus === 'DISAPPEARED' ? 'No longer observed' : 'Monitoring');
+    return `<tr><td>${formatClock(item.lastSeen)}<small>${formatDate(item.lastSeen)}</small></td><td><span class="quality-status ${escapeHtml(item.dataOrigin)}">${escapeHtml(item.dataOrigin ?? 'UNVERIFIED_LEGACY')}</span></td><td>${escapeHtml((item.phase ?? '—').toUpperCase())}</td><td>${escapeHtml(disciplineLabel(normalizeDiscipline(item.discipline)))}</td><td><b>${escapeHtml(item.homeTeam)} — ${escapeHtml(item.awayTeam)}</b><small>${escapeHtml(item.marketType ?? 'winner')} · ${escapeHtml(item.id)}</small></td><td>${escapeHtml(item.bookmaker)}</td><td>${pct(item.rawArbRoiPct)}</td><td>${guaranteedRoi}</td><td class="${!unverified && Number(item.executableGuaranteedProfit) >= 0 ? 'pnl' : ''}">${guaranteedProfit}</td><td>${formatDuration(item.lifetimeMs)}</td><td><span class="quality-status ${escapeHtml(item.qualityOutcome)}">${escapeHtml(item.qualityOutcome)}</span><small>${escapeHtml(stateReason)}</small></td></tr>`;
+  }).join('') : '<tr><td colspan="11" class="empty-inline">Opportunity history is empty.</td></tr>';
+}
+
+function guaranteedSortValue(item, key) {
+  if (item.orientationVerified === false || item.status === 'UNVERIFIED_MAPPING') return -Infinity;
+  const value = Number(item[key]);
+  return Number.isFinite(value) ? value : -Infinity;
 }
 
 function renderHistory() {
@@ -306,7 +364,8 @@ function openPolymarket(opportunityId) { const opportunity = state.opportunities
 
 async function copyOpportunity(opportunityId) {
   const item = state.opportunities.find((opportunity) => opportunity.id === opportunityId); if (!item) return;
-  const text = `${item.homeTeam} — ${item.awayTeam}\n${item.bookmaker?.name}: ${item.bookmaker?.outcome} @ ${item.bookmaker?.odds}\nPolymarket: ${item.polymarket?.outcome} @ ${item.bestAsk}\nGuaranteed ROI: ${pct(guaranteedRoi(item))}`;
+  const confirmed = cardState(item) === 'CONFIRMED';
+  const text = `${item.homeTeam} — ${item.awayTeam}\n${item.bookmaker?.name}: ${item.bookmaker?.outcome} @ ${item.bookmaker?.odds}\nPolymarket: ${item.polymarket?.outcome} @ ${item.bestAsk}\nRaw ROI: ${pct(item.rawArbRoiPct)}\n${confirmed ? `Guaranteed ROI: ${pct(guaranteedRoi(item))}` : `Status: ${item.status}\nACTIONABLE: NO`}`;
   try { await navigator.clipboard.writeText(text); showToast('Opportunity copied.'); } catch { showToast('Clipboard is unavailable.', true); }
 }
 
@@ -316,7 +375,7 @@ function populateSettings() {
   if (!state.settings) return;
   const form = $('#settings-form');
   for (const [key, value] of Object.entries(state.settings)) { const field = form.elements.namedItem(key); if (!field || document.activeElement === field) continue; if (field.type === 'checkbox') field.checked = Boolean(value); else field.value = ['minExecutableEdge', 'alertMinEdge'].includes(key) ? value * 100 : value; }
-  renderFilterChips('bookmaker-chips', 'alertBookmakers', KNOWN_BOOKMAKERS, getBookmakerLabel); renderFilterChips('discipline-chips', 'alertDisciplines', KNOWN_DISCIPLINES, getDisciplineLabel); $('#trading-warning').textContent = 'PAPER MODE is enforced. Real orders remain disabled.';
+  renderFilterChips('bookmaker-chips', 'alertBookmakers', KNOWN_BOOKMAKERS, getBookmakerLabel); renderFilterChips('discipline-chips', 'alertDisciplines', KNOWN_DISCIPLINES, getDisciplineLabel); renderFilterChips('phase-chips', 'alertPhases', KNOWN_PHASES, (value) => value.toUpperCase()); $('#trading-warning').textContent = 'PAPER MODE is enforced. Real orders remain disabled.';
 }
 
 function renderFilterChips(containerId, settingName, knownValues, labelFn) {
@@ -326,9 +385,37 @@ function renderFilterChips(containerId, settingName, knownValues, labelFn) {
 
 async function saveSettings(event) {
   event.preventDefault(); const form = event.currentTarget; const payload = Object.fromEntries(new FormData(form).entries());
-  payload.alertBookmakers = Array.from(form.querySelectorAll('input[name="alertBookmakers"]:checked')).map((input) => input.value); payload.alertDisciplines = Array.from(form.querySelectorAll('input[name="alertDisciplines"]:checked')).map((input) => input.value); payload.minExecutableEdge = Number(payload.minExecutableEdge) / 100; payload.alertMinEdge = Number(payload.alertMinEdge) / 100; payload.alertsEnabled = form.elements.namedItem('alertsEnabled').checked;
+  payload.alertBookmakers = Array.from(form.querySelectorAll('input[name="alertBookmakers"]:checked')).map((input) => input.value); payload.alertDisciplines = Array.from(form.querySelectorAll('input[name="alertDisciplines"]:checked')).map((input) => input.value); payload.alertPhases = Array.from(form.querySelectorAll('input[name="alertPhases"]:checked')).map((input) => input.value); payload.minExecutableEdge = Number(payload.minExecutableEdge) / 100; payload.alertMinEdge = Number(payload.alertMinEdge) / 100;
+  payload.alertsEnabled = form.elements.namedItem('alertsEnabled').checked;
+  payload.alertVerifiedEnabled = form.elements.namedItem('alertVerifiedEnabled').checked;
+  payload.alertTestCandidatesEnabled = form.elements.namedItem('alertTestCandidatesEnabled').checked;
   try { state.settings = await api('/api/settings', { method: 'PUT', body: JSON.stringify(payload) }); render(); $('#settings-panel').classList.remove('open'); showToast('Settings saved.'); }
   catch (error) { showToast(error.message, true); }
+}
+
+async function resetPaperStats() {
+  const button = $('#reset-paper-stats');
+  if (button.disabled) return;
+  if (!window.confirm('Сбросить PAPER P&L и статистику?\nИстория наблюдений будет сохранена.')) return;
+  button.disabled = true;
+  try {
+    const result = await api('/api/paper/stats/reset', { method: 'POST' });
+    if (state.settings) state.settings.paperStatsResetAt = result.resetAt;
+    if (result.stats) state.stats = result.stats;
+    renderStats(); renderHistory();
+    pushActivity('info', 'PAPER statistics reset · observation history preserved');
+    showToast('PAPER-статистика сброшена. История наблюдений сохранена.');
+  } catch (error) { showToast(error.message, true); }
+  finally { button.disabled = false; }
+}
+
+async function sendTelegramTest() {
+  const button = $('#telegram-test');
+  if (button.disabled) return;
+  button.disabled = true;
+  try { await api('/api/telegram/test', { method: 'POST' }); pushActivity('info', 'Telegram connection test sent'); showToast('Тестовое уведомление отправлено в Telegram.'); }
+  catch (error) { showToast(error.message, true); }
+  finally { button.disabled = false; }
 }
 
 function connectWebSocket() {
@@ -341,11 +428,12 @@ function connectWebSocket() {
     if (state.socket !== socket) return; let message; try { message = JSON.parse(event.data); } catch { return; } state.lastHeartbeatAt = Date.now();
     if (message.type === 'heartbeat') {
       $('#connection-label').textContent = message.data.lastRefreshError ? 'Connected · scan degraded' : message.data.refreshInFlight ? 'Connected · scanning' : 'Connected';
-      if (message.data.services) { state.health = { ...state.health, services: message.data.services }; const notifications = message.data.services.notifications; if (state.settings && notifications) { state.settings.alertsEnabled = notifications.alertsEnabled; state.settings.alertMinEdge = notifications.minAlertEdge; if (Array.isArray(notifications.alertBookmakers)) state.settings.alertBookmakers = notifications.alertBookmakers; if (Array.isArray(notifications.alertDisciplines)) state.settings.alertDisciplines = notifications.alertDisciplines; } renderProviders(); populateSettings(); renderActivity(); }
+      if (message.data.services) { state.health = { ...state.health, services: message.data.services }; const notifications = message.data.services.notifications; if (state.settings && notifications) { state.settings.alertsEnabled = notifications.alertsEnabled; state.settings.alertMinEdge = notifications.minAlertEdge; state.settings.alertVerifiedEnabled = notifications.verifiedAlertsEnabled; state.settings.alertTestCandidatesEnabled = notifications.testCandidateAlertsEnabled; if (Array.isArray(notifications.alertBookmakers)) state.settings.alertBookmakers = notifications.alertBookmakers; if (Array.isArray(notifications.alertDisciplines)) state.settings.alertDisciplines = notifications.alertDisciplines; if (Array.isArray(notifications.alertPhases)) state.settings.alertPhases = notifications.alertPhases; } if (state.settings && message.data.services.fx) state.settings.fx = message.data.services.fx; renderProviders(); renderFx(); renderSettingsActions(); populateSettings(); renderActivity(); }
       renderRealtimeClock();
     }
     if (message.type === 'opportunities') { const previous = [...state.opportunities]; if (!acceptSnapshot(state, message.data)) return; trackExecutableTransitions(state.opportunities); recordOpportunityActivity(state.opportunities, previous.length === 0 && state.opportunityStates.size === 0); renderStats(); renderCards(); renderDiagnostics(); renderQuality(); renderActivity(); renderRealtimeClock(); scheduleFunnelRefresh(); }
     if (message.type === 'executions') { state.executions = message.data; renderHistory(); }
+    if (message.type === 'paper-stats') { state.stats = message.data; renderStats(); }
   });
 }
 
@@ -382,10 +470,11 @@ function normalizeDiscipline(value) { const normalized = String(value ?? '').toL
 function disciplineLabel(value) { return ({ cs2: 'CS2', dota2: 'DOTA 2', unknown: 'ESPORTS' })[value] ?? String(value).toUpperCase(); }
 function normalizePhase(value, startsAt) { const normalized = String(value ?? '').toLowerCase(); if (normalized === 'live' || normalized === 'prematch') return normalized; return Date.parse(startsAt) <= Date.now() ? 'live' : 'prematch'; }
 function guaranteedRoi(item) { const direct = Number(item.executableGuaranteedRoiPct); return Number.isFinite(direct) ? direct : Number(item.executableEdge) * 100; }
+function displayRoi(item) { return cardState(item) === 'CONFIRMED' ? guaranteedRoi(item) : Number(item.rawArbRoiPct); }
 function guaranteedProfit(item) { const direct = Number(item.executableGuaranteedProfit ?? item.potentialProfitRub); return Number.isFinite(direct) ? direct : -Infinity; }
 function liquidityLabel(item) { const value = Number(item.availableLiquidityUsdc); return Number.isFinite(value) ? `${decimal.format(value)} USDC` : 'unknown'; }
 function serviceConnected(service, sourcePattern) { return (service.sources ?? [service]).some((source) => source.connected && String(source.source ?? '').includes(sourcePattern)); }
-function funnelLabel(key) { return ({ bookmakerEventsFetched: 'Bookmaker events fetched', bookmakerQuotesFetched: 'Bookmaker quotes fetched', bookmakerQuoteCandidates: 'Quote candidates', bookmakerQuotesFresh: 'Fresh candidate quotes', bookmakerQuotesStale: 'Stale candidate quotes', polymarketEventsFetched: 'Polymarket events fetched', eventCandidatePairs: 'Comparison attempts', eventsMatched: 'Events matched', marketCandidates: 'Market candidates', marketsMatched: 'Markets matched', positiveOpportunities: 'Positive opportunities', executableOpportunities: 'Executable opportunities', telegramEligible: 'Telegram eligible' })[key] ?? key.replace(/([A-Z])/g, ' $1').toLowerCase(); }
+function funnelLabel(key) { return ({ bookmakerEventsFetched: 'Bookmaker events fetched', bookmakerQuotesFetched: 'Bookmaker quotes fetched', bookmakerQuoteCandidates: 'Quote candidates', bookmakerQuotesFresh: 'Fresh bookmaker quotes', bookmakerQuotesStale: 'Stale bookmaker quotes', polymarketBooksFresh: 'Fresh Polymarket books', polymarketBooksStale: 'Stale Polymarket books', matchedPairsFreshBookmaker: 'Matched pairs · fresh bookmaker leg', matchedPairsFreshPolymarket: 'Matched pairs · fresh Polymarket leg', matchedPairsFreshBoth: 'Matched pairs · BOTH legs fresh', polymarketEventsFetched: 'Polymarket events fetched', eventCandidatePairs: 'Comparison attempts', eventsMatched: 'Events matched', marketCandidates: 'Market candidates', marketsMatched: 'Markets matched', theoreticalOnlyOpportunities: 'Blocked / theoretical candidates', positiveOpportunities: 'Positive candidates', executableOpportunities: 'Verified opportunities', telegramEligible: 'Telegram eligible' })[key] ?? key.replace(/([A-Z])/g, ' $1').toLowerCase(); }
 function numberOrDash(value) { return Number.isFinite(Number(value)) ? decimal.format(Number(value)) : '—'; }
 function moneyOrDash(value) { return Number.isFinite(value) ? rub.format(value) : '—'; }
 function signedRub(value) { return `${value >= 0 ? '+' : ''}${rub.format(value)}`; }
@@ -411,6 +500,8 @@ $('#notification-button').addEventListener('click', toggleBrowserAlerts);
 $('#open-settings').addEventListener('click', () => $('#settings-panel').classList.add('open'));
 $('#close-settings').addEventListener('click', () => $('#settings-panel').classList.remove('open'));
 $('#settings-form').addEventListener('submit', saveSettings);
+$('#reset-paper-stats').addEventListener('click', resetPaperStats);
+$('#telegram-test').addEventListener('click', sendTelegramTest);
 $('#confirm-execution').addEventListener('click', confirmExecution);
 
 applyFiltersToControls(); renderRoute(); renderNotificationButton(); renderRealtimeClock(); connectWebSocket(); await load();

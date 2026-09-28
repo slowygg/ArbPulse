@@ -21,6 +21,7 @@ export function withFreshness(item, snapshotAt, maxAgeMs = 15_000, now = Date.no
 }
 
 export function isPositiveOpportunity(item) {
+  if (item?.status !== 'EXECUTABLE') return Number(item?.rawArbRoiPct) > 0;
   const edge = Number(item?.executableEdge);
   const profit = Number(item?.potentialProfitRub);
   return Number.isFinite(edge) && edge > 0 && Number.isFinite(profit) && profit > 0;

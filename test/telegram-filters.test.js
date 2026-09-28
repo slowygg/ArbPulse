@@ -81,6 +81,23 @@ test('Telegram: matching bookmaker and discipline sends notification', async () 
   assert.equal(requests.length, 1);
 });
 
+test('Telegram: LIVE and PREMATCH phase filters are enforced independently', async () => {
+  const requests = [];
+  const notifier = new TelegramNotifier({
+    token: 'token', chatId: '42', minAlertEdge: 0.01,
+    alertPhases: ['live'],
+    cardRenderer: async () => Buffer.from('png'),
+    fetchImpl: async (url, options) => {
+      requests.push({ url: String(url), body: options?.body });
+      return { ok: true, json: async () => ({ ok: true }) };
+    }
+  });
+  const prematch = makeOpportunity({ id: 'PREMATCH', phase: 'prematch' });
+  const live = makeOpportunity({ id: 'LIVE', phase: 'live' });
+  assert.deepEqual(await notifier.notifyExecutables([prematch, live], 1_000_000), ['LIVE']);
+  assert.equal(requests.length, 1);
+});
+
 test('Telegram: minEdge still works with filters', async () => {
   const requests = [];
   const notifier = new TelegramNotifier({
@@ -153,21 +170,25 @@ test('Telegram: empty filters allow all bookmakers and disciplines', async () =>
   assert.deepEqual(sent, [opp.id]);
 });
 
-test('Telegram: setAlertPreferences updates bookmakers and disciplines', () => {
+test('Telegram: setAlertPreferences updates bookmakers, disciplines, and phases', () => {
   const saved = [];
   const notifier = new TelegramNotifier({
     token: 'token', chatId: '42', minAlertEdge: 0.02,
     onAlertPreferencesChange: (p) => saved.push(p)
   });
 
-  notifier.setAlertPreferences({ bookmakers: ['BetBoom', 'MelBet'], disciplines: ['cs2'] });
+  notifier.setAlertPreferences({ bookmakers: ['BetBoom', 'MelBet'], disciplines: ['cs2'], phases: ['live'] });
   assert.deepEqual(notifier.alertBookmakers, ['BetBoom', 'MelBet']);
   assert.deepEqual(notifier.alertDisciplines, ['cs2']);
+  assert.deepEqual(notifier.alertPhases, ['live']);
   assert.deepEqual(saved[saved.length - 1], {
     enabled: true,
+    verifiedEnabled: true,
+    testCandidatesEnabled: true,
     minEdge: 0.02,
     bookmakers: ['BetBoom', 'MelBet'],
-    disciplines: ['cs2']
+    disciplines: ['cs2'],
+    phases: ['live']
   });
 });
 

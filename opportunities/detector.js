@@ -147,6 +147,11 @@ export class OpportunityDetector {
         marketMatched = true;
         if (!oppositeOutcomes(quote, orderbook)) continue;
         oppositeOutcomeMatched = true;
+        const bookmakerFresh = isFreshSourceRecord(quote, now, maxQuoteAgeMs);
+        const polymarketFresh = isFreshSourceRecord(orderbook, now, maxQuoteAgeMs);
+        if (bookmakerFresh) incrementFunnelCounter('matchedPairsFreshBookmaker');
+        if (polymarketFresh) incrementFunnelCounter('matchedPairsFreshPolymarket');
+        if (bookmakerFresh && polymarketFresh) incrementFunnelCounter('matchedPairsFreshBoth');
         const calculation = calculateArbitrage({
           bankRub: settings.bankRub,
           odds: quote.odds,

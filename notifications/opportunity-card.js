@@ -48,7 +48,8 @@ function sportLabel(item) {
   return compact(item.sport ?? item.sportName ?? item.league ?? 'ESPORTS', 24).toUpperCase();
 }
 
-export function opportunityCardSvg(item, { now = Date.now() } = {}) {
+export function opportunityCardSvg(item, { now = Date.now(), alertType = 'VERIFIED_ARBITRAGE' } = {}) {
+  if (alertType === 'TEST_CANDIDATE') return testOpportunityCardSvg(item, { now });
   const home = escapeXml(compact(item.homeTeam, 25));
   const away = escapeXml(compact(item.awayTeam, 25));
   const bookmakerName = escapeXml(compact(item.bookmaker?.name ?? 'BOOKMAKER', 20).toUpperCase());
@@ -158,4 +159,31 @@ export function opportunityCardSvg(item, { now = Date.now() } = {}) {
 
 export async function renderOpportunityCard(item, options) {
   return sharp(opportunityCardSvg(item, options)).png({ compressionLevel: 9, adaptiveFiltering: true }).toBuffer();
+}
+
+function testOpportunityCardSvg(item, { now }) {
+  const home = escapeXml(compact(item.homeTeam, 28));
+  const away = escapeXml(compact(item.awayTeam, 28));
+  const book = escapeXml(compact(item.bookmaker?.name ?? 'BOOKMAKER', 18).toUpperCase());
+  const bookOutcome = escapeXml(compact(item.bookmaker?.outcome, 22));
+  const polyOutcome = escapeXml(compact(item.polymarket?.outcome, 22));
+  const price = Number(item.bestAsk ?? item.vwap);
+  const rawRoi = Number(item.rawArbRoiPct);
+  const reason = escapeXml(compact(item.status ?? item.blockReason ?? 'UNVERIFIED', 32));
+  const phase = escapeXml(String(item.phase ?? 'UNKNOWN').toUpperCase());
+  const discipline = escapeXml(String(item.discipline ?? item.sport ?? 'ESPORTS').toUpperCase());
+  return Buffer.from(`
+  <svg xmlns="http://www.w3.org/2000/svg" width="${WIDTH}" height="${HEIGHT}" viewBox="0 0 ${WIDTH} ${HEIGHT}">
+    <defs><linearGradient id="testbg" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#0b1016"/><stop offset="1" stop-color="#18130a"/></linearGradient><style>text{font-family:"Segoe UI",Arial,sans-serif;fill:#f8f4eb}.muted{fill:#a89c86}.label{font-size:18px;font-weight:800;letter-spacing:1.4px}.value{font-size:30px;font-weight:850}</style></defs>
+    <rect width="1200" height="800" fill="url(#testbg)"/><rect x="38" y="38" width="1124" height="724" rx="28" fill="#10151c" stroke="#e8b65d" stroke-opacity=".55"/>
+    <rect x="70" y="70" width="52" height="52" rx="14" fill="#e8b65d"/><text x="96" y="106" text-anchor="middle" font-size="30" font-weight="900" fill="#171006">A</text>
+    <text x="142" y="105" font-size="30" font-weight="900" letter-spacing="3">ARBPULSE</text><text x="1090" y="105" text-anchor="end" font-size="22" font-weight="850" fill="#e8b65d">TEST CANDIDATE</text>
+    <text x="70" y="172" class="label muted">${discipline} · ${phase}</text><text x="70" y="230" font-size="38" font-weight="900">${home}</text><text x="70" y="270" font-size="25" class="muted">VS ${away}</text>
+    <g transform="translate(70 315)"><rect width="500" height="170" rx="20" fill="#171d24" stroke="#e8b65d" stroke-opacity=".35"/><text x="28" y="40" class="label muted">${book}</text><text x="28" y="86" class="value">${bookOutcome} @ ${escapeXml(number(item.bookmaker?.odds, 2))}</text><text x="28" y="132" font-size="24" font-weight="750">${escapeXml(rub(item.bookmakerStakeRub))}</text></g>
+    <g transform="translate(590 315)"><rect width="500" height="170" rx="20" fill="#121c27" stroke="#64a8d8" stroke-opacity=".35"/><text x="28" y="40" class="label muted">POLYMARKET</text><text x="28" y="86" class="value">${polyOutcome} @ ${escapeXml(Number.isFinite(price) ? number(price, 3) : 'N/A')}</text><text x="28" y="132" font-size="24" font-weight="750">${escapeXml(Number.isFinite(Number(item.polymarketCostUsdc)) ? `$${number(item.polymarketCostUsdc, 2)}` : 'N/A')}</text></g>
+    <g transform="translate(70 520)"><rect width="330" height="116" rx="18" fill="#251e11" stroke="#e8b65d"/><text x="24" y="36" class="label muted">RAW ROI</text><text x="24" y="87" font-size="44" font-weight="900" fill="#f3c66f">${escapeXml(Number.isFinite(rawRoi) ? `${rawRoi >= 0 ? '+' : ''}${number(rawRoi, 2)}%` : 'N/A')}</text></g>
+    <text x="430" y="557" class="label muted">LIQUIDITY</text><text x="430" y="603" font-size="31" font-weight="850">${escapeXml(Number.isFinite(Number(item.availableLiquidityUsdc)) ? `$${number(item.availableLiquidityUsdc, 2)}` : 'N/A')}</text>
+    <text x="1090" y="557" text-anchor="end" class="label" fill="#e8b65d">⚠ ${reason}</text><text x="1090" y="603" text-anchor="end" font-size="30" font-weight="900" fill="#e8b65d">NOT ACTIONABLE</text>
+    <line x1="70" y1="680" x2="1090" y2="680" stroke="#4b4335"/><text x="70" y="722" class="label muted">PAPER MODE · ${escapeXml(compact(item.id ?? 'ARB', 28))}</text><text x="1090" y="722" text-anchor="end" class="label muted">${escapeXml(dateLabel(item.observedTimestamps?.bookmaker ?? now, now))}</text>
+  </svg>`);
 }

@@ -27,7 +27,8 @@ export function serializeBookmakerHealth(status = {}) {
     'transportStatus', 'dataStatus', 'realtime', 'streamSubscribed', 'streamReady', 'streamNeedsResync',
     'bookmaker', 'bookmakers', 'availability', 'bookmakerCoverage', 'quotaBlocked', 'quotaBlockedUntil',
     'nextRetryAt', 'retryAt', 'retryPaused', 'retryInFlight', 'lastError', 'lastErrorClass', 'fixtureCount',
-    'eventCount', 'quoteCount', 'quotesFetched', 'lastSuccessAt', 'realtimeMatchCount', 'lastStreamMessageAt'
+    'eventCount', 'quoteCount', 'quotesFetched', 'lastSuccessAt', 'realtimeMatchCount', 'lastStreamMessageAt',
+    'restRequestsSession', 'restRequestsToday', 'wsFrames', 'wsAcks', 'wsOddsDeltas', 'lastRestSnapshotAt', 'lastWsUpdateAt'
   ];
   return Object.fromEntries(allowed.filter((key) => status[key] !== undefined).map((key) => [key, safeValue(status[key], key)]));
 }
@@ -35,17 +36,18 @@ export function serializeBookmakerHealth(status = {}) {
 export function serializePolymarketHealth(status = {}) {
   const allowed = [
     'source', 'status', 'connected', 'transportConnected', 'transportStatus', 'dataStatus', 'realtime',
-    'lastError', 'marketCount', 'orderBookCount', 'freshBookCount', 'lastSuccessAt', 'marketsLoadedAt',
+    'lastError', 'marketCount', 'orderBookCount', 'freshBookCount', 'staleBookCount', 'lastOrderBookUpdateAt', 'lastOrderBookSourceAt', 'bookRefreshMs', 'marketsSourceDown', 'lastSuccessAt', 'marketsLoadedAt',
     'marketReloadInFlight', 'marketRetryAt', 'streamTransitioning', 'streamTransitionDeadline', 'lastStreamMessageAt'
   ];
   return Object.fromEntries(allowed.filter((key) => status[key] !== undefined).map((key) => [key, safeValue(status[key], key)]));
 }
 
-export function buildHealthServices({ bookmaker, polymarket, trading, notifications } = {}) {
+export function buildHealthServices({ bookmaker, polymarket, trading, notifications, fx } = {}) {
   return {
     bookmaker: serializeBookmakerHealth(bookmaker),
     polymarket: serializePolymarketHealth(polymarket),
     trading: safeValue(trading),
-    notifications: safeValue(notifications)
+    notifications: safeValue(notifications),
+    fx: safeValue(fx)
   };
 }

@@ -21,6 +21,7 @@ export const KNOWN_DISCIPLINES = [
   'cs2',
   'dota2'
 ];
+export const KNOWN_PHASES = ['live', 'prematch'];
 
 /**
  * Normalize a bookmaker identifier for comparison.
@@ -83,9 +84,16 @@ export function matchesDisciplineFilter(opportunity, allowedDisciplines = []) {
  * Combined filter check - matches both bookmaker and discipline filters.
  * Empty filters = allow all for that category.
  */
-export function matchesAlertFilters(opportunity, { bookmakers = [], disciplines = [] } = {}) {
+export function matchesPhaseFilter(opportunity, allowedPhases = []) {
+  if (!allowedPhases.length) return true;
+  const phase = String(opportunity?.phase ?? '').trim().toLowerCase();
+  return new Set(allowedPhases.map((value) => String(value).toLowerCase())).has(phase);
+}
+
+export function matchesAlertFilters(opportunity, { bookmakers = [], disciplines = [], phases = [] } = {}) {
   return matchesBookmakerFilter(opportunity, bookmakers)
-    && matchesDisciplineFilter(opportunity, disciplines);
+    && matchesDisciplineFilter(opportunity, disciplines)
+    && matchesPhaseFilter(opportunity, phases);
 }
 
 /**

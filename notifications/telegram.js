@@ -1,7 +1,57 @@
 import { renderOpportunityCard } from './opportunity-card.js';
-import { matchesAlertFilters, KNOWN_BOOKMAKERS, KNOWN_DISCIPLINES, getDisciplineLabel, getBookmakerLabel } from '../utils/alert-filters.js';
+import { matchesAlertFilters, KNOWN_BOOKMAKERS, KNOWN_DISCIPLINES, KNOWN_PHASES, getDisciplineLabel, getBookmakerLabel } from '../utils/alert-filters.js';
 
 const TELEGRAM_API = 'https://api.telegram.org';
+export const TelegramAlertType = Object.freeze({ VERIFIED: 'VERIFIED_ARBITRAGE', TEST: 'TEST_CANDIDATE' });
+
+export function candidateIdentity(item) {
+  const event = item.eventId ?? `${item.homeTeam ?? ''}|${item.awayTeam ?? ''}`;
+  const market = item.marketId ?? item.marketType ?? 'winner';
+  return [event, market, item.bookmaker?.name, item.bookmaker?.outcome, item.polymarket?.outcome].map((value) => String(value ?? '').trim().toLowerCase()).join('|');
+}
+
+export function formatTelegramOpportunity(item, type, now = Date.now()) {
+  const rawRoi = Number(item.rawArbRoiPct);
+  const guaranteedRoi = Number(item.executableGuaranteedRoiPct);
+  const bookmakerAge = quoteAge(now, item.observedTimestamps?.bookmaker);
+  const polymarketAge = quoteAge(now, item.observedTimestamps?.polymarket);
+  const liquidity = Number(item.availableLiquidityUsdc);
+  const bookmakerStake = Number(item.bookmakerStakeRub);
+  const polymarketStake = Number(item.polymarketCostUsdc);
+  const polymarketPrice = Number(item.bestAsk ?? item.vwap);
+  const verified = type === TelegramAlertType.VERIFIED;
+  return [
+    `${item.sourceMode === 'mock' ? '[DEMO] ' : ''}${verified ? '✅ ArbPulse — VERIFIED ARBITRAGE' : '🧪 ArbPulse — TEST CANDIDATE'}`,
+    '',
+    `${String(item.discipline ?? item.sport ?? 'ESPORTS').toUpperCase()} · ${String(item.phase ?? '').toUpperCase() || 'UNKNOWN'}`,
+    '',
+    `${item.homeTeam ?? '—'} — ${item.awayTeam ?? '—'}`,
+    '',
+    `Bookmaker: ${item.bookmaker?.name ?? '—'}`,
+    `Selection: ${item.bookmaker?.outcome ?? 'N/A'} @ ${finite(item.bookmaker?.odds)}`,
+    `Bookmaker stake: ${Number.isFinite(bookmakerStake) ? `${Math.round(bookmakerStake).toLocaleString('ru-RU')} ₽` : 'N/A'}`,
+    `Polymarket: ${item.polymarket?.outcome ?? 'N/A'} @ ${finite(polymarketPrice)}`,
+    `Polymarket stake: ${Number.isFinite(polymarketStake) ? `$${polymarketStake.toFixed(2)}` : 'N/A'}`,
+    `Market: ${item.marketType ?? 'Match Winner'}`,
+    '',
+    `Raw ROI: ${Number.isFinite(rawRoi) ? `${rawRoi >= 0 ? '+' : ''}${rawRoi.toFixed(2)}%` : 'unavailable'}`,
+    `Guaranteed ROI: ${verified && Number.isFinite(guaranteedRoi) ? `${guaranteedRoi >= 0 ? '+' : ''}${guaranteedRoi.toFixed(2)}%` : 'UNVERIFIED'}`,
+    '',
+    `Bookmaker quote age: ${bookmakerAge}`,
+    `Polymarket book age: ${polymarketAge}`,
+    `Liquidity: ${Number.isFinite(liquidity) ? `$${liquidity.toFixed(2)}` : 'unavailable'}`,
+    `Candidate lifetime: ${duration(item.lifetimeMs)}`,
+    '',
+    `Status: ${verified ? '✅ EXECUTABLE' : 'BLOCKED / MONITORING'}`,
+    '',
+    `ACTIONABLE: ${verified ? 'YES' : 'NO'}`,
+    ...(!verified
+      ? [`BLOCKED: ${item.status ?? 'BLOCKED'}`, '', 'Reason:', item.reason ?? item.blockReason ?? 'Candidate did not pass all execution safety checks.']
+      : []),
+    '',
+    'PAPER MODE'
+  ].join('\n');
+}
 
 function previewOpportunity(now = Date.now()) {
   return {
@@ -16,21 +66,27 @@ function previewOpportunity(now = Date.now()) {
 }
 
 export class TelegramNotifier {
-  constructor({ token = '', chatId = '', baseUrl = 'http://localhost:8787', cooldownMs = 30 * 60_000, fetchImpl = fetch, statusProvider = null, cardRenderer = renderOpportunityCard, alertsEnabled = true, minAlertEdge = 0.02, alertBookmakers = [], alertDisciplines = [], onAlertPreferencesChange = null } = {}) {
+  constructor({ token = '', chatId = '', baseUrl = 'http://localhost:8787', cooldownMs = 60_000, reappearanceTtlMs = 5 * 60_000, roiChangeThreshold = 0.01, fetchImpl = fetch, statusProvider = null, cardRenderer = renderOpportunityCard, alertsEnabled = true, verifiedAlertsEnabled = true, testCandidateAlertsEnabled = true, minAlertEdge = 0.02, alertBookmakers = [], alertDisciplines = [], alertPhases = [], onAlertPreferencesChange = null } = {}) {
     this.token = token;
     this.chatId = chatId;
     this.baseUrl = baseUrl.replace(/\/$/, '');
-    this.cooldownMs = Math.max(60_000, Number(cooldownMs) || 30 * 60_000);
+    this.cooldownMs = Math.max(60_000, Number(cooldownMs) || 60_000);
+    this.reappearanceTtlMs = Math.max(60_000, Number(reappearanceTtlMs) || 5 * 60_000);
+    this.roiChangeThreshold = Math.max(0, Number(roiChangeThreshold) || 0.01);
     this.fetchImpl = fetchImpl;
     this.statusProvider = statusProvider;
     this.cardRenderer = cardRenderer;
     this.alertsEnabled = alertsEnabled !== false;
+    this.verifiedAlertsEnabled = verifiedAlertsEnabled !== false;
+    this.testCandidateAlertsEnabled = testCandidateAlertsEnabled !== false;
     this.minAlertEdge = Math.max(0, Math.min(0.5, Number(minAlertEdge) || 0));
     this.alertBookmakers = Array.isArray(alertBookmakers) ? alertBookmakers : [];
     this.alertDisciplines = Array.isArray(alertDisciplines) ? alertDisciplines : [];
+    this.alertPhases = Array.isArray(alertPhases) ? alertPhases : [];
     this.onAlertPreferencesChange = onAlertPreferencesChange;
-    this.sentAt = new Map();
+    this.candidateState = new Map();
     this.inFlight = false;
+    this.lastAttemptAt = null;
     this.lastSuccessAt = null;
     this.lastError = null;
     this.nextRetryAt = 0;
@@ -48,24 +104,43 @@ export class TelegramNotifier {
     return Boolean(this.token && this.chatId);
   }
 
-  async notifyExecutables(opportunities, now = Date.now(), { maxQuoteAgeMs = 15_000 } = {}) {
+  async notifyOpportunities(opportunities, now = Date.now(), { maxQuoteAgeMs = 15_000 } = {}) {
     if (!this.isConfigured() || !this.alertsEnabled || this.inFlight || now < this.nextRetryAt) return [];
-    const fresh = opportunities.filter((item) => {
+    const candidates = [];
+    const currentlyVisible = new Set();
+    for (const item of opportunities) {
+      const key = candidateIdentity(item);
+      if (item.lifecycleStatus === 'DISAPPEARED' || item.status === 'STALE') continue;
+      currentlyVisible.add(key);
+      const alertType = item.status === 'EXECUTABLE' ? TelegramAlertType.VERIFIED
+        : ['UNVERIFIED_MAPPING', 'BLOCKED', 'SUSPICIOUS', 'THEORETICAL', 'VERIFIED'].includes(item.status) ? TelegramAlertType.TEST : null;
+      if (!alertType || (alertType === TelegramAlertType.VERIFIED ? !this.verifiedAlertsEnabled : !this.testCandidateAlertsEnabled)) continue;
       const observed = [item.observedTimestamps?.bookmaker, item.observedTimestamps?.polymarket];
-      return item.status === 'EXECUTABLE' && item.lifecycleStatus !== 'DISAPPEARED'
-        && Number(item.executableEdge) >= this.minAlertEdge
-        && observed.every((value) => Number.isFinite(value) && value > 0 && value <= now && now - value <= maxQuoteAgeMs)
-        && now - (this.sentAt.get(item.id) ?? 0) >= this.cooldownMs
-        && matchesAlertFilters(item, { bookmakers: this.alertBookmakers, disciplines: this.alertDisciplines });
-    });
-    if (!fresh.length) return [];
+      const metric = alertType === TelegramAlertType.VERIFIED
+        ? normalizedGuaranteedRoi(item)
+        : normalizedRawRoi(item);
+      if (!(metric >= this.minAlertEdge)
+        || !observed.every((value) => Number.isFinite(value) && value > 0 && value <= now && now - value <= maxQuoteAgeMs)
+        || !matchesAlertFilters(item, { bookmakers: this.alertBookmakers, disciplines: this.alertDisciplines, phases: this.alertPhases })) continue;
+      const previous = this.candidateState.get(key);
+      const statusChanged = Boolean(previous?.type && previous.type !== alertType);
+      const reappeared = Boolean(previous?.missingSince && now - previous.missingSince >= this.reappearanceTtlMs);
+      const cooledDown = !previous?.sentAt || now - previous.sentAt >= this.cooldownMs;
+      const roiChanged = !Number.isFinite(previous?.metric) || Math.abs(metric - previous.metric) >= this.roiChangeThreshold;
+      if (!previous?.sentAt || statusChanged || (cooledDown && (roiChanged || reappeared))) candidates.push({ item, key, alertType, metric });
+      else this.candidateState.set(key, { ...previous, missingSince: null, lastSeenAt: now });
+    }
+    for (const [key, value] of this.candidateState) {
+      if (!currentlyVisible.has(key) && !value.missingSince) this.candidateState.set(key, { ...value, missingSince: now });
+    }
+    if (!candidates.length) return [];
     this.inFlight = true;
     const sent = [];
     try {
-      for (const opportunity of fresh) {
-        await this.send(opportunity);
-        this.sentAt.set(opportunity.id, now);
-        sent.push(opportunity.id);
+      for (const { item, key, alertType, metric } of candidates) {
+        await this.send(item, alertType, now);
+        this.candidateState.set(key, { sentAt: now, lastSeenAt: now, missingSince: null, metric, type: alertType });
+        sent.push(item.id);
       }
       this.lastSuccessAt = Date.now();
       this.lastError = null;
@@ -79,27 +154,23 @@ export class TelegramNotifier {
     }
   }
 
-  async send(item) {
-    const edge = item.executableEdge == null ? '—' : `${(item.executableEdge * 100).toFixed(2)}%`;
-    const profit = item.potentialProfitRub == null ? '—' : `${Math.round(item.potentialProfitRub)} ₽`;
-    const text = [
-      `${item.sourceMode === 'mock' ? '[DEMO] ' : ''}⚡ ArbPulse: найдена расчётная вилка`,
-      `${item.homeTeam} — ${item.awayTeam}`,
-      `${item.bookmaker.name}: ${item.bookmaker.outcome} @ ${item.bookmaker.odds}`,
-      `Polymarket: ${item.polymarket.outcome}`,
-      `Edge ${edge} · ожидаемая прибыль ${profit}`,
-      'Перед действием нужна повторная проверка цен и доступности обеих ставок.'
-    ].join('\n');
+  async notifyExecutables(opportunities, now = Date.now(), options = {}) {
+    return this.notifyOpportunities(opportunities, now, options);
+  }
+
+  async send(item, alertType = TelegramAlertType.VERIFIED, now = Date.now()) {
+    this.lastAttemptAt = Date.now();
+    const text = formatTelegramOpportunity(item, alertType, now);
     const buttons = [];
-    if (/^https:\/\//i.test(this.baseUrl)) buttons.push([{ text: 'Открыть ArbPulse', url: `${this.baseUrl}/#opportunities` }]);
     if (/^https:\/\//i.test(item.bookmaker.url ?? '')) buttons.push([{ text: `Открыть ${item.bookmaker.name}`, url: item.bookmaker.url }]);
+    if (/^https:\/\//i.test(this.baseUrl)) buttons.push([{ text: 'Открыть в ArbPulse', url: `${this.baseUrl}/#live` }]);
     const replyMarkup = buttons.length ? { inline_keyboard: buttons } : null;
     try {
-      const image = await this.cardRenderer(item);
+      const rendered = await this.cardRenderer(item, { alertType, now });
       const form = new FormData();
       form.set('chat_id', this.chatId);
       form.set('caption', text);
-      form.set('photo', new Blob([image], { type: 'image/png' }), `arbpulse-${item.id ?? 'opportunity'}.png`);
+      form.set('photo', new Blob([rendered], { type: 'image/png' }), `arbpulse-${item.id ?? 'opportunity'}.png`);
       if (replyMarkup) form.set('reply_markup', JSON.stringify(replyMarkup));
       const response = await this.fetchImpl(`${TELEGRAM_API}/bot${this.token}/sendPhoto`, {
         method: 'POST', body: form, signal: AbortSignal.timeout(15_000)
@@ -131,6 +202,11 @@ export class TelegramNotifier {
       error.retryAfterMs = Math.max(0, Number(payload.parameters?.retry_after) || 0) * 1_000;
       throw error;
     }
+  }
+
+  async sendConnectionTest() {
+    if (!this.isConfigured()) throw new Error('Telegram is not configured.');
+    return this.sendText('🧪 ArbPulse\nTelegram connection test\nPAPER MODE');
   }
 
   startCommandPolling(statusProvider = this.statusProvider) {
@@ -219,7 +295,7 @@ export class TelegramNotifier {
         ? await this.statusProvider()
         : 'ArbPulse работает, но подробный статус пока недоступен.';
     } else if (command === '/test') {
-      text = '✅ ArbPulse: тест Telegram прошёл. Уведомления подключены; реальные ставки остаются выключены.';
+      text = '🧪 ArbPulse\nTelegram connection test\nPAPER MODE';
     } else if (command === '/help') {
       text = '/status — состояние источников и число вилок\n/alerts — включение и минимальный edge\n/preview — пример новой PNG-карточки\n/test — проверить ответы бота\n/help — список команд';
     } else {
@@ -230,12 +306,15 @@ export class TelegramNotifier {
     return true;
   }
 
-  setAlertPreferences({ enabled = this.alertsEnabled, minEdge = this.minAlertEdge, bookmakers = this.alertBookmakers, disciplines = this.alertDisciplines } = {}) {
+  setAlertPreferences({ enabled = this.alertsEnabled, verifiedEnabled = this.verifiedAlertsEnabled, testCandidatesEnabled = this.testCandidateAlertsEnabled, minEdge = this.minAlertEdge, bookmakers = this.alertBookmakers, disciplines = this.alertDisciplines, phases = this.alertPhases } = {}) {
     this.alertsEnabled = enabled !== false;
+    this.verifiedAlertsEnabled = verifiedEnabled !== false;
+    this.testCandidateAlertsEnabled = testCandidatesEnabled !== false;
     this.minAlertEdge = Math.max(0, Math.min(0.5, Number(minEdge) || 0));
     this.alertBookmakers = Array.isArray(bookmakers) ? bookmakers : [];
     this.alertDisciplines = Array.isArray(disciplines) ? disciplines : [];
-    const preferences = { enabled: this.alertsEnabled, minEdge: this.minAlertEdge, bookmakers: this.alertBookmakers, disciplines: this.alertDisciplines };
+    this.alertPhases = Array.isArray(phases) ? phases : [];
+    const preferences = { enabled: this.alertsEnabled, verifiedEnabled: this.verifiedAlertsEnabled, testCandidatesEnabled: this.testCandidateAlertsEnabled, minEdge: this.minAlertEdge, bookmakers: this.alertBookmakers, disciplines: this.alertDisciplines, phases: this.alertPhases };
     if (typeof this.onAlertPreferencesChange === 'function') this.onAlertPreferencesChange(preferences);
     return preferences;
   }
@@ -246,6 +325,10 @@ export class TelegramNotifier {
     const data = String(query.data ?? '');
     if (data === 'alerts:toggle') {
       this.setAlertPreferences({ enabled: !this.alertsEnabled });
+    } else if (data === 'alerts:verified') {
+      this.setAlertPreferences({ verifiedEnabled: !this.verifiedAlertsEnabled });
+    } else if (data === 'alerts:test') {
+      this.setAlertPreferences({ testCandidatesEnabled: !this.testCandidateAlertsEnabled });
     } else if (data.startsWith('alerts:edge:')) {
       const minEdge = Number(data.slice('alerts:edge:'.length));
       if (!Number.isFinite(minEdge) || minEdge < 0 || minEdge > 0.5) return false;
@@ -254,6 +337,8 @@ export class TelegramNotifier {
       this.setAlertPreferences({ bookmakers: [] });
     } else if (data === 'alerts:disciplines:all') {
       this.setAlertPreferences({ disciplines: [] });
+    } else if (data === 'alerts:phases:all') {
+      this.setAlertPreferences({ phases: [] });
     } else if (data.startsWith('alerts:bookmaker:')) {
       const bm = data.slice('alerts:bookmaker:'.length);
       const bookmakers = new Set(this.alertBookmakers);
@@ -264,6 +349,11 @@ export class TelegramNotifier {
       const disciplines = new Set(this.alertDisciplines);
       if (disciplines.has(disc)) disciplines.delete(disc); else disciplines.add(disc);
       this.setAlertPreferences({ disciplines: [...disciplines] });
+    } else if (data.startsWith('alerts:phase:')) {
+      const phase = data.slice('alerts:phase:'.length);
+      const phases = new Set(this.alertPhases);
+      if (phases.has(phase)) phases.delete(phase); else phases.add(phase);
+      this.setAlertPreferences({ phases: [...phases] });
     } else {
       return false;
     }
@@ -283,6 +373,8 @@ export class TelegramNotifier {
     const text = [
       '🔔 Уведомления ArbPulse',
       `Статус: ${this.alertsEnabled ? 'включены' : 'на паузе'}`,
+      `Verified: ${this.verifiedAlertsEnabled ? 'включены' : 'выключены'}`,
+      `Test / blocked: ${this.testCandidateAlertsEnabled ? 'включены' : 'выключены'}`,
       `Минимальный edge: ${(this.minAlertEdge * 100).toFixed(1)}%`,
       '',
       `Букмекеры (${this.alertBookmakers.length || 'все'}):`,
@@ -290,6 +382,7 @@ export class TelegramNotifier {
       '',
       `Дисциплины (${this.alertDisciplines.length || 'все'}):`,
       discLines,
+      `Фазы: ${this.alertPhases.length ? this.alertPhases.join(', ').toUpperCase() : 'все'}`,
       '',
       'Изменения сохраняются после перезапуска.'
     ].join('\n');
@@ -302,8 +395,10 @@ export class TelegramNotifier {
       text: `${this.alertDisciplines.includes(disc) ? '✓ ' : ''}${getDisciplineLabel(disc)}`,
       callback_data: `alerts:discipline:${disc}`
     }));
+    const phaseRows = KNOWN_PHASES.map((phase) => ({ text: `${this.alertPhases.includes(phase) ? '✓ ' : ''}${phase.toUpperCase()}`, callback_data: `alerts:phase:${phase}` }));
     const reply_markup = { inline_keyboard: [
       [{ text: this.alertsEnabled ? '⏸ Поставить на паузу' : '▶️ Включить уведомления', callback_data: 'alerts:toggle' }],
+      [{ text: `${this.verifiedAlertsEnabled ? '✓ ' : ''}Verified`, callback_data: 'alerts:verified' }, { text: `${this.testCandidateAlertsEnabled ? '✓ ' : ''}Test / blocked`, callback_data: 'alerts:test' }],
       edgeLevels.map(edge => ({
         text: `${Math.abs(this.minAlertEdge - edge) < 0.00001 ? '✓ ' : ''}${Math.round(edge * 100)}%`,
         callback_data: `alerts:edge:${edge}`
@@ -311,7 +406,8 @@ export class TelegramNotifier {
       [{ text: '📋 Все букмекеры', callback_data: 'alerts:bookmakers:all' }, ...bookmakerRows.slice(0, 2)],
       bookmakerRows.slice(2).length ? bookmakerRows.slice(2) : [],
       [{ text: '🎮 Все дисциплины', callback_data: 'alerts:disciplines:all' }, ...disciplineRows.slice(0, 2)],
-      disciplineRows.slice(2).length ? disciplineRows.slice(2) : []
+      disciplineRows.slice(2).length ? disciplineRows.slice(2) : [],
+      [{ text: '🎯 Все фазы', callback_data: 'alerts:phases:all' }, ...phaseRows]
     ].filter(row => row.length > 0) };
     return this.telegramJson(messageId ? 'editMessageText' : 'sendMessage', {
       chat_id: this.chatId,
@@ -334,23 +430,30 @@ export class TelegramNotifier {
   }
 
   async sendText(text) {
-    const response = await this.fetchImpl(`${TELEGRAM_API}/bot${this.token}/sendMessage`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ chat_id: this.chatId, text, disable_web_page_preview: true }),
-      signal: AbortSignal.timeout(10_000)
-    });
-    const payload = await response.json().catch(() => ({}));
-    if (!response.ok || payload.ok === false) throw new Error(`Telegram command reply failed: ${payload.description ?? `HTTP ${response.status}`}`);
-    this.lastSuccessAt = Date.now();
-    this.lastError = null;
-    return payload.result;
+    this.lastAttemptAt = Date.now();
+    try {
+      const response = await this.fetchImpl(`${TELEGRAM_API}/bot${this.token}/sendMessage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ chat_id: this.chatId, text, disable_web_page_preview: true }),
+        signal: AbortSignal.timeout(10_000)
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok || payload.ok === false) throw new Error(`Telegram command reply failed: ${payload.description ?? `HTTP ${response.status}`}`);
+      this.lastSuccessAt = Date.now();
+      this.lastError = null;
+      return payload.result;
+    } catch (error) {
+      this.lastError = String(error?.message ?? error).split(this.token).join('[redacted]').slice(0, 500);
+      throw error;
+    }
   }
 
   getStatus() {
     return {
       source: 'telegram',
       configured: this.isConfigured(),
+      lastAttemptAt: this.lastAttemptAt,
       lastSuccessAt: this.lastSuccessAt,
       lastError: this.lastError,
       nextRetryAt: this.nextRetryAt || null,
@@ -360,11 +463,44 @@ export class TelegramNotifier {
       commandsConfigured: this.commandsConfigured,
       commandsError: this.commandsError,
       alertsEnabled: this.alertsEnabled,
+      verifiedAlertsEnabled: this.verifiedAlertsEnabled,
+      testCandidateAlertsEnabled: this.testCandidateAlertsEnabled,
       minAlertEdge: this.minAlertEdge,
       alertBookmakers: this.alertBookmakers,
       alertDisciplines: this.alertDisciplines,
+      alertPhases: this.alertPhases,
       lastDeliveryMode: this.lastDeliveryMode,
       lastMediaError: this.lastMediaError
     };
   }
+}
+
+function quoteAge(now, timestamp) {
+  const age = now - Number(timestamp);
+  if (!Number.isFinite(age) || age < 0) return 'unavailable';
+  return age < 1_000 ? `${Math.round(age)} ms` : `${(age / 1_000).toFixed(1)} s`;
+}
+
+function normalizedRawRoi(item) {
+  const value = Number(item.rawArbRoiPct);
+  return Number.isFinite(value) ? value / 100 : NaN;
+}
+
+function normalizedGuaranteedRoi(item) {
+  const percent = Number(item.executableGuaranteedRoiPct);
+  if (Number.isFinite(percent)) return percent / 100;
+  const edge = Number(item.executableEdge);
+  return Number.isFinite(edge) ? edge : NaN;
+}
+
+function finite(value) {
+  const number = Number(value);
+  return Number.isFinite(number) ? number.toFixed(3).replace(/0+$/, '').replace(/\.$/, '') : 'N/A';
+}
+
+function duration(value) {
+  const milliseconds = Number(value);
+  if (!Number.isFinite(milliseconds) || milliseconds < 0) return 'N/A';
+  if (milliseconds < 60_000) return `${(milliseconds / 1_000).toFixed(1)} s`;
+  return `${Math.floor(milliseconds / 60_000)}m ${Math.floor((milliseconds % 60_000) / 1_000)}s`;
 }

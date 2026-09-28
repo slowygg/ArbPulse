@@ -20,6 +20,7 @@ const expectedCounters = [
   'marketCandidates', 'marketsMatched', 'marketsUnmatched',
   'bookmakerQuotesFetched', 'bookmakerQuoteCandidates', 'bookmakerQuotesFresh', 'bookmakerQuotesStale',
   'polymarketBooksFetched', 'polymarketBookCandidates', 'polymarketBooksFresh', 'polymarketBooksStale',
+  'matchedPairsFreshBookmaker', 'matchedPairsFreshPolymarket', 'matchedPairsFreshBoth',
   'mappingCandidates', 'mappingsVerified', 'mappingsUnverified',
   'verificationCandidates', 'quotesVerifiedIndependent', 'quotesVerificationFailed',
   'positiveOpportunities', 'theoreticalOnlyOpportunities', 'executableOpportunities'

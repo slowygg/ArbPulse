@@ -73,10 +73,10 @@ export function calculateArbitrage(input) {
   const bestAsk = normalizedAsks.length ? Math.min(...normalizedAsks.map((level) => level.price)) : NaN;
   const capitalInputs = [bankRub, bookmakerMaxStakeRub, bookmakerStakeStepRub, maxBankPerOpportunityRub, maxSingleOrderRub]
     .map(Number);
-  if (![odds, bestAsk, usdcRubRate, polymarketFeeRate].every((value) => Number.isFinite(Number(value)))
+  if (![odds, bestAsk, polymarketFeeRate].every((value) => Number.isFinite(Number(value)))
     || !capitalInputs.every((value) => Number.isFinite(value) && value > 0)
-    || odds <= 1 || bestAsk <= 0 || usdcRubRate <= 0 || polymarketFeeRate < 0) {
-    return { state: 'INVALID', reason: 'Invalid odds, order book, or FX rate.' };
+    || odds <= 1 || bestAsk <= 0 || polymarketFeeRate < 0) {
+    return { state: 'INVALID', reason: 'Invalid odds or order book.' };
   }
   const timestamps = [bookmakerTimestamp, polymarketTimestamp, receivedTimestamp, processedTimestamp].map(Number);
   if (!timestamps.every((value) => Number.isFinite(value) && value > 0)
@@ -90,6 +90,22 @@ export function calculateArbitrage(input) {
   const rawCombinedImpliedProbability = 1 / odds + bestAsk;
   const theoreticalEdge = 1 - rawCombinedImpliedProbability;
   const rawArbRoiPct = (safeDivide(1, rawCombinedImpliedProbability) - 1) * 100;
+  if (!Number.isFinite(Number(usdcRubRate)) || Number(usdcRubRate) <= 0) {
+    return {
+      state: 'THEORETICAL',
+      reason: 'USD/RUB FX unavailable; executable RUB economics cannot be calculated.',
+      theoreticalEdge,
+      rawArbRoiPct,
+      bestAsk,
+      fxUnavailable: true,
+      totalCapitalRequired: null,
+      payoutByOutcome: null,
+      profitByOutcome: null,
+      executableGuaranteedProfit: null,
+      executableGuaranteedRoiPct: null,
+      availableLiquidityUsdc: normalizedAsks.reduce((total, level) => total + level.price * level.shares, 0)
+    };
+  }
   const effectiveBankRub = Math.max(0, Math.min(bankRub, maxBankPerOpportunityRub, maxSingleOrderRub));
   const preliminaryReturnRub = safeDivide(effectiveBankRub, rawCombinedImpliedProbability);
   const liquidityLimitedStakeRub = safeDivide(availableShares(normalizedAsks) * usdcRubRate, odds);

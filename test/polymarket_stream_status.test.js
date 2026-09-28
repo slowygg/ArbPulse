@@ -136,6 +136,14 @@ test('zero fresh books with a connected socket keeps transport ONLINE', async ()
   assert.equal(label(status), 'REALTIME');
 });
 
+test('Polymarket diagnostics distinguish source time from local receipt time', async () => {
+  const { connector } = await setup();
+  const status = connector.getStatus();
+  assert.equal(status.lastOrderBookSourceAt, 1_000);
+  assert.ok(status.lastOrderBookUpdateAt > status.lastOrderBookSourceAt);
+  assert.equal(status.staleBookCount, status.orderBookCount);
+});
+
 test('a replacement socket that never opens eventually reports OFFLINE', async () => {
   const { connector, sockets } = await setup({ streamReplacementTimeoutMs: 30 });
   openSocket(sockets[0]);

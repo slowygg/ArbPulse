@@ -303,6 +303,9 @@ export class PolymarketPublicMarketDataConnector {
     const freshBookCount = [...this.bookCache.values()].filter((book) => book.asks.length
       && Number.isFinite(book.timestamp) && book.timestamp > 0 && book.timestamp <= now
       && now - book.timestamp <= this.bookRefreshMs).length;
+    const staleBookCount = Math.max(0, orderBookCount - freshBookCount);
+    const lastOrderBookUpdateAt = Math.max(0, ...[...this.bookCache.values()].map((book) => Number(book.receivedTimestamp) || 0));
+    const lastOrderBookSourceAt = Math.max(0, ...[...this.bookCache.values()].map((book) => Number(book.timestamp) || 0));
     const transportConnected = this.isTransportConnected();
     // Fresh REST books only stand in for status while no market stream is expected.
     // Once a WebSocket transport is in play it alone decides ONLINE/OFFLINE, so a real
@@ -330,6 +333,11 @@ export class PolymarketPublicMarketDataConnector {
       marketCount: this.markets.length,
       orderBookCount,
       freshBookCount,
+      staleBookCount,
+      lastOrderBookUpdateAt: lastOrderBookUpdateAt || null,
+      lastOrderBookSourceAt: lastOrderBookSourceAt || null,
+      bookRefreshMs: this.bookRefreshMs,
+      marketsSourceDown: this.marketsSourceDown,
       lastSuccessAt: this.lastSuccessAt || null,
       marketsLoadedAt: this.marketsLoadedAt || null,
       marketReloadInFlight: Boolean(this.marketRequest),

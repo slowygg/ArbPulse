@@ -15,7 +15,7 @@ test('detector revalidation forces only the selected sources and preserves unrel
   const calls = [];
   let block = false;
   let paperMode = true;
-  const detector = new OpportunityDetector({ repository, getSettings: () => ({ ...defaults, paperMode }),
+  const detector = new OpportunityDetector({ repository, getSettings: () => ({ ...defaults, paperMode, usdcRubRate: 80 }),
     bookmakerConnector: { name: 'API-Sport', getEvents: async () => [{ ...event, id: 'fixture', bookmakers: ['BetBoom'] }], getQuotes: async (options) => { calls.push(['quotes', options]); if (block) throw new Error('quota'); return [quote]; } },
     polymarketConnector: { getMarkets: async () => [book], getOrderBooks: async (options) => { calls.push(['books', options]); return [book]; } }
   });
@@ -62,7 +62,7 @@ test('detector blocks an executable P1/P2 quote until its team mapping is indepe
   const event = { sport: 'esports', league: 'CS2', homeTeam: 'CYBERSHOKE', awayTeam: 'K27', startsAt: new Date(now + 3_600_000).toISOString(), market: 'winner', timestamp: now, receivedTimestamp: now };
   const quote = { ...event, id: 'api:w1', outcome: 'CYBERSHOKE', odds: 2, bookmakerName: 'MelBet', bookmakerSlug: 'melbet', sourceName: 'API-Sport', maxStakeRub: 10_000, stakeStepRub: 10, requiresIndependentOrientation: true };
   const book = { ...event, id: 'poly:k27', outcome: 'K27', tokenId: 'k27', source: 'polymarket-live', asks: [{ price: 0.4, shares: 1_000 }], processedTimestamp: now };
-  const detector = new OpportunityDetector({ repository, getSettings: () => defaults, bookmakerConnector: {}, polymarketConnector: {} });
+  const detector = new OpportunityDetector({ repository, getSettings: () => ({ ...defaults, usdcRubRate: 80 }), bookmakerConnector: {}, polymarketConnector: {} });
   const [draft] = detector.buildDrafts([quote], [book], now);
   assert.equal(draft.status, 'UNVERIFIED_MAPPING');
   assert.match(draft.reason, /P1\/P2/);

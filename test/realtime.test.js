@@ -24,8 +24,10 @@ test('source receipt times take precedence over snapshot time', () => {
 });
 
 test('opportunity list excludes zero and negative executable returns', () => {
-  assert.equal(isPositiveOpportunity({ executableEdge: 0.01, potentialProfitRub: 120 }), true);
-  assert.equal(isPositiveOpportunity({ executableEdge: -0.01, potentialProfitRub: -120 }), false);
-  assert.equal(isPositiveOpportunity({ executableEdge: 0, potentialProfitRub: 0 }), false);
-  assert.equal(isPositiveOpportunity({ executableEdge: null, potentialProfitRub: null }), false);
+  assert.equal(isPositiveOpportunity({ status: 'EXECUTABLE', executableEdge: 0.01, potentialProfitRub: 120 }), true);
+  assert.equal(isPositiveOpportunity({ status: 'EXECUTABLE', executableEdge: -0.01, potentialProfitRub: -120 }), false);
+  assert.equal(isPositiveOpportunity({ status: 'EXECUTABLE', executableEdge: 0, potentialProfitRub: 0 }), false);
+  assert.equal(isPositiveOpportunity({ status: 'EXECUTABLE', executableEdge: null, potentialProfitRub: null }), false);
+  assert.equal(isPositiveOpportunity({ status: 'UNVERIFIED_MAPPING', rawArbRoiPct: 3.2 }), true);
+  assert.equal(isPositiveOpportunity({ status: 'UNVERIFIED_MAPPING', rawArbRoiPct: -1 }), false);
 });

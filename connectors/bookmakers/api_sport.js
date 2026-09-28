@@ -368,6 +368,7 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
     horizonDays = 3,
     maxStakeRub = 10_000,
     stakeStepRub = 10,
+    freshnessMs = 15_000,
     webSocketFactory = null,
     webSocketUrl = 'wss://ws.api.api-sport.ru/'
   } = {}) {
@@ -379,6 +380,7 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
     this.horizonDays = Math.min(Math.max(Number(horizonDays) || 3, 1), 7);
     this.maxStakeRub = maxStakeRub;
     this.stakeStepRub = stakeStepRub;
+    this.freshnessMs = Math.max(1_000, Number(freshnessMs) || 15_000);
     this.webSocketFactory = webSocketFactory;
     this.webSocketUrl = webSocketUrl;
     this.batches = new Map();
@@ -393,6 +395,14 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
     this.streamReconnect = null;
     this.streamHeartbeat = null;
     this.lastStreamMessageAt = 0;
+    this.lastWsUpdateAt = 0;
+    this.lastRestSnapshotAt = 0;
+    this.restRequestsSession = 0;
+    this.restRequestsToday = 0;
+    this.restRequestDay = utcDay(Date.now());
+    this.wsFrames = 0;
+    this.wsAcks = 0;
+    this.wsOddsDeltas = 0;
     this.streamError = null;
     this.lastError = apiKey ? null : 'API_SPORT_API_KEY is not configured.';
     this.lastErrorClass = apiKey ? null : 'NOT_CONFIGURED';
@@ -429,11 +439,13 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
       const cached = this.batches.get(date);
       if (!force && cached && Date.now() - cached.fetchedAt < this.cacheMs) continue;
       try {
+        this.recordRestRequest();
         const payload = await this.requestGate.run(() => this.fetchJson(this.buildUrl(date), this.apiKey));
         const fetchedAt = Date.now();
         const matches = asArray(payload?.matches ?? payload?.data ?? payload).filter((match) => mapApiSportEvent(match)).map((match) => ({ ...match, receivedTimestamp: fetchedAt }));
         this.batches.set(date, { fetchedAt, matches });
         this.lastSuccessAt = fetchedAt;
+        this.lastRestSnapshotAt = fetchedAt;
         this.lastErrorClass = null;
         this.streamNeedsResync = false;
         this.quotaBlockedUntil = 0;
@@ -519,6 +531,7 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
     socket.addEventListener('message', (event) => {
       if (this.streamSocket !== socket) return;
       this.lastStreamMessageAt = Date.now();
+      this.wsFrames += 1;
       try {
         const message = JSON.parse(String(event.data));
         if (message.type === 'connected') {
@@ -530,6 +543,7 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
           this.streamError = null;
           this.subscribeSport();
         } else if (message.type === 'subscribed' || message.type === 'already_subscribed') {
+          this.wsAcks += 1;
           this.streamSubscribed = true;
           this.streamSubscriptionRequested = false;
           // Sport subscriptions are delta streams and do not promise an initial
@@ -542,6 +556,8 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
           this.streamError = `API-Sport WebSocket: ${message.code ?? 'provider error'}`;
         } else {
           const applied = applyApiSportStreamMessage(this.streamMatches, message, Date.now());
+          if (applied) this.lastWsUpdateAt = this.lastStreamMessageAt;
+          if (applied && message.type === 'match_delta' && hasOddsDelta(message)) this.wsOddsDeltas += 1;
           if (applied && message.type === 'match_snapshot') {
             this.streamReady = true;
             this.streamNeedsResync = false;
@@ -618,13 +634,27 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
     return { maxStakeRub: quote.maxStakeRub, stakeStepRub: quote.stakeStepRub };
   }
 
+  recordRestRequest(now = Date.now()) {
+    const day = utcDay(now);
+    if (day !== this.restRequestDay) {
+      this.restRequestDay = day;
+      this.restRequestsToday = 0;
+    }
+    this.restRequestsSession += 1;
+    this.restRequestsToday += 1;
+  }
+
   getStatus() {
-    const matches = [...this.batches.values()].flatMap((batch) => batch.matches);
-    const availability = Object.fromEntries(this.bookmakers.map((slug) => [
-      BOOKMAKER_NAMES.get(slug) ?? slug,
-      matches.filter((match) => match.hasBkOdds?.[slug]).length
-    ]));
     const now = Date.now();
+    const matches = [...this.batches.values()].flatMap((batch) => batch.matches);
+    const availability = Object.fromEntries(this.bookmakers.map((slug) => [BOOKMAKER_NAMES.get(slug) ?? slug, matches.filter((match) => match.hasBkOdds?.[slug]).length]));
+    const bookmakerCoverage = Object.fromEntries(this.bookmakers.map((slug) => {
+      const name = BOOKMAKER_NAMES.get(slug) ?? slug;
+      const oddsEvents = matches.filter((match) => match.hasBkOdds?.[slug]).length;
+      const quotes = matches.flatMap((match) => mapApiSportWinnerQuotes(match, { bookmakers: [slug], observedAt: match.receivedTimestamp ?? now }));
+      const freshQuotes = quotes.filter((quote) => Number.isFinite(quote.sourceTimestamp) && quote.sourceTimestamp > 0 && quote.sourceTimestamp <= now && now - quote.sourceTimestamp <= this.freshnessMs).length;
+      return [name, { configured: true, configuredEvents: matches.length, rawOddsEvents: oddsEvents, oddsEvents, winnerMarkets: new Set(quotes.map((quote) => quote.providerEventId)).size, quotes: quotes.length, freshQuotes }];
+    }));
     const configured = Boolean(this.apiKey && this.bookmakers.length);
     const retryAt = Math.max(this.quotaBlockedUntil, this.requestGate.retryAt) || null;
     const retryInFlight = this.requestGate.inFlight > 0;
@@ -669,10 +699,22 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
       eventCount: matches.length,
       quoteCount,
       quotesFetched: quoteCount,
-      bookmakerCoverage: availability,
+      bookmakerCoverage,
       lastSuccessAt: this.lastSuccessAt || null,
       realtimeMatchCount: this.streamMatches.size,
-      lastStreamMessageAt: this.lastStreamMessageAt || null
+      lastStreamMessageAt: this.lastStreamMessageAt || null,
+      lastWsUpdateAt: this.lastWsUpdateAt || null,
+      lastRestSnapshotAt: this.lastRestSnapshotAt || null,
+      restRequestsSession: this.restRequestsSession,
+      restRequestsToday: this.restRequestsToday,
+      wsFrames: this.wsFrames,
+      wsAcks: this.wsAcks,
+      wsOddsDeltas: this.wsOddsDeltas
     };
   }
+}
+
+function hasOddsDelta(message) {
+  const changes = message?.changes ?? {};
+  return Object.values(changes).some((value) => value && typeof value === 'object' && Object.prototype.hasOwnProperty.call(value, 'oddsBk'));
 }

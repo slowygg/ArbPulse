@@ -47,7 +47,8 @@ export const settings = {
   polymarketApiKey: process.env.POLYMARKET_API_KEY ?? '',
   polymarketApiSecret: process.env.POLYMARKET_API_SECRET ?? '',
   polymarketApiPassphrase: process.env.POLYMARKET_API_PASSPHRASE ?? '',
-  usdcRubRate: numberSetting('ARBPULSE_USDC_RUB_RATE', 80),
+  // Populated at runtime by the official CBR FX provider. Never guess a fallback.
+  usdcRubRate: null,
   executionPlanTtlMs: numberSetting('ARBPULSE_EXECUTION_PLAN_TTL_MS', 15_000),
   paperMode: booleanSetting('ARBPULSE_PAPER_MODE', true),
   liveTradingEnabled: booleanSetting('ARBPULSE_LIVE_TRADING_ENABLED', false),
@@ -62,14 +63,19 @@ export const settings = {
   telegramBotToken: process.env.TELEGRAM_BOT_TOKEN ?? '',
   telegramChatId: process.env.TELEGRAM_CHAT_ID ?? '',
   alertBaseUrl: process.env.ARBPULSE_ALERT_BASE_URL ?? 'http://localhost:8787',
-  alertCooldownMs: numberSetting('ARBPULSE_ALERT_COOLDOWN_MS', 30 * 60_000),
+  alertCooldownMs: numberSetting('ARBPULSE_ALERT_COOLDOWN_MS', 60_000),
+  alertReappearanceTtlMs: numberSetting('ARBPULSE_ALERT_REAPPEARANCE_TTL_MS', 5 * 60_000),
+  alertRoiChangeThreshold: numberSetting('ARBPULSE_ALERT_ROI_CHANGE_THRESHOLD', 0.01),
   alertsEnabled: booleanSetting('ARBPULSE_ALERTS_ENABLED', true),
+  alertVerifiedEnabled: booleanSetting('ARBPULSE_ALERT_VERIFIED_ENABLED', true),
+  alertTestCandidatesEnabled: booleanSetting('ARBPULSE_ALERT_TEST_CANDIDATES_ENABLED', true),
   alertMinEdge: numberSetting('ARBPULSE_ALERT_MIN_EDGE', 0.02),
   alertBookmakers: stringListSetting('ARBPULSE_ALERT_BOOKMAKERS', []),
-  alertDisciplines: stringListSettingLower('ARBPULSE_ALERT_DISCIPLINES', [])
+  alertDisciplines: stringListSettingLower('ARBPULSE_ALERT_DISCIPLINES', []),
+  alertPhases: stringListSettingLower('ARBPULSE_ALERT_PHASES', [])
 };
 
-export const publicSettings = (current) => ({
+export const publicSettings = (current, runtime = {}) => ({
   bankRub: current.bankRub,
   minExecutableEdge: current.minExecutableEdge,
   maxExecutableEdge: current.maxExecutableEdge,
@@ -87,12 +93,16 @@ export const publicSettings = (current) => ({
   polymarketAccountType: current.polymarketAccountType,
   notificationsConfigured: Boolean(current.telegramBotToken && current.telegramChatId),
   alertsEnabled: current.alertsEnabled,
+  alertVerifiedEnabled: current.alertVerifiedEnabled,
+  alertTestCandidatesEnabled: current.alertTestCandidatesEnabled,
   alertMinEdge: current.alertMinEdge,
   alertBookmakers: current.alertBookmakers,
   alertDisciplines: current.alertDisciplines,
+  alertPhases: current.alertPhases,
   knownBookmakers: ['BetBoom', 'MelBet', 'PARI', 'Marathon'],
   knownDisciplines: ['cs2', 'dota2'],
-  usdcRubRate: current.usdcRubRate,
+  fx: runtime.fx ?? { status: 'UNAVAILABLE', rate: null, source: 'CBR', updatedAt: null },
+  paperStatsResetAt: runtime.paperStatsResetAt ?? null,
   polymarketMode: current.polymarketMode,
   bookmakerProvider: 'api-sport'
 });

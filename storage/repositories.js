@@ -217,6 +217,12 @@ export class Repository {
     return this.database.prepare('SELECT * FROM executions ORDER BY created_at DESC LIMIT 50').all().map(parseExecution);
   }
 
+  listPaperExecutionsSince(resetAt = 0) {
+    const timestamp = Number.isFinite(Number(resetAt)) ? Number(resetAt) : 0;
+    return this.database.prepare("SELECT * FROM executions WHERE created_at >= ? AND json_extract(plan, '$.paperMode') = 1 ORDER BY created_at DESC")
+      .all(timestamp).map(parseExecution);
+  }
+
   listActiveExecutions() {
     return this.database.prepare("SELECT * FROM executions WHERE status IN ('READY', 'SUBMITTED', 'PARTIALLY_FILLED', 'POLYMARKET_SUBMITTED', 'POLYMARKET_PENDING', 'POLYMARKET_MATCHED', 'POLYMARKET_UNKNOWN') ORDER BY created_at DESC").all().map(parseExecution);
   }
@@ -252,6 +258,8 @@ function qualityRecord(opportunity) {
     bookmaker: opportunity.bookmaker?.name ?? 'Bookmaker',
     status: opportunity.status,
     lifecycleStatus: opportunity.lifecycleStatus,
+    orientationVerified: opportunity.bookmaker?.orientationVerified === true,
+    orientationEvidence: opportunity.bookmaker?.orientationEvidence ?? 'NONE',
     qualityOutcome,
     sourceMode,
     dataOrigin,

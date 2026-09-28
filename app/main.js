@@ -4,6 +4,8 @@ import { createServer } from 'node:http';
 import { extname, resolve, sep } from 'node:path';
 import { sendWebSocket, handleWebSocketControls } from './websocket.js';
 import { buildHealthServices } from './health.js';
+import { calculatePaperStats, readPaperStatsResetAt, resetPaperStats } from './paper-stats.js';
+import { CbrFxProvider } from '../fx/cbr.js';
 
 loadDotEnv();
 
@@ -21,12 +23,27 @@ const [{ settings, publicSettings }, { openDatabase }, { Repository }, { ApiSpor
 
 const database = openDatabase();
 const repository = new Repository(database);
+const persistedRuntimeSettings = repository.getPreference('runtime_settings');
+const persistedSettingKeys = ['bankRub', 'minExecutableEdge', 'minPotentialProfitRub', 'minExecutableStakeRub', 'maxQuoteAgeMs', 'maxBankPerOpportunityRub', 'maxSingleOrderRub'];
+if (persistedRuntimeSettings && typeof persistedRuntimeSettings === 'object') {
+  for (const key of persistedSettingKeys) {
+    const value = Number(persistedRuntimeSettings[key]);
+    if (Number.isFinite(value) && value >= 0) settings[key] = value;
+  }
+}
+let paperStatsResetAt = readPaperStatsResetAt(repository);
+const fxProvider = new CbrFxProvider({ repository });
+let fxState = await fxProvider.getRate();
+settings.usdcRubRate = fxState.rate;
 const savedAlertPreferences = repository.getPreference('telegram_alerts');
 if (savedAlertPreferences && typeof savedAlertPreferences === 'object') {
   if (typeof savedAlertPreferences.enabled === 'boolean') settings.alertsEnabled = savedAlertPreferences.enabled;
+  if (typeof savedAlertPreferences.verifiedEnabled === 'boolean') settings.alertVerifiedEnabled = savedAlertPreferences.verifiedEnabled;
+  if (typeof savedAlertPreferences.testCandidatesEnabled === 'boolean') settings.alertTestCandidatesEnabled = savedAlertPreferences.testCandidatesEnabled;
   if (Number.isFinite(Number(savedAlertPreferences.minEdge))) settings.alertMinEdge = Math.max(0, Math.min(0.5, Number(savedAlertPreferences.minEdge)));
   if (Array.isArray(savedAlertPreferences.bookmakers)) settings.alertBookmakers = savedAlertPreferences.bookmakers;
   if (Array.isArray(savedAlertPreferences.disciplines)) settings.alertDisciplines = savedAlertPreferences.disciplines;
+  if (Array.isArray(savedAlertPreferences.phases)) settings.alertPhases = savedAlertPreferences.phases;
 }
 const apiSportConnector = new ApiSportBookmakerConnector({
   apiKey: settings.apiSportApiKey,
@@ -34,6 +51,7 @@ const apiSportConnector = new ApiSportBookmakerConnector({
   cacheMs: settings.apiSportCacheMs,
   horizonDays: settings.apiSportHorizonDays,
   maxStakeRub: settings.apiSportMaxStakeRub,
+  freshnessMs: settings.maxQuoteAgeMs,
   webSocketFactory: (url) => new WebSocket(url)
 });
 const bookmakerConnector = apiSportConnector;
@@ -53,16 +71,24 @@ const notifier = new TelegramNotifier({
   chatId: settings.telegramChatId,
   baseUrl: settings.alertBaseUrl,
   cooldownMs: settings.alertCooldownMs,
+  reappearanceTtlMs: settings.alertReappearanceTtlMs,
+  roiChangeThreshold: settings.alertRoiChangeThreshold,
   alertsEnabled: settings.alertsEnabled,
+  verifiedAlertsEnabled: settings.alertVerifiedEnabled,
+  testCandidateAlertsEnabled: settings.alertTestCandidatesEnabled,
   minAlertEdge: settings.alertMinEdge,
   alertBookmakers: settings.alertBookmakers,
   alertDisciplines: settings.alertDisciplines,
-  onAlertPreferencesChange: ({ enabled, minEdge, bookmakers, disciplines }) => {
+  alertPhases: settings.alertPhases,
+  onAlertPreferencesChange: ({ enabled, verifiedEnabled, testCandidatesEnabled, minEdge, bookmakers, disciplines, phases }) => {
     settings.alertsEnabled = enabled;
+    settings.alertVerifiedEnabled = verifiedEnabled;
+    settings.alertTestCandidatesEnabled = testCandidatesEnabled;
     settings.alertMinEdge = minEdge;
     settings.alertBookmakers = bookmakers ?? [];
     settings.alertDisciplines = disciplines ?? [];
-    repository.setPreference('telegram_alerts', { enabled, minEdge, bookmakers: settings.alertBookmakers, disciplines: settings.alertDisciplines });
+    settings.alertPhases = phases ?? [];
+    repository.setPreference('telegram_alerts', { enabled, verifiedEnabled, testCandidatesEnabled, minEdge, bookmakers: settings.alertBookmakers, disciplines: settings.alertDisciplines, phases: settings.alertPhases });
   }
 });
 const detector = new OpportunityDetector({ bookmakerConnector, polymarketConnector, repository, getSettings: () => settings });
@@ -75,7 +101,9 @@ let lastSuccessfulRefreshAt = 0;
 let lastRefreshDurationMs = null;
 let lastRefreshError = null;
 
-const isPositiveOpportunity = (item) => Number(item?.executableEdge) > 0 && Number(item?.potentialProfitRub) > 0;
+const isPositiveOpportunity = (item) => item?.status === 'EXECUTABLE'
+  ? Number(item?.executableEdge) > 0 && Number(item?.potentialProfitRub) > 0
+  : Number(item?.rawArbRoiPct) > 0;
 const publicOpportunities = (opportunities) => opportunities.filter(isPositiveOpportunity);
 
 async function refreshAndBroadcast() {
@@ -84,7 +112,7 @@ async function refreshAndBroadcast() {
   lastRefreshStartedAt = Date.now();
   try {
     const opportunities = await detector.refresh();
-    void notifier.notifyExecutables(opportunities, Date.now(), { maxQuoteAgeMs: settings.maxQuoteAgeMs });
+    void notifier.notifyOpportunities(opportunities, Date.now(), { maxQuoteAgeMs: settings.maxQuoteAgeMs });
     executionEngine.advancePaperExecutions();
     lastSuccessfulRefreshAt = Date.now();
     lastRefreshError = null;
@@ -105,7 +133,8 @@ function heartbeatPayload() {
     bookmaker: bookmakerConnector.getStatus?.(),
     polymarket: polymarketConnector.getStatus?.(),
     trading: polymarketTrader.getStatus(),
-    notifications: notifier.getStatus()
+    notifications: notifier.getStatus(),
+    fx: fxState
   });
   return {
     now: Date.now(),
@@ -134,9 +163,7 @@ function getStats(opportunities = detector.list()) {
       : 0,
     connected: { bookmaker: bookmakerConnector.getStatus?.().connected ?? true, polymarket: polymarketConnector.getStatus?.().connected ?? false },
     sources: { bookmaker: bookmakerConnector.getStatus?.().source ?? 'mock', polymarket: polymarketConnector.getStatus?.().source ?? 'unknown' },
-    paperPnlRub: repository.listExecutions()
-      .filter((item) => item.status === 'FILLED' && item.paperMode)
-      .reduce((total, item) => total + (item.realizedPnlRub ?? 0), 0)
+    ...calculatePaperStats(repository.listPaperExecutionsSince(paperStatsResetAt), paperStatsResetAt)
   };
 }
 
@@ -192,12 +219,24 @@ async function handleApi(request, response, url) {
     json(response, 200, { status: 'ok', mode: settings.paperMode ? 'paper' : settings.liveTradingEnabled ? 'live' : 'read-only', services: runtime.services, runtime, now: Date.now() });
     return;
   }
-  if (request.method === 'GET' && pathname === '/api/settings') return json(response, 200, publicSettings(settings));
+  if (request.method === 'GET' && pathname === '/api/settings') return json(response, 200, publicSettings(settings, { fx: fxState, paperStatsResetAt }));
   if (request.method === 'PUT' && pathname === '/api/settings') {
     const payload = await readJson(request);
     updateSettings(payload);
     void refreshAndBroadcast().catch(err => { console.error('Initial refresh failed:', err.message); });
-    return json(response, 200, publicSettings(settings));
+    return json(response, 200, publicSettings(settings, { fx: fxState, paperStatsResetAt }));
+  }
+  if (request.method === 'POST' && pathname === '/api/paper/stats/reset') {
+    if (!settings.paperMode || settings.liveTradingEnabled || settings.autoExecution) return json(response, 409, { error: 'PAPER_MODE_REQUIRED' });
+    paperStatsResetAt = resetPaperStats(repository);
+    const stats = getStats();
+    broadcast({ type: 'paper-stats', data: stats });
+    return json(response, 200, { resetAt: paperStatsResetAt, stats, historyPreserved: true });
+  }
+  if (request.method === 'POST' && pathname === '/api/telegram/test') {
+    if (!notifier.isConfigured()) return json(response, 409, { error: 'TELEGRAM_NOT_CONFIGURED', message: 'Telegram is not configured.' });
+    await notifier.sendConnectionTest();
+    return json(response, 200, { sent: true });
   }
   if (request.method === 'GET' && pathname === '/api/events') {
     return json(response, 200, detector.getSourceEvents());
@@ -248,7 +287,7 @@ async function handleApi(request, response, url) {
 }
 
 function updateSettings(payload) {
-  const numericKeys = ['bankRub', 'minExecutableEdge', 'minPotentialProfitRub', 'minExecutableStakeRub', 'maxQuoteAgeMs', 'maxBankPerOpportunityRub', 'maxSingleOrderRub', 'usdcRubRate', 'alertMinEdge'];
+  const numericKeys = ['bankRub', 'minExecutableEdge', 'minPotentialProfitRub', 'minExecutableStakeRub', 'maxQuoteAgeMs', 'maxBankPerOpportunityRub', 'maxSingleOrderRub', 'alertMinEdge'];
   for (const key of numericKeys) {
     if (!(key in payload)) continue;
     const value = Number(payload[key]);
@@ -257,9 +296,13 @@ function updateSettings(payload) {
     settings[key] = value;
   }
   if ('alertsEnabled' in payload) settings.alertsEnabled = payload.alertsEnabled === true;
+  if ('alertVerifiedEnabled' in payload) settings.alertVerifiedEnabled = payload.alertVerifiedEnabled === true;
+  if ('alertTestCandidatesEnabled' in payload) settings.alertTestCandidatesEnabled = payload.alertTestCandidatesEnabled === true;
   if ('alertBookmakers' in payload) settings.alertBookmakers = Array.isArray(payload.alertBookmakers) ? payload.alertBookmakers : String(payload.alertBookmakers).split(',').map(s => s.trim()).filter(Boolean);
   if ('alertDisciplines' in payload) settings.alertDisciplines = Array.isArray(payload.alertDisciplines) ? payload.alertDisciplines : String(payload.alertDisciplines).split(',').map(s => s.trim()).filter(Boolean);
-  notifier.setAlertPreferences({ enabled: settings.alertsEnabled, minEdge: settings.alertMinEdge, bookmakers: settings.alertBookmakers, disciplines: settings.alertDisciplines });
+  if ('alertPhases' in payload) settings.alertPhases = Array.isArray(payload.alertPhases) ? payload.alertPhases.map((item) => String(item).toLowerCase()) : String(payload.alertPhases).split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
+  notifier.setAlertPreferences({ enabled: settings.alertsEnabled, verifiedEnabled: settings.alertVerifiedEnabled, testCandidatesEnabled: settings.alertTestCandidatesEnabled, minEdge: settings.alertMinEdge, bookmakers: settings.alertBookmakers, disciplines: settings.alertDisciplines, phases: settings.alertPhases });
+  repository.setPreference('runtime_settings', Object.fromEntries(persistedSettingKeys.map((key) => [key, settings[key]])));
 }
 
 function readJson(request) {
@@ -333,6 +376,23 @@ function loadDotEnv() {
 
 setInterval(refreshAndBroadcast, 1_000).unref();
 setInterval(() => broadcast({ type: 'heartbeat', data: heartbeatPayload() }), 1_000).unref();
+const FX_RETRY_WHEN_MISSING_MS = 60_000;
+function scheduleFxRefresh() {
+  const hasRate = Number.isFinite(Number(fxState?.rate)) && Number(fxState.rate) > 0;
+  const timer = setTimeout(async () => {
+    try {
+      // On failure the provider keeps returning its last known good cache value.
+      fxState = await fxProvider.getRate({ force: true });
+      settings.usdcRubRate = fxState.rate;
+    } catch (error) {
+      console.error('CBR FX refresh failed:', error?.message ?? error);
+    }
+    broadcast({ type: 'heartbeat', data: heartbeatPayload() });
+    scheduleFxRefresh();
+  }, hasRate ? fxProvider.refreshIntervalMs : FX_RETRY_WHEN_MISSING_MS);
+  timer.unref();
+}
+scheduleFxRefresh();
 server.listen(settings.port, () => console.log(`ArbPulse running on http://localhost:${settings.port} (${settings.paperMode ? 'PAPER MODE' : 'READ ONLY'})`));
 notifier.startCommandPolling(() => {
   const opportunities = publicOpportunities(detector.list()).filter((item) => item.lifecycleStatus !== 'DISAPPEARED');

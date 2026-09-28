@@ -92,7 +92,7 @@ function detectorHarness({ discipline = 'cs2', status = 'inprogress', bookmaker 
     bookmakerConnector: apiSport,
     polymarketConnector,
     repository,
-    getSettings: () => ({ ...defaults, paperMode: true })
+    getSettings: () => ({ ...defaults, paperMode: true, usdcRubRate: 80 })
   });
   return { database, detector };
 }

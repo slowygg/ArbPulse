@@ -139,7 +139,7 @@ test('Telegram alert controls update and persist the minimum edge', async () => 
     message: { message_id: 7, chat: { id: 42, type: 'private' } }
   } });
   assert.equal(handled, true);
-  assert.deepEqual(saved, [{ enabled: true, minEdge: 0.05, bookmakers: [], disciplines: [] }]);
+  assert.deepEqual(saved, [{ enabled: true, verifiedEnabled: true, testCandidatesEnabled: true, minEdge: 0.05, bookmakers: [], disciplines: [], phases: [] }]);
   assert.match(requests[0].url, /answerCallbackQuery$/);
   assert.match(requests[1].url, /editMessageText$/);
   assert.match(requests[1].body.text, /5\.0%/);

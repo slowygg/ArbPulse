@@ -338,9 +338,17 @@ test('API-Sport realtime uses one esports sport subscription with bookmaker odds
   assert.equal(connector.streamMatches.get(String(fixture.id)).receivedTimestamp, connector.streamTargets.get(String(fixture.id)).receivedTimestamp);
   socket.emit('message', { data: JSON.stringify({
     type: 'match_delta', matchId: match.id, timestamp: Date.now(),
-    changes: { updated: { status: 'inprogress' } }
+    changes: { updated: { status: 'inprogress', oddsBk: fixture.oddsBk } }
   }) });
   assert.equal(connector.streamMatches.get(String(fixture.id)).status, 'inprogress');
+  const status = connector.getStatus();
+  assert.equal(status.restRequestsSession, 1);
+  assert.equal(status.restRequestsToday, 1);
+  assert.equal(status.wsFrames, 3);
+  assert.equal(status.wsAcks, 1);
+  assert.equal(status.wsOddsDeltas, 1);
+  assert.equal(status.bookmakerCoverage.BetBoom.configured, true);
+  assert.ok(status.bookmakerCoverage.BetBoom.quotes >= 2);
   connector.stopRealtime();
 });
 
