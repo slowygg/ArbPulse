@@ -24,6 +24,8 @@
     "runtime:cutover:plan": "node scripts/runtime-readiness.mjs cutover:plan",
     "readiness:real": "node scripts/runtime-readiness.mjs real",
     "paper:soak:final": "node scripts/runtime-readiness.mjs final",
+    "paper:soak:hourly": "node scripts/paper-soak-hourly.mjs",
+    "paper:morning-report": "node scripts/paper-morning-report.mjs",
     "test": "node --test"
   },
   "engines": {

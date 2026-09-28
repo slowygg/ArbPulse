@@ -1,0 +1,6 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { analyze, hourKey, todKey } from '../scripts/paper-soak-analytics.mjs';
+
+test('hour and time-of-day buckets are local and deterministic', () => { const t = new Date(2026, 8, 29, 5, 30).getTime(); assert.match(hourKey(t), /05:00$/); assert.equal(todKey(t), '00:00–06:00'); assert.equal(todKey(new Date(2026, 8, 29, 18).getTime()), '18:00–24:00'); });
+test('partial soak is not projected and candidates count by first-seen hour once', () => { const base = new Date(2026, 8, 29, 1).getTime(); const records = [{ type: 'session', sessionId: 's', startedAt: base }, { type: 'sample', observedAt: base, health: { services: { bookmaker: { wsFrames: 1, wsOddsDeltas: 2 } } }, opportunities: [{ candidateId: 'x', bookmaker: 'PARI', discipline: 'CS2', phase: 'LIVE', rawRoiPct: 4, blockReason: 'UNVERIFIED_MAPPING' }] }, { type: 'sample', observedAt: base + 3600000, health: { services: { bookmaker: { wsFrames: 2, wsOddsDeltas: 3 } } }, opportunities: [{ candidateId: 'x', bookmaker: 'PARI', discipline: 'CS2', phase: 'LIVE', rawRoiPct: 4, blockReason: 'UNVERIFIED_MAPPING' }] }]; const out = analyze(records); assert.equal(out.uniqueCandidates, 1); assert.equal(out.dataQualityFlags.includes('PARTIAL_DAY'), true); assert.equal(out.sessionComplete, false); assert.equal(out.providerExtraRequests, 0); });
