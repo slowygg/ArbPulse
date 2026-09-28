@@ -28,7 +28,7 @@ export function serializeBookmakerHealth(status = {}) {
     'bookmaker', 'bookmakers', 'availability', 'bookmakerCoverage', 'quotaBlocked', 'quotaBlockedUntil',
     'nextRetryAt', 'retryAt', 'retryPaused', 'retryInFlight', 'lastError', 'lastErrorClass', 'fixtureCount',
     'eventCount', 'quoteCount', 'quotesFetched', 'lastSuccessAt', 'realtimeMatchCount', 'lastStreamMessageAt',
-    'restRequestsSession', 'restRequestsToday', 'wsFrames', 'wsAcks', 'wsOddsDeltas', 'recentWsOddsDeltaTiming', 'lastRestSnapshotAt', 'lastWsUpdateAt'
+    'restRequestsSession', 'restRequestsToday', 'wsFrames', 'wsAcks', 'wsOddsDeltas', 'recentWsOddsDeltaTiming', 'freshnessDiagnostics', 'recentWinnerQuoteObservations', 'lastRestSnapshotAt', 'lastWsUpdateAt'
   ];
   return Object.fromEntries(allowed.filter((key) => status[key] !== undefined).map((key) => [key, safeValue(status[key], key)]));
 }

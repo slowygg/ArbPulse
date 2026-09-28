@@ -358,6 +358,55 @@ test('API-Sport realtime uses one esports sport subscription with bookmaker odds
   connector.stopRealtime();
 });
 
+test('API-Sport records shadow-only source-age evidence without changing quote freshness', async () => {
+  class Socket {
+    constructor() { this.readyState = 1; this.events = new Map(); }
+    addEventListener(type, handler) { this.events.set(type, handler); }
+    send() {}
+    close() { this.readyState = 3; }
+    emit(type, data = {}) { this.events.get(type)?.(data); }
+  }
+  const now = Date.now();
+  const fixture = structuredClone(match);
+  fixture.startTimestamp = now + 60_000;
+  const socket = new Socket();
+  const connector = new ApiSportBookmakerConnector({
+    apiKey: 'test', horizonDays: 1, fetchJson: async () => [fixture], webSocketFactory: () => socket
+  });
+  await connector.getEvents();
+  socket.emit('message', { data: JSON.stringify({ type: 'connected' }) });
+  socket.emit('message', { data: JSON.stringify({ type: 'subscribed' }) });
+  const streamBase = Date.now() + 100;
+  const activeBoard = (updatedAt, firstOdds = 1.7) => ({
+    isBettingActive: true,
+    updatedAt,
+    markets: [{
+      name: { en: 'Result' }, hasArgument: false, stakeKeys: ['w1', 'w2'],
+      stakes: [{ name: { en: 'Win1' }, factor: firstOdds }, { name: { en: 'Win2' }, factor: 2.02 }]
+    }]
+  });
+  const emitBoard = (timestamp, board) => socket.emit('message', { data: JSON.stringify({
+    type: 'match_delta', matchId: fixture.id, timestamp, changes: { updated: { oddsBk: { betboom: board } } }
+  }) });
+  emitBoard(streamBase, activeBoard(now - 1));
+  emitBoard(streamBase + 1, activeBoard(now - 20_000));
+  emitBoard(streamBase + 2, activeBoard(now - 2, 1.8));
+  emitBoard(streamBase + 3, { isBettingActive: false, markets: [] });
+  emitBoard(streamBase - 1, activeBoard(now - 1));
+
+  const status = connector.getStatus();
+  assert.ok(status.freshnessDiagnostics.winnerQuotesObserved >= 6);
+  assert.ok(status.freshnessDiagnostics.sourceAgeDistribution['0-5s'] >= 2);
+  assert.ok(status.freshnessDiagnostics.sourceAgeDistribution['15-30s'] >= 2);
+  assert.ok(status.freshnessDiagnostics.activeSamePriceOldReobservations >= 2);
+  assert.ok(status.freshnessDiagnostics.changedPriceNewTimestamp >= 1);
+  assert.equal(status.freshnessDiagnostics.inactiveOrSuspendedBookmakerBoards, 1);
+  assert.equal(status.freshnessDiagnostics.outOfOrderDeltas, 1);
+  assert.ok(status.freshnessDiagnostics.freshQuoteWindows >= 2);
+  assert.ok(status.recentWinnerQuoteObservations.every((entry) => entry.eventId && entry.bookmaker && entry.outcomeKey));
+  connector.stopRealtime();
+});
+
 test('API-Sport disconnect blocks streamed quotes until snapshot resync', async () => {
   class Socket {
     constructor() { this.readyState = 1; this.events = new Map(); this.sent = []; }
@@ -410,7 +459,7 @@ test('a fresh API-Sport odds delta is available from the quote cache before the 
     lines: [{ argument: null, factor: stake.factor, dateUpdateMs: now }]
   }));
   socket.emit('message', { data: JSON.stringify({
-    type: 'match_delta', matchId: fixture.id, timestamp: now,
+    type: 'match_delta', matchId: fixture.id, timestamp: Date.now() + 100,
     changes: { updated: { oddsBk: { betboom: freshBoard } } }
   }) });
 

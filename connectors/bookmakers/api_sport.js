@@ -293,6 +293,36 @@ function isActiveMatch(match, now = Date.now()) {
   return event.phase === 'prematch' && Number.isFinite(startsAt) && startsAt > now;
 }
 
+const FRESHNESS_AGE_BUCKETS = Object.freeze(['0-5s', '5-15s', '15-30s', '30-60s', '60-120s', '120+s']);
+
+function freshnessAgeBucket(ageMs) {
+  if (!Number.isFinite(ageMs) || ageMs < 0) return null;
+  if (ageMs <= 5_000) return '0-5s';
+  if (ageMs <= 15_000) return '5-15s';
+  if (ageMs <= 30_000) return '15-30s';
+  if (ageMs <= 60_000) return '30-60s';
+  if (ageMs <= 120_000) return '60-120s';
+  return '120+s';
+}
+
+function emptyFreshnessDiagnostics() {
+  return {
+    winnerQuotesObserved: 0,
+    sourceAgeDistribution: Object.fromEntries(FRESHNESS_AGE_BUCKETS.map((bucket) => [bucket, 0])),
+    activeSamePriceOldReobservations: 0,
+    changedPriceNewTimestamp: 0,
+    activeBookmakerBoardsObserved: 0,
+    inactiveOrSuspendedBookmakerBoards: 0,
+    outOfOrderDeltas: 0,
+    freshQuoteWindows: 0,
+    unknownOrFutureSourceTimestamp: 0
+  };
+}
+
+function deltaBookmakerBoards(message) {
+  return ['added', 'updated'].flatMap((kind) => Object.values(message?.changes?.[kind]?.oddsBk ?? {}));
+}
+
 /** Maps API-Sport's two-way result market into one neutral quote per team and bookmaker. */
 export function mapApiSportWinnerQuotes(match, {
   bookmakers = ['betboom', 'melbet', 'pari', 'marathon'],
@@ -406,6 +436,10 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
     this.wsAcks = 0;
     this.wsOddsDeltas = 0;
     this.recentWsOddsDeltaTiming = [];
+    // Shadow-only evidence. These counters never feed quote freshness or execution.
+    this.freshnessDiagnostics = emptyFreshnessDiagnostics();
+    this.winnerQuoteObservations = new Map();
+    this.recentWinnerQuoteObservations = [];
     this.streamError = null;
     this.lastError = apiKey ? null : 'API_SPORT_API_KEY is not configured.';
     this.lastErrorClass = apiKey ? null : 'NOT_CONFIGURED';
@@ -533,7 +567,8 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
     this.streamConnected = false;
     socket.addEventListener('message', (event) => {
       if (this.streamSocket !== socket) return;
-      this.lastStreamMessageAt = Date.now();
+      const receivedAt = Date.now();
+      this.lastStreamMessageAt = receivedAt;
       this.wsFrames += 1;
       try {
         const message = JSON.parse(String(event.data));
@@ -558,7 +593,13 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
         } else if (message.type === 'error') {
           this.streamError = `API-Sport WebSocket: ${message.code ?? 'provider error'}`;
         } else {
-          const applied = applyApiSportStreamMessage(this.streamMatches, message, Date.now());
+          const matchId = String(message?.matchId ?? message?.data?.id ?? '');
+          const previous = this.streamMatches.get(matchId);
+          const incomingTimestamp = optionalSourceTime(message?.timestamp, receivedAt);
+          const outOfOrder = message.type === 'match_delta' && incomingTimestamp !== null
+            && Number.isFinite(previous?.streamTimestamp) && incomingTimestamp < previous.streamTimestamp;
+          const applied = applyApiSportStreamMessage(this.streamMatches, message, receivedAt);
+          if (outOfOrder && !applied) this.freshnessDiagnostics.outOfOrderDeltas += 1;
           if (applied) this.lastWsUpdateAt = this.lastStreamMessageAt;
           if (applied && message.type === 'match_delta' && hasOddsDelta(message)) {
             this.wsOddsDeltas += 1;
@@ -654,7 +695,57 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
     };
     this.recentWsOddsDeltaTiming.push(timing);
     if (this.recentWsOddsDeltaTiming.length > 10) this.recentWsOddsDeltaTiming.shift();
+    this.recordWinnerQuoteObservations(cachedMatch, message, receivedAt);
     try { this.onOddsDelta?.({ receivedAt, ...timing }); } catch { /* Refresh scheduling must not disrupt the stream. */ }
+  }
+
+  recordWinnerQuoteObservations(cachedMatch, message, receivedAt) {
+    for (const board of deltaBookmakerBoards(message)) {
+      if (board?.isBettingActive === true) this.freshnessDiagnostics.activeBookmakerBoardsObserved += 1;
+      if (board?.isBettingActive === false) this.freshnessDiagnostics.inactiveOrSuspendedBookmakerBoards += 1;
+    }
+    if (!cachedMatch) return;
+    const quotes = mapApiSportWinnerQuotes(cachedMatch, { bookmakers: this.bookmakers, observedAt: receivedAt });
+    let sawFreshQuote = false;
+    for (const quote of quotes) {
+      const key = `${quote.providerEventId}|${quote.bookmakerSlug}|${quote.outcomeId}`;
+      const sourceTimestamp = Number.isFinite(quote.sourceTimestamp) ? quote.sourceTimestamp : null;
+      const sourceAgeMs = sourceTimestamp !== null && sourceTimestamp <= receivedAt ? receivedAt - sourceTimestamp : null;
+      const bucket = freshnessAgeBucket(sourceAgeMs);
+      const previous = this.winnerQuoteObservations.get(key);
+      const reobserved = Boolean(previous);
+      const oddsChanged = reobserved && previous.odds !== quote.odds;
+      const sourceTimestampChanged = reobserved && previous.sourceTimestamp !== sourceTimestamp;
+      const msSincePreviousObservation = reobserved ? receivedAt - previous.receivedAt : null;
+      this.freshnessDiagnostics.winnerQuotesObserved += 1;
+      if (bucket) this.freshnessDiagnostics.sourceAgeDistribution[bucket] += 1;
+      else this.freshnessDiagnostics.unknownOrFutureSourceTimestamp += 1;
+      if (sourceAgeMs !== null && sourceAgeMs <= this.freshnessMs) sawFreshQuote = true;
+      if (reobserved && !oddsChanged && sourceAgeMs !== null && sourceAgeMs > this.freshnessMs) {
+        this.freshnessDiagnostics.activeSamePriceOldReobservations += 1;
+      }
+      if (reobserved && oddsChanged && sourceTimestamp !== null && sourceTimestamp > (previous.sourceTimestamp ?? -Infinity)) {
+        this.freshnessDiagnostics.changedPriceNewTimestamp += 1;
+      }
+      this.winnerQuoteObservations.set(key, { odds: quote.odds, sourceTimestamp, receivedAt });
+      this.recentWinnerQuoteObservations.push({
+        eventId: quote.providerEventId,
+        bookmaker: quote.bookmakerName,
+        outcomeKey: quote.outcomeId,
+        odds: quote.odds,
+        providerSourceTimestamp: sourceTimestamp,
+        localReceivedTimestamp: receivedAt,
+        wsFrameReceivedTimestamp: receivedAt,
+        isBettingActive: true,
+        oddsChanged,
+        sameQuoteReobserved: reobserved,
+        sourceTimestampChanged,
+        msSincePreviousObservation,
+        sourceAgeMs
+      });
+      if (this.recentWinnerQuoteObservations.length > 50) this.recentWinnerQuoteObservations.shift();
+    }
+    if (sawFreshQuote) this.freshnessDiagnostics.freshQuoteWindows += 1;
   }
 
   async getLimit(quote) {
@@ -737,7 +828,12 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
       wsFrames: this.wsFrames,
       wsAcks: this.wsAcks,
       wsOddsDeltas: this.wsOddsDeltas,
-      recentWsOddsDeltaTiming: this.recentWsOddsDeltaTiming.map((timing) => ({ ...timing, quoteSourceTimestamps: [...timing.quoteSourceTimestamps] }))
+      recentWsOddsDeltaTiming: this.recentWsOddsDeltaTiming.map((timing) => ({ ...timing, quoteSourceTimestamps: [...timing.quoteSourceTimestamps] })),
+      freshnessDiagnostics: {
+        ...this.freshnessDiagnostics,
+        sourceAgeDistribution: { ...this.freshnessDiagnostics.sourceAgeDistribution }
+      },
+      recentWinnerQuoteObservations: this.recentWinnerQuoteObservations.map((observation) => ({ ...observation }))
     };
   }
 }
