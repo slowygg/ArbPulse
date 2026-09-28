@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 export const DEFAULT_DURATION_MS = 24 * 60 * 60_000;
 export const DEFAULT_INTERVAL_MS = 3_000;
 export const PAPER_BANKROLL_RUB = 20_000;
+export const ACTIVE_BOOKMAKERS = new Set(['BetBoom', 'MelBet', 'PARI', 'Marathon']);
 
 const sleep = (ms) => new Promise((resolvePromise) => setTimeout(resolvePromise, ms));
 const finite = (value) => Number.isFinite(Number(value)) ? Number(value) : null;
@@ -86,12 +87,14 @@ function emptySummary(startedAt, sessionId) {
     providers: { apiSport: {}, polymarket: {} },
     matching: {},
     candidates: {
-      totalObservations: 0, uniqueCandidateIds: 0, theoretical: 0, blocked: 0,
+      totalObservations: 0, candidateObservations: 0, uniqueCandidateIds: 0, uniqueCandidates: 0, theoretical: 0, blocked: 0,
+      shadowUniqueCandidates: 0, shadowPotentialCapitalRequirement: 0,
       unverifiedMapping: 0, verifiedActionable: 0, candidatesPerHour: 0, candidatesPer24h: 0
     },
     rawRoiPct: { min: null, average: null, median: null, p75: null, p90: null, max: null },
     candidateLifetimeMs: { median: null, p75: null, p90: null, max: null },
-    byBookmaker: {}, byDiscipline: {}, byPhase: {}, telegram: { configured: false, alertsAttempted: 0, alertsSent: 0, alertsFailed: 0 },
+    byBookmaker: {}, byDiscipline: {}, byPhase: {}, reconciliation: { bookmaker: true, discipline: true, phase: true, unknownBookmaker: 0, unknownDiscipline: 0, unknownPhase: 0 },
+    telegram: { configured: false, alertsAttempted: 0, alertsSent: 0, alertsFailed: 0 },
     _candidateIds: {}, _rawRois: [], _lifetimes: [], _lastTelegramAttemptAt: null, _lastTelegramSuccessAt: null, _lastTelegramError: null
   };
 }
@@ -134,18 +137,37 @@ export function updateAggregator(summary, sample, observedAt = Date.now()) {
   summary.matching = { ...(sample.funnel?.current?.counts ?? {}) };
   const candidates = Array.isArray(sample.opportunities) ? sample.opportunities : [];
   for (const raw of candidates) {
+    if (!ACTIVE_BOOKMAKERS.has(raw?.bookmaker?.name)) continue;
     const candidate = normalizeCandidate(raw, observedAt);
     if (!candidate.candidateId) continue;
     summary.candidates.totalObservations += 1;
+    summary.candidates.candidateObservations += 1;
+    const previous = summary._candidateIds[candidate.candidateId];
+    if (previous) {
+      candidate.sessionFirstSeenAt = previous.sessionFirstSeenAt;
+      candidate.sessionLastSeenAt = observedAt;
+      candidate.sessionObservedLifetimeMs = Math.max(0, observedAt - previous.sessionFirstSeenAt);
+      summary._candidateIds[candidate.candidateId] = candidate;
+      continue;
+    }
+    candidate.sessionFirstSeenAt = observedAt;
+    candidate.sessionLastSeenAt = observedAt;
+    candidate.sessionObservedLifetimeMs = 0;
     summary._candidateIds[candidate.candidateId] = candidate;
     summary._rawRois.push(candidate.rawRoiPct);
-    summary._lifetimes.push(candidate.lifetimeMs);
+    summary._lifetimes.push(candidate.sessionObservedLifetimeMs);
     if (candidate.orientationVerified) summary.candidates.verifiedActionable += candidate.actionable ? 1 : 0;
-    else { summary.candidates.theoretical += 1; summary.candidates.blocked += 1; }
+    else {
+      summary.candidates.theoretical += 1;
+      summary.candidates.blocked += 1;
+      summary.candidates.shadowUniqueCandidates += 1;
+      summary.bankroll.theoreticalCandidates += 1;
+      if (Number.isFinite(candidate.capitalRequiredRub)) summary.candidates.shadowPotentialCapitalRequirement += candidate.capitalRequiredRub;
+    }
     if (String(candidate.blockReason).toUpperCase() === 'UNVERIFIED_MAPPING') summary.candidates.unverifiedMapping += 1;
     for (const [bucket, value] of [['byBookmaker', candidate.bookmaker], ['byDiscipline', candidate.discipline], ['byPhase', candidate.phase]]) {
-      if (!value) continue;
-      summary[bucket][value] = (summary[bucket][value] ?? 0) + 1;
+      if (value) summary[bucket][value] = (summary[bucket][value] ?? 0) + 1;
+      else summary.reconciliation[bucket === 'byBookmaker' ? 'unknownBookmaker' : bucket === 'byDiscipline' ? 'unknownDiscipline' : 'unknownPhase'] += 1;
     }
     if (Number.isFinite(candidate.capitalRequiredRub)) summary.bankroll.potentialTurnoverRub += candidate.capitalRequiredRub;
     if (candidate.actionable) {
@@ -154,13 +176,17 @@ export function updateAggregator(summary, sample, observedAt = Date.now()) {
     }
   }
   summary.candidates.uniqueCandidateIds = Object.keys(summary._candidateIds).length;
+  summary.candidates.uniqueCandidates = summary.candidates.uniqueCandidateIds;
   summary.bankroll.theoreticalCandidates = summary.candidates.theoretical;
   const hours = Math.max(summary.durationMs / 3_600_000, 1 / 3_600_000);
   summary.candidates.candidatesPerHour = summary.candidates.uniqueCandidateIds / hours;
   summary.candidates.candidatesPer24h = summary.candidates.candidatesPerHour * 24;
   summary.rawRoiPct = updateStats(summary, summary._rawRois);
   summary.bankroll.potentialRawRoiPct = summary.rawRoiPct;
-  summary.candidateLifetimeMs = updateStats(summary, summary._lifetimes);
+  summary.candidateLifetimeMs = updateStats(summary, Object.values(summary._candidateIds).map((item) => item.sessionObservedLifetimeMs));
+  summary.reconciliation.bookmaker = Object.values(summary.byBookmaker).reduce((sum, value) => sum + value, 0) + summary.reconciliation.unknownBookmaker === summary.candidates.uniqueCandidateIds;
+  summary.reconciliation.discipline = Object.values(summary.byDiscipline).reduce((sum, value) => sum + value, 0) + summary.reconciliation.unknownDiscipline === summary.candidates.uniqueCandidateIds;
+  summary.reconciliation.phase = Object.values(summary.byPhase).reduce((sum, value) => sum + value, 0) + summary.reconciliation.unknownPhase === summary.candidates.uniqueCandidateIds;
   const notifications = health.services?.notifications ?? {};
   summary.telegram.configured = notifications.configured === true;
   if (notifications.lastAttemptAt && notifications.lastAttemptAt !== summary._lastTelegramAttemptAt) summary.telegram.alertsAttempted += 1;
@@ -196,7 +222,7 @@ async function readRuntime(baseUrl) {
     return response.json();
   };
   const [health, funnel, opportunities] = await Promise.all([
-    get('/api/health'), get('/api/diagnostics/funnel'), get('/api/opportunities?includeStale=true&includeDisappeared=true')
+    get('/api/health'), get('/api/diagnostics/funnel'), get('/api/opportunities')
   ]);
   return { health, funnel, opportunities: opportunities.opportunities ?? [] };
 }
@@ -214,8 +240,9 @@ export async function runSoak({ baseUrl = process.env.ARBPULSE_RUNTIME_URL ?? `h
     const sampleAt = now();
     try {
       const runtime = await readRuntime(baseUrl);
-      summary = updateAggregator(summary, { ...runtime, sampleIntervalMs: sampleAt - previousAt }, sampleAt);
-      appendFileSync(jsonlPath, `${JSON.stringify({ type: 'sample', observedAt: sampleAt, ...runtime, opportunities: runtime.opportunities.map((item) => normalizeCandidate(item, sampleAt)) })}\n`);
+      const eligible = runtime.opportunities.filter((item) => ACTIVE_BOOKMAKERS.has(item.bookmaker?.name));
+      summary = updateAggregator(summary, { ...runtime, opportunities: eligible, sampleIntervalMs: sampleAt - previousAt }, sampleAt);
+      appendFileSync(jsonlPath, `${JSON.stringify({ type: 'sample', observedAt: sampleAt, health: runtime.health, funnel: runtime.funnel, opportunities: eligible.map((item) => normalizeCandidate(item, sampleAt)) })}\n`);
     } catch (error) {
       summary = updateAggregator(summary, { error: String(error.message).slice(0, 200), sampleIntervalMs: sampleAt - previousAt }, sampleAt);
       appendFileSync(jsonlPath, `${JSON.stringify({ type: 'downtime', observedAt: sampleAt, error: 'RUNTIME_UNAVAILABLE' })}\n`);

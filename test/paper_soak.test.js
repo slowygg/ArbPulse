@@ -22,7 +22,8 @@ test('paper soak deduplicates candidate ids and keeps unverified profit unavaila
   const safe = publicSummary(summary);
   assert.equal(safe.candidates.totalObservations, 2);
   assert.equal(safe.candidates.uniqueCandidateIds, 1);
-  assert.equal(safe.candidates.unverifiedMapping, 2);
+  assert.equal(safe.candidates.candidateObservations, 2);
+  assert.equal(safe.candidates.unverifiedMapping, 1);
   assert.equal(safe.bankroll.verifiedExecutableTrades, 0);
   assert.equal(safe.bankroll.simulatedGuaranteedPnlRub, 0);
   assert.equal(normalizeCandidate(candidate()).guaranteedProfit, null);
@@ -54,4 +55,36 @@ test('paper soak stores only safe candidate fields', () => {
   assert.equal(Object.hasOwn(safe, 'privateKey'), false);
   assert.equal(Object.hasOwn(safe, 'apiToken'), false);
   assert.equal(safe.orientationVerified, false);
+});
+
+test('paper soak uses session-local lifetime and unique-only shadow capital', () => {
+  const summary = createSoakAggregator({ sessionId: 'test', startedAt: 1_000 });
+  const one = candidate({ id: 'ARB-OLD', firstSeen: 1, lastSeen: 2, lifetimeMs: 999_999, deployedRub: 500 });
+  updateAggregator(summary, { health: health(), funnel: funnel(), opportunities: [one] }, 1_100);
+  updateAggregator(summary, { health: health(), funnel: funnel(), opportunities: [one] }, 1_200);
+  const safe = publicSummary(summary);
+  assert.equal(safe.candidates.candidateObservations, 2);
+  assert.equal(safe.candidates.uniqueCandidates, 1);
+  assert.equal(safe.candidateLifetimeMs.max, 100);
+  assert.equal(safe.bankroll.potentialTurnoverRub, 500);
+  assert.equal(safe.bankroll.theoreticalCandidates, 1);
+});
+
+test('paper soak reconciles eligible provider, discipline and phase breakdowns', () => {
+  const summary = createSoakAggregator({ sessionId: 'test', startedAt: 1_000 });
+  updateAggregator(summary, { health: health(), funnel: funnel(), opportunities: [
+    candidate({ id: 'one', bookmaker: { name: 'PARI', orientationVerified: false } }),
+    candidate({ id: 'two', bookmaker: { name: 'MelBet', orientationVerified: false }, discipline: 'dota2', phase: 'PREMATCH' })
+  ] }, 1_100);
+  const safe = publicSummary(summary);
+  assert.equal(safe.reconciliation.bookmaker, true);
+  assert.equal(safe.reconciliation.discipline, true);
+  assert.equal(safe.reconciliation.phase, true);
+  assert.deepEqual(safe.byBookmaker, { PARI: 1, MelBet: 1 });
+});
+
+test('paper soak excludes legacy Pinnacle candidates', () => {
+  const summary = createSoakAggregator({ sessionId: 'test', startedAt: 1_000 });
+  updateAggregator(summary, { health: health(), funnel: funnel(), opportunities: [candidate({ bookmaker: { name: 'Pinnacle', orientationVerified: false } })] }, 1_100);
+  assert.equal(publicSummary(summary).candidates.uniqueCandidates, 0);
 });
