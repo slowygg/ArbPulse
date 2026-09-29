@@ -1,0 +1,6 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { buildReport } from '../scripts/paper-bookmaker-latency.mjs';
+
+test('latency report separates changed and unchanged prices', () => { const now = Date.now(); const h = { services: { bookmaker: { recentWinnerQuoteObservations: [{ bookmaker: 'PARI', sourceAgeMs: 1000, providerSourceTimestamp: now - 1000, localReceivedTimestamp: now, wsFrameReceivedTimestamp: now, oddsChanged: true, sourceTimestampChanged: true }, { bookmaker: 'PARI', sourceAgeMs: 70000, providerSourceTimestamp: now - 70000, localReceivedTimestamp: now, wsFrameReceivedTimestamp: now, oddsChanged: false, sourceTimestampChanged: false, sameQuoteReobserved: true }] } } }; const r = buildReport(h); assert.equal(r.byBookmaker.PARI.samples, 2); assert.equal(r.byBookmaker.PARI.changedPriceObservations, 1); assert.equal(r.byBookmaker.PARI.anomalies.sameOver60s, 1); assert.equal(r.phase.startsWith('UNKNOWN'), true); });
+test('missing observations remain descriptive N/A', () => { const r = buildReport({ services: { bookmaker: { recentWinnerQuoteObservations: [] } } }); assert.equal(r.byBookmaker.MelBet.sourceAge.median, null); assert.equal(r.comparison.find((x) => x.bookmaker === 'MelBet').fresh15sPct, null); assert.equal(r.transport.category, 'INSUFFICIENT_DATA'); });
