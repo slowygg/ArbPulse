@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { formatStatus } from './paper-soak.mjs';
+import { scanJsonl } from '../evidence/jsonl.js';
 
 export const TOD_BUCKETS = ['00:00–06:00', '06:00–12:00', '12:00–18:00', '18:00–24:00'];
 export function hourKey(timestamp) { const d = new Date(Number(timestamp)); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:00`; }
@@ -18,4 +19,34 @@ export function analyze(records, now = Date.now()) {
   const elapsed = Math.max(0, last - first); const flags = []; if (elapsed < 24 * 60 * 60_000) flags.push('PARTIAL_DAY'); if (!samples.some((s) => [6, 7, 8, 9, 10, 11].includes(new Date(s.observedAt).getHours()))) flags.push('NO_DAYTIME_SAMPLE'); if (!samples.some((s) => [18, 19, 20, 21, 22, 23].includes(new Date(s.observedAt).getHours()))) flags.push('NO_EVENING_SAMPLE'); if (downtime.length) flags.push('DOWNTIME_PRESENT'); flags.push('NO_VERIFIED_EXECUTABLE_TRADES', 'NO_LATENCY_CALIBRATION');
   return { sessionId: session.sessionId ?? null, observedMs: elapsed, sessionComplete: elapsed >= 24 * 60 * 60_000, hours: Object.values(hours), timeOfDay: tod, uniqueCandidates: ids.size, candidateObservations: samples.reduce((n, s) => n + (s.opportunities?.length ?? 0), 0), dataQualityFlags: flags, providerExtraRequests: 0 };
 }
-export function readLatestAnalysis(root = resolve('data', 'paper-soak')) { const status = formatStatus(root); if (!status.dataPath) return { status: 'NO_SESSION' }; return analyze(loadRecords(status.dataPath)); }
+function newHour(key) { return { hourStart: key, hourEnd: `${key.slice(0, 11)}${String((Number(key.slice(11, 13)) + 1) % 24).padStart(2, '0')}:00`, samples: 0, uptime: 0, downtime: 0, wsFrames: [], wsOddsDeltas: [], uniqueCandidates: 0, candidateObservations: 0, blocked: 0, verified: 0, telegram: { attempted: 0, sent: 0, failed: 0 }, rawRoi: [], byBookmaker: {}, byDiscipline: {}, byPhase: {}, unverifiedMapping: 0 }; }
+
+// Streaming equivalent for CLI reports. It intentionally retains only compact
+// candidate and hourly state, never the raw sample/health rows.
+export async function analyzeFile(file, now = Date.now()) {
+  let session = {}; let first = null; let last = null; let candidateObservations = 0; const ids = new Map(); const hours = {}; const todHours = Object.fromEntries(TOD_BUCKETS.map((bucket) => [bucket, new Set()])); let downtimeCount = 0;
+  await scanJsonl(file, { onRecord: async (row) => {
+    if (row.type === 'session') { session = row; return; }
+    if (row.type === 'downtime') { downtimeCount += 1; return; }
+    if (row.type !== 'sample') return;
+    const at = Number(row.observedAt); if (!Number.isFinite(at)) return;
+    first ??= at; last = at; const key = hourKey(at); const h = hours[key] ??= newHour(key); h.samples += 1; todHours[todKey(at)].add(new Date(at).getHours());
+    const api = row.health?.services?.bookmaker; h.wsFrames.push(Number(api?.wsFrames)); h.wsOddsDeltas.push(Number(api?.wsOddsDeltas));
+    for (const candidate of row.opportunities ?? []) {
+      candidateObservations += 1; h.candidateObservations += 1;
+      if (String(candidate.blockReason).toUpperCase() === 'UNVERIFIED_MAPPING') h.unverifiedMapping += 1;
+      const id = candidate.candidateId ?? candidate.id;
+      if (id && !ids.has(id)) ids.set(id, { ...candidate, firstSeenAt: at });
+    }
+  }});
+  const start = Number(session.startedAt ?? first ?? now); const end = Number(last ?? start);
+  for (const candidate of ids.values()) { const key = hourKey(candidate.firstSeenAt); const h = hours[key] ??= newHour(key); h.uniqueCandidates += 1; if (candidate.bookmaker) h.byBookmaker[candidate.bookmaker] = (h.byBookmaker[candidate.bookmaker] ?? 0) + 1; if (candidate.discipline) h.byDiscipline[candidate.discipline] = (h.byDiscipline[candidate.discipline] ?? 0) + 1; if (candidate.phase) h.byPhase[candidate.phase] = (h.byPhase[candidate.phase] ?? 0) + 1; if (Number.isFinite(Number(candidate.rawRoiPct))) h.rawRoi.push(Number(candidate.rawRoiPct)); if (candidate.blockReason) h.blocked += 1; else if (candidate.actionable) h.verified += 1; if (String(candidate.blockReason).toUpperCase() === 'UNVERIFIED_MAPPING') h.unverifiedMapping += 1; }
+  for (const h of Object.values(hours)) { h.rawRoi = stats(h.rawRoi); const frames = h.wsFrames.filter(Number.isFinite); const deltas = h.wsOddsDeltas.filter(Number.isFinite); h.wsFrames = frames.length > 1 ? Math.max(0, frames.at(-1) - frames[0]) : 'N/A'; h.wsOddsDeltas = deltas.length > 1 ? Math.max(0, deltas.at(-1) - deltas[0]) : 'N/A'; h.uptime = 'N/A'; h.downtime = 'N/A'; }
+  const candidates = [...ids.values()]; const tod = Object.fromEntries(TOD_BUCKETS.map((bucket) => [bucket, { hoursObserved: todHours[bucket].size, uniqueCandidates: candidates.filter((candidate) => todKey(candidate.firstSeenAt) === bucket).length, candidatesPerHour: null, medianRawRoi: stats(candidates.filter((candidate) => todKey(candidate.firstSeenAt) === bucket).map((candidate) => Number(candidate.rawRoiPct))).median, byBookmaker: {}, byPhase: {} }]));
+  for (const candidate of candidates) { const bucket = tod[todKey(candidate.firstSeenAt)]; if (candidate.bookmaker) bucket.byBookmaker[candidate.bookmaker] = (bucket.byBookmaker[candidate.bookmaker] ?? 0) + 1; if (candidate.phase) bucket.byPhase[candidate.phase] = (bucket.byPhase[candidate.phase] ?? 0) + 1; }
+  for (const bucket of Object.values(tod)) bucket.candidatesPerHour = bucket.hoursObserved ? bucket.uniqueCandidates / bucket.hoursObserved : null;
+  const elapsed = Math.max(0, end - start); const flags = []; if (elapsed < 24 * 60 * 60_000) flags.push('PARTIAL_DAY'); if (![6, 7, 8, 9, 10, 11].some((hour) => todHours['06:00–12:00'].has(hour))) flags.push('NO_DAYTIME_SAMPLE'); if (![18, 19, 20, 21, 22, 23].some((hour) => todHours['18:00–24:00'].has(hour))) flags.push('NO_EVENING_SAMPLE'); if (downtimeCount) flags.push('DOWNTIME_PRESENT'); flags.push('NO_VERIFIED_EXECUTABLE_TRADES', 'NO_LATENCY_CALIBRATION');
+  return { sessionId: session.sessionId ?? null, observedMs: elapsed, sessionComplete: elapsed >= 24 * 60 * 60_000, hours: Object.values(hours), timeOfDay: tod, uniqueCandidates: ids.size, candidateObservations, dataQualityFlags: flags, providerExtraRequests: 0 };
+}
+
+export async function readLatestAnalysis(root = resolve('data', 'paper-soak')) { const status = formatStatus(root); if (!status.dataPath) return { status: 'NO_SESSION' }; return analyzeFile(status.dataPath); }

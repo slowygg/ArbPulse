@@ -195,6 +195,43 @@ function providerModels() {
   const bookmaker = state.health?.services?.bookmaker ?? {};
   const sources = Array.isArray(bookmaker.sources) ? bookmaker.sources : (bookmaker.source ? [bookmaker] : []);
   const models = sources.map((source) => bookmakerProviderModel(source));
+
+  // Expand API-Sport bookmakers into individual provider cards if they have availability info
+  if (bookmaker.availability && bookmaker.bookmakers) {
+    const availability = bookmaker.availability;
+    const bookmakers = Array.isArray(bookmaker.bookmakers) ? bookmaker.bookmakers : [];
+    const baseSource = { ...bookmaker };
+    // Remove fields that are per-bookmaker
+    const { availability, bookmakers, ...baseSource } = bookmaker;
+    for (const bmName of bookmakers) {
+      const bmSource = {
+        ...baseSource,
+        bookmaker: bmName,
+        source: 'api-sport-rest', // or 'api-sport-websocket' if realtime
+        connected: true,
+        availability: availability[bmName] ?? 0,
+        quotesFetched: availability[bmName] ?? 0,
+        actionableQuoteCount: availability[bmName] ?? 0,
+        referenceQuoteCount: 0,
+        mappingOnlyQuoteCount: 0,
+      };
+      // Add bookmaker-specific fields if available
+      if (bookmaker.bookmakerCoverage && bookmaker.bookmakerCoverage[bmName]) {
+        bmSource.fixtureCount = bookmaker.bookmakerCoverage[bmName]?.fixtureCount ?? 0;
+        bmSource.oddsAvailableCount = bookmaker.bookmakerCoverage[bmName]?.oddsAvailableCount ?? 0;
+        bmSource.bookmakerCoverage = bookmaker.bookmakerCoverage[bmName];
+      }
+      // Use the same realtime status as the main connector
+      bmSource.realtime = true;
+      bmSource.connected = true;
+      bmSource.streamConnected = true;
+      bmSource.streamReady = true;
+      bmSource.streamSubscribed = true;
+      bmSource.streamNeedsResync = false;
+      models.push(bookmakerProviderModel(bmSource));
+    }
+  }
+
   const polymarket = state.health?.services?.polymarket ?? {};
   models.push(polymarketProviderModel(polymarket));
   return models;

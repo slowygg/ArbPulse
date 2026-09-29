@@ -1,3 +1,3 @@
 import { readLatestAnalysis } from './paper-soak-analytics.mjs';
-const a = readLatestAnalysis();
+const a = await readLatestAnalysis();
 console.log(JSON.stringify({ sessionId: a.sessionId, sessionElapsedMs: a.observedMs, sessionComplete: a.sessionComplete, providerExtraRequests: a.providerExtraRequests, uniqueCandidates: a.uniqueCandidates, candidateObservations: a.candidateObservations, dataQualityFlags: a.dataQualityFlags, currentSafety: { paperMode: true, realTrading: false, w1w2: 'UNVERIFIED' }, blockers: ['W1/W2', 'latency calibration evidence', 'verified executable trades'], note: 'This is an observation summary, not a profitability result.' }, null, 2));

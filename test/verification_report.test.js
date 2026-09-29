@@ -70,11 +70,11 @@ test('unknown values and high raw ROI remain visible, with explicit outlier and 
   assert.equal(report.dataQuality.outliers.length, 1); assert.equal(report.allSamples.samples, 4); assert.equal(report.withoutFlaggedOutliers.samples, 3);
 });
 
-test('local input loader reads legacy and V2 files without network access', () => {
+test('local input loader reads legacy and V2 files without network access', async () => {
   const root = mkdtempSync(join(tmpdir(), 'arbpulse-verification-')); const calibration = join(root, 'signals.json'); const evidence = join(root, 'evidence'); mkdirSync(evidence);
   writeFileSync(calibration, JSON.stringify(state([[signal('local'), [verification('local', 2)]]] )));
   writeFileSync(join(evidence, 'run.jsonl'), `${JSON.stringify({ schemaVersion: 2, sessionId: 'run', seq: 1, eventType: 'MANUAL_VERIFY_RESULT', recordedAt: 1, payload: { signalId: 'local' } })}\n`);
-  const loaded = loadVerificationInputs({ calibrationFile: calibration, evidenceRoot: evidence, session: 'run' });
+  const loaded = await loadVerificationInputs({ calibrationFile: calibration, evidenceRoot: evidence, session: 'run' });
   assert.equal(Object.keys(loaded.calibrationState.signals).length, 1); assert.equal(loaded.evidenceEvents.length, 1);
 });
 

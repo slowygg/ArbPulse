@@ -1,5 +1,6 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { scanJsonl } from '../evidence/jsonl.js';
 
 const finite = (value) => value === null || value === undefined || value === '' ? null : (Number.isFinite(Number(value)) ? Number(value) : null);
 const BOOKMAKERS = ['PARI', 'MelBet', 'BetBoom', 'Marathon', 'UNKNOWN'];
@@ -114,23 +115,31 @@ function journalFiles(root) {
     .map((entry) => join(root, entry.name)).sort();
 }
 
-function readV2Events(root, session) {
-  const events = [];
-  const diagnostics = [];
-  for (const file of journalFiles(root)) {
-    const lines = readFileSync(file, 'utf8').split(/\r?\n/);
-    for (const [index, line] of lines.entries()) {
-      if (!line) continue;
-      try {
-        const event = JSON.parse(line);
-        if (event?.schemaVersion !== 2) continue;
-        if (session && event.sessionId !== session) continue;
-        events.push({ ...event, _file: file, _line: index + 1 });
-      } catch {
-        diagnostics.push({ file, line: index + 1, reason: 'MALFORMED_JSON' });
+async function readV2Events(root, session) {
+  const events = []; const diagnostics = []; const quoteReferences = new Set(); const quoteKeys = new Set();
+  const accept = (event) => event?.schemaVersion === 2 && (!session || event.sessionId === session);
+  for (const file of journalFiles(root)) await scanJsonl(file, {
+    onRecord: async (event, meta) => {
+      if (!accept(event)) return;
+      if (event.eventType !== 'BOOKMAKER_QUOTE_VERSION') {
+        events.push({ ...event, _file: file, _line: meta.line });
+        if (event.payload?.bookmakerQuoteEventId) quoteReferences.add(event.payload.bookmakerQuoteEventId);
       }
-    }
-  }
+    },
+    onMalformed: async (issue) => diagnostics.push({ file, line: issue.line, reason: issue.final ? 'PARTIAL_FINAL_JSON' : 'MALFORMED_JSON' })
+  });
+  // First collect only original quote references, then retain quote versions for
+  // exactly those event/bookmaker/outcome identities. This keeps future journals bounded.
+  for (const file of journalFiles(root)) await scanJsonl(file, { onRecord: async (event, meta) => {
+    if (!accept(event) || event.eventType !== 'BOOKMAKER_QUOTE_VERSION' || !quoteReferences.has(event.eventId)) return;
+    events.push({ ...event, _file: file, _line: meta.line });
+    const p = event.payload ?? {}; quoteKeys.add(`${p.eventId}|${canonicalBookmaker(p.bookmaker)}|${String(p.outcomeKey ?? '').toLowerCase()}`);
+  }});
+  for (const file of journalFiles(root)) await scanJsonl(file, { onRecord: async (event, meta) => {
+    if (!accept(event) || event.eventType !== 'BOOKMAKER_QUOTE_VERSION') return;
+    const p = event.payload ?? {}; const key = `${p.eventId}|${canonicalBookmaker(p.bookmaker)}|${String(p.outcomeKey ?? '').toLowerCase()}`;
+    if (quoteKeys.has(key) && !events.some((item) => item.eventId === event.eventId)) events.push({ ...event, _file: file, _line: meta.line });
+  }});
   return { events, diagnostics };
 }
 
@@ -154,23 +163,22 @@ function normalizeQuoteObservation(observation = {}, sourceFile = null) {
   };
 }
 
-function readSoakQuoteObservations(root) {
+async function readSoakQuoteObservations(root, wantedKeys = new Set()) {
   if (!existsSync(root)) return { observations: [], diagnostics: [] };
   const observations = []; const diagnostics = []; const identities = new Set();
   for (const entry of readdirSync(root, { withFileTypes: true }).filter((item) => item.isFile() && item.name.endsWith('.jsonl')).sort((left, right) => left.name.localeCompare(right.name))) {
     const file = join(root, entry.name);
-    for (const [index, line] of readFileSync(file, 'utf8').split(/\r?\n/).entries()) {
-      if (!line) continue;
-      let sample;
-      try { sample = JSON.parse(line); } catch { diagnostics.push({ file, line: index + 1, reason: 'MALFORMED_JSON' }); continue; }
+    await scanJsonl(file, { onRecord: async (sample) => {
       for (const raw of sample?.health?.services?.bookmaker?.recentWinnerQuoteObservations ?? []) {
         const observation = normalizeQuoteObservation(raw, file);
         if (!observation) continue;
+        const key = `${observation.eventId}|${observation.bookmaker}|${observation.outcomeKey}`;
+        if (wantedKeys.size && !wantedKeys.has(key)) continue;
         const identity = quoteIdentity(observation);
         if (identities.has(identity)) continue;
         identities.add(identity); observations.push(observation);
       }
-    }
+    }, onMalformed: async (issue) => diagnostics.push({ file, line: issue.line, reason: issue.final ? 'PARTIAL_FINAL_JSON' : 'MALFORMED_JSON' }) });
   }
   return { observations: observations.sort((left, right) => left.observedAt - right.observedAt), diagnostics };
 }
@@ -499,11 +507,12 @@ export function buildVerificationReport({ calibrationState = {}, evidenceEvents 
   };
 }
 
-export function loadVerificationInputs({ calibrationFile = resolve('data/calibration/signals.json'), evidenceRoot = resolve('data/evidence'), soakRoot = resolve('data/paper-soak'), session = null } = {}) {
+export async function loadVerificationInputs({ calibrationFile = resolve('data/calibration/signals.json'), evidenceRoot = resolve('data/evidence'), soakRoot = resolve('data/paper-soak'), session = null } = {}) {
   let calibrationState = {};
   if (existsSync(calibrationFile)) { try { calibrationState = JSON.parse(readFileSync(calibrationFile, 'utf8')); } catch { calibrationState = {}; } }
-  const evidence = readV2Events(evidenceRoot, session);
-  const quotes = readSoakQuoteObservations(soakRoot);
+  const evidence = await readV2Events(evidenceRoot, session);
+  const wantedKeys = new Set(Object.values(calibrationState?.signals ?? {}).filter((signal) => signal?.eventId && signal?.outcomeKey).map((signal) => `${signal.eventId}|${canonicalBookmaker(signal.bookmaker)}|${String(signal.outcomeKey).toLowerCase()}`));
+  const quotes = await readSoakQuoteObservations(soakRoot, wantedKeys);
   return { calibrationState, evidenceEvents: evidence.events, evidenceDiagnostics: evidence.diagnostics, quoteObservations: quotes.observations, quoteObservationDiagnostics: quotes.diagnostics, session };
 }
 

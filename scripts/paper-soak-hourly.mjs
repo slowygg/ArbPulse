@@ -1,2 +1,2 @@
 import { readLatestAnalysis } from './paper-soak-analytics.mjs';
-console.log(JSON.stringify(readLatestAnalysis(), null, 2));
+console.log(JSON.stringify(await readLatestAnalysis(), null, 2));
