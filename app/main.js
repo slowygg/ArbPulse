@@ -223,7 +223,7 @@ const server = createServer(async (request, response) => {
       serveUtils(response, url.pathname);
       return;
     }
-    serveStatic(response, url.pathname === '/verify/latest' || url.pathname.startsWith('/verify/') ? '/verify.html' : url.pathname === '/analysis' ? '/analysis.html' : url.pathname);
+    serveStatic(response, url.pathname === '/verify/latest' || url.pathname.startsWith('/verify/') ? '/verify.html' : url.pathname === '/analysis' ? '/analysis.html' : url.pathname.startsWith('/analysis/replay') ? '/replay.html' : url.pathname);
   } catch (error) {
     console.error('Request failed:', error);
     json(response, 500, { error: 'INTERNAL_ERROR', message: 'Unexpected server error.' });

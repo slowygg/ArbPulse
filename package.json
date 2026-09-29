@@ -28,6 +28,9 @@
     "paper:morning-report": "node scripts/paper-morning-report.mjs",
     "paper:bookmaker-latency": "node scripts/paper-bookmaker-latency.mjs",
     "paper:decision-report": "node scripts/paper-decision-report.mjs",
+    "paper:replay": "node scripts/paper-replay.mjs",
+    "paper:replay:compare": "node scripts/paper-replay-compare.mjs",
+    "paper:replay:delays": "node scripts/paper-replay-delays.mjs",
     "test": "node --test"
   },
   "engines": {
