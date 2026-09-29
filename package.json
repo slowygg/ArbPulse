@@ -27,6 +27,7 @@
     "paper:soak:hourly": "node scripts/paper-soak-hourly.mjs",
     "paper:morning-report": "node scripts/paper-morning-report.mjs",
     "paper:bookmaker-latency": "node scripts/paper-bookmaker-latency.mjs",
+    "paper:decision-report": "node scripts/paper-decision-report.mjs",
     "test": "node --test"
   },
   "engines": {

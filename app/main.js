@@ -223,7 +223,7 @@ const server = createServer(async (request, response) => {
       serveUtils(response, url.pathname);
       return;
     }
-    serveStatic(response, url.pathname === '/verify/latest' || url.pathname.startsWith('/verify/') ? '/verify.html' : url.pathname);
+    serveStatic(response, url.pathname === '/verify/latest' || url.pathname.startsWith('/verify/') ? '/verify.html' : url.pathname === '/analysis' ? '/analysis.html' : url.pathname);
   } catch (error) {
     console.error('Request failed:', error);
     json(response, 500, { error: 'INTERNAL_ERROR', message: 'Unexpected server error.' });
@@ -289,6 +289,7 @@ async function handleApi(request, response, url) {
     return signal ? json(response, 200, signal) : json(response, 404, { error: 'NOT_FOUND' });
   }
   if (request.method === 'GET' && pathname === '/api/calibration/report') return json(response, 200, calibrationStore.report());
+  if (request.method === 'GET' && pathname === '/api/analysis') { const { loadEvidence } = await import('../scripts/paper-evidence.js'); return json(response, 200, await loadEvidence()); }
   if (request.method === 'GET' && pathname === '/api/calibration/latest') return json(response, 200, calibrationStore.listUnresolved());
   if (request.method === 'POST' && pathname === '/api/calibration/verify') {
     if (!settings.paperMode || settings.liveTradingEnabled || settings.autoExecution) return json(response, 409, { error: 'PAPER_MODE_REQUIRED' });
