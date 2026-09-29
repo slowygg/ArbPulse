@@ -1,4 +1,4 @@
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -242,9 +242,9 @@ async function readRuntime(baseUrl) {
   return { health, funnel, opportunities: opportunities.opportunities ?? [] };
 }
 
-export async function runSoak({ baseUrl = process.env.ARBPULSE_RUNTIME_URL ?? `http://127.0.0.1:${process.env.PORT ?? 8789}`, durationMs = DEFAULT_DURATION_MS, intervalMs = DEFAULT_INTERVAL_MS, root = resolve('data', 'paper-soak'), now = Date.now } = {}) {
+export async function runSoak({ baseUrl = process.env.ARBPULSE_RUNTIME_URL ?? `http://127.0.0.1:${process.env.PORT ?? 8789}`, durationMs = DEFAULT_DURATION_MS, intervalMs = DEFAULT_INTERVAL_MS, root = resolve('data', 'paper-soak'), now = Date.now, requestedSessionId = null } = {}) {
   const startedAt = now();
-  const id = sessionId(startedAt);
+  const id = requestedSessionId ?? sessionId(startedAt);
   const directory = localFiles(root);
   const jsonlPath = join(directory, `${id}.jsonl`);
   const summaryPath = join(directory, `${id}-summary.json`);
@@ -296,14 +296,52 @@ export function loadLatestSummary(root = resolve('data', 'paper-soak')) {
   return existsSync(summaryPath) ? JSON.parse(readFileSync(summaryPath, 'utf8')) : null;
 }
 
-export function formatStatus(root = resolve('data', 'paper-soak')) {
+export function loadSessionSummary(sessionIdValue, root = resolve('data', 'paper-soak')) {
+  const path = join(root, `${sessionIdValue}-summary.json`);
+  return existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : null;
+}
+
+function readFirstJsonLine(path) {
+  const descriptor = openSync(path, 'r');
+  try {
+    const buffer = Buffer.alloc(16 * 1024);
+    const bytes = readSync(descriptor, buffer, 0, buffer.length, 0);
+    const first = buffer.subarray(0, bytes).toString('utf8').split(/\r?\n/).find(Boolean);
+    return first ? JSON.parse(first) : {};
+  } finally {
+    closeSync(descriptor);
+  }
+}
+
+export function formatSessionStatus(sessionIdValue, root = resolve('data', 'paper-soak'), { now = Date.now(), staleAfterMs = 30_000 } = {}) {
+  const file = join(root, `${sessionIdValue}.jsonl`);
+  if (!existsSync(file)) return { status: 'STOPPED', sessionId: sessionIdValue, recorderAlive: null, dataPath: file };
+  const session = readFirstJsonLine(file);
+  const summary = loadSessionSummary(sessionIdValue, root);
+  const stat = statSync(file);
+  const lastSampleAt = summary?.lastSampleAt ?? null;
+  const lastProgressAt = Math.max(Number(lastSampleAt) || 0, stat.mtimeMs || 0) || null;
+  const staleForMs = lastProgressAt === null ? null : Math.max(0, now - lastProgressAt);
+  const running = !summary?.endedAt;
+  const stale = running && staleForMs !== null && staleForMs > staleAfterMs;
+  return {
+    status: !running ? 'STOPPED' : stale ? 'STALE' : 'RUNNING',
+    sessionId: session.sessionId ?? sessionIdValue,
+    elapsedMs: (lastSampleAt ?? now) - (session.startedAt ?? now),
+    samples: summary?.samples ?? 0,
+    lastSampleAt,
+    lastProgressAt,
+    staleForMs,
+    staleReason: stale ? 'NO_JSONL_OR_SAMPLE_PROGRESS' : null,
+    recorderAlive: null,
+    dataPath: file
+  };
+}
+
+export function formatStatus(root = resolve('data', 'paper-soak'), options = {}) {
   const file = latestSession(root);
   if (!file) return { status: 'STOPPED', sessionId: null };
-  const first = readFileSync(file, 'utf8').split(/\r?\n/).find(Boolean);
-  const session = first ? JSON.parse(first) : {};
-  const summary = loadLatestSummary(root);
-  const running = !summary?.endedAt;
-  return { status: running ? 'RUNNING' : 'STOPPED', sessionId: session.sessionId ?? basename(file, '.jsonl'), elapsedMs: (summary?.lastSampleAt ?? Date.now()) - (session.startedAt ?? Date.now()), samples: summary?.samples ?? 0, lastSampleAt: summary?.lastSampleAt ?? null, dataPath: file };
+  return formatSessionStatus(basename(file, '.jsonl'), root, options);
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
@@ -311,5 +349,5 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
   const root = resolve(process.env.PAPER_SOAK_DATA_DIR ?? 'data/paper-soak');
   if (command === 'report') console.log(JSON.stringify(loadLatestSummary(root) ?? { status: 'NO_SESSION' }, null, 2));
   else if (command === 'status') console.log(JSON.stringify(formatStatus(root), null, 2));
-  else runSoak({ root }).then((result) => console.log(JSON.stringify({ status: 'STOPPED', ...result }, null, 2))).catch((error) => { console.error(error.message); process.exitCode = 1; });
+  else runSoak({ root, requestedSessionId: process.env.PAPER_SOAK_SESSION_ID ?? null }).then((result) => console.log(JSON.stringify({ status: 'STOPPED', ...result }, null, 2))).catch((error) => { console.error(error.message); process.exitCode = 1; });
 }

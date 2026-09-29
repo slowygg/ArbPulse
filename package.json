@@ -34,6 +34,9 @@
     "evidence:validate": "node scripts/evidence-validate.mjs",
     "paper:signal-latency": "node scripts/paper-signal-latency.mjs",
     "paper:replay:coverage": "node scripts/paper-replay-coverage.mjs",
+    "paper:overnight": "node scripts/paper-overnight.mjs run",
+    "paper:overnight:status": "node scripts/paper-overnight.mjs status",
+    "paper:overnight:report": "node scripts/paper-overnight.mjs report",
     "test": "node --test"
   },
   "engines": {

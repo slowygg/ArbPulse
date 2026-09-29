@@ -218,6 +218,11 @@ function heartbeatPayload() {
   });
   return {
     now: Date.now(),
+    safety: {
+      paperMode: settings.paperMode === true,
+      liveTradingEnabled: settings.liveTradingEnabled === true,
+      autoExecution: settings.autoExecution === true
+    },
     refreshInFlight,
     lastRefreshStartedAt: lastRefreshStartedAt || null,
     lastSuccessfulRefreshAt: lastSuccessfulRefreshAt || null,
