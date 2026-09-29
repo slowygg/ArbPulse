@@ -20,6 +20,7 @@
     "paper:soak:status": "node scripts/paper-soak.mjs status",
     "paper:latency:report": "node scripts/paper-latency-report.mjs",
     "paper:bookmaker-verification:report": "node scripts/paper-latency-report.mjs",
+    "paper:verification-report": "node scripts/paper-verification-report.mjs",
     "runtime:cutover:check": "node scripts/runtime-readiness.mjs cutover:check",
     "runtime:cutover:plan": "node scripts/runtime-readiness.mjs cutover:plan",
     "readiness:real": "node scripts/runtime-readiness.mjs real",
