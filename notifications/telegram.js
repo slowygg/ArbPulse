@@ -174,6 +174,7 @@ export class TelegramNotifier {
 
   async send(item, alertType = TelegramAlertType.VERIFIED, now = Date.now()) {
     this.lastAttemptAt = Date.now();
+    const cardRenderStartedAt = Date.now();
     const text = formatTelegramOpportunity(item, alertType, now);
     const buttons = [];
     if (/^https:\/\//i.test(item.bookmaker.url ?? '')) buttons.push([{ text: `Открыть ${item.bookmaker.name}`, url: item.bookmaker.url }]);
@@ -183,11 +184,13 @@ export class TelegramNotifier {
     const replyMarkup = buttons.length ? { inline_keyboard: buttons } : null;
     try {
       const rendered = await this.cardRenderer(item, { alertType, now });
+      const cardRenderedAt = Date.now();
       const form = new FormData();
       form.set('chat_id', this.chatId);
       form.set('caption', text);
       form.set('photo', new Blob([rendered], { type: 'image/png' }), `arbpulse-${item.id ?? 'opportunity'}.png`);
       if (replyMarkup) form.set('reply_markup', JSON.stringify(replyMarkup));
+      const telegramSendStartedAt = Date.now();
       const response = await this.fetchImpl(`${TELEGRAM_API}/bot${this.token}/sendPhoto`, {
         method: 'POST', body: form, signal: AbortSignal.timeout(15_000)
       });
@@ -199,6 +202,7 @@ export class TelegramNotifier {
       }
       this.lastDeliveryMode = 'photo';
       this.lastMediaError = null;
+      if (this.onAlertEvent) { try { await this.onAlertEvent({ event: 'delivery', item, alertType, signalId: item.calibrationSignalId ?? null, at: Date.now(), timing: { cardRenderStartedAt, cardRenderedAt, telegramSendStartedAt, telegramSendFinishedAt: Date.now(), deliveryMode: 'photo' } }); } catch {} }
       return payload.result;
     } catch (error) {
       this.lastDeliveryMode = 'text-fallback';
@@ -206,16 +210,24 @@ export class TelegramNotifier {
     }
     const body = { chat_id: this.chatId, text, disable_web_page_preview: true };
     if (replyMarkup) body.reply_markup = replyMarkup;
-    const response = await this.fetchImpl(`${TELEGRAM_API}/bot${this.token}/sendMessage`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(10_000)
-    });
-    const payload = await response.json().catch(() => ({}));
-    if (!response.ok || payload.ok === false) {
-      const error = new Error(`Telegram notification failed: ${payload.description ?? `HTTP ${response.status}`}`);
-      error.retryAfterMs = Math.max(0, Number(payload.parameters?.retry_after) || 0) * 1_000;
+    const telegramSendStartedAt = Date.now();
+    try {
+      const response = await this.fetchImpl(`${TELEGRAM_API}/bot${this.token}/sendMessage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(10_000)
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok || payload.ok === false) {
+        const error = new Error(`Telegram notification failed: ${payload.description ?? `HTTP ${response.status}`}`);
+        error.retryAfterMs = Math.max(0, Number(payload.parameters?.retry_after) || 0) * 1_000;
+        throw error;
+      }
+      if (this.onAlertEvent) { try { await this.onAlertEvent({ event: 'delivery', item, alertType, signalId: item.calibrationSignalId ?? null, at: Date.now(), timing: { cardRenderStartedAt, cardRenderedAt: null, telegramSendStartedAt, telegramSendFinishedAt: Date.now(), deliveryMode: 'text-fallback' } }); } catch {} }
+      return payload.result;
+    } catch (error) {
+      if (this.onAlertEvent) { try { await this.onAlertEvent({ event: 'failed', item, alertType, signalId: item.calibrationSignalId ?? null, at: Date.now(), error: String(error?.message ?? error), timing: { cardRenderStartedAt, telegramSendStartedAt, telegramSendFinishedAt: Date.now(), deliveryMode: 'text-fallback' } }); } catch {} }
       throw error;
     }
   }
@@ -355,6 +367,7 @@ export class TelegramNotifier {
     const data = String(query.data ?? '');
     if (data.startsWith('calibration:verify:')) {
       const signalId = data.slice('calibration:verify:'.length); this.pendingCalibration.set(String(message.chat.id), { signalId, userId: query.from?.id ?? null });
+      if (this.onAlertEvent) { try { await this.onAlertEvent({ event: 'manual-requested', signalId, at: Date.now(), item: null }); } catch {} }
       await this.telegramJson('answerCallbackQuery', { callback_query_id: query.id, text: 'Ожидаю коэффициент' });
       await this.sendText('Какой коэффициент сейчас показывает букмекер?\nОтветьте только числом, например 1.18.\n/cancel — отмена.'); return true;
     }

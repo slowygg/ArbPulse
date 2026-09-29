@@ -695,8 +695,10 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
     };
     this.recentWsOddsDeltaTiming.push(timing);
     if (this.recentWsOddsDeltaTiming.length > 10) this.recentWsOddsDeltaTiming.shift();
-    this.recordWinnerQuoteObservations(cachedMatch, message, receivedAt);
-    try { this.onOddsDelta?.({ receivedAt, ...timing }); } catch { /* Refresh scheduling must not disrupt the stream. */ }
+    // This structural snapshot is intentionally passed only to the in-process
+    // observer callback. It does not affect cache freshness or scan decisions.
+    const winnerQuotes = this.recordWinnerQuoteObservations(cachedMatch, message, receivedAt);
+    try { this.onOddsDelta?.({ receivedAt, ...timing, winnerQuotes }); } catch { /* Refresh scheduling must not disrupt the stream. */ }
   }
 
   recordWinnerQuoteObservations(cachedMatch, message, receivedAt) {
@@ -704,8 +706,9 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
       if (board?.isBettingActive === true) this.freshnessDiagnostics.activeBookmakerBoardsObserved += 1;
       if (board?.isBettingActive === false) this.freshnessDiagnostics.inactiveOrSuspendedBookmakerBoards += 1;
     }
-    if (!cachedMatch) return;
+    if (!cachedMatch) return [];
     const quotes = mapApiSportWinnerQuotes(cachedMatch, { bookmakers: this.bookmakers, observedAt: receivedAt });
+    const observedQuotes = [];
     let sawFreshQuote = false;
     for (const quote of quotes) {
       const key = `${quote.providerEventId}|${quote.bookmakerSlug}|${quote.outcomeId}`;
@@ -743,9 +746,19 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
         msSincePreviousObservation,
         sourceAgeMs
       });
+      observedQuotes.push({
+        ...quote,
+        receivedTimestamp: receivedAt,
+        isBettingActive: true,
+        oddsChanged,
+        sourceTimestampChanged,
+        sameQuoteReobserved: reobserved,
+        msSincePreviousObservation
+      });
       if (this.recentWinnerQuoteObservations.length > 50) this.recentWinnerQuoteObservations.shift();
     }
     if (sawFreshQuote) this.freshnessDiagnostics.freshQuoteWindows += 1;
+    return observedQuotes;
   }
 
   async getLimit(quote) {

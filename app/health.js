@@ -42,12 +42,13 @@ export function serializePolymarketHealth(status = {}) {
   return Object.fromEntries(allowed.filter((key) => status[key] !== undefined).map((key) => [key, safeValue(status[key], key)]));
 }
 
-export function buildHealthServices({ bookmaker, polymarket, trading, notifications, fx } = {}) {
+export function buildHealthServices({ bookmaker, polymarket, trading, notifications, fx, evidenceJournal } = {}) {
   return {
     bookmaker: serializeBookmakerHealth(bookmaker),
     polymarket: serializePolymarketHealth(polymarket),
     trading: safeValue(trading),
     notifications: safeValue(notifications),
-    fx: safeValue(fx)
+    fx: safeValue(fx),
+    evidenceJournal: safeValue(evidenceJournal)
   };
 }

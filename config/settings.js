@@ -72,7 +72,12 @@ export const settings = {
   alertMinEdge: numberSetting('ARBPULSE_ALERT_MIN_EDGE', 0.02),
   alertBookmakers: stringListSetting('ARBPULSE_ALERT_BOOKMAKERS', []),
   alertDisciplines: stringListSettingLower('ARBPULSE_ALERT_DISCIPLINES', []),
-  alertPhases: stringListSettingLower('ARBPULSE_ALERT_PHASES', [])
+  alertPhases: stringListSettingLower('ARBPULSE_ALERT_PHASES', []),
+  // Evidence is local, append-only PAPER observability. It never changes a
+  // provider call, scanner decision, alert delivery, or execution setting.
+  evidenceJournalEnabled: booleanSetting('ARBPULSE_EVIDENCE_JOURNAL_ENABLED', true),
+  evidenceJournalDepthLevels: numberSetting('ARBPULSE_EVIDENCE_JOURNAL_DEPTH_LEVELS', 5),
+  evidenceJournalQueueMax: numberSetting('ARBPULSE_EVIDENCE_JOURNAL_QUEUE_MAX', 2_000)
 };
 
 export const publicSettings = (current, runtime = {}) => ({

@@ -10,7 +10,7 @@ import { createWsOddsRefreshScheduler } from './ws_refresh_scheduler.js';
 
 loadDotEnv();
 
-const [{ settings, publicSettings }, { openDatabase }, { Repository }, { ApiSportBookmakerConnector }, { PolymarketPublicMarketDataConnector, MockPolymarketMarketDataConnector }, { OpportunityDetector }, { ExecutionEngine }, { PolymarketTrader }, { TelegramNotifier }, { CalibrationStore }, { BookmakerObserver }] = await Promise.all([
+const [{ settings, publicSettings }, { openDatabase }, { Repository }, { ApiSportBookmakerConnector }, { PolymarketPublicMarketDataConnector, MockPolymarketMarketDataConnector }, { OpportunityDetector }, { ExecutionEngine }, { PolymarketTrader }, { TelegramNotifier }, { CalibrationStore }, { BookmakerObserver }, { LiveEvidenceJournal }] = await Promise.all([
   import('../config/settings.js'),
   import('../storage/database.js'),
   import('../storage/repositories.js'),
@@ -21,7 +21,8 @@ const [{ settings, publicSettings }, { openDatabase }, { Repository }, { ApiSpor
   import('../execution/polymarket_trader.js'),
   import('../notifications/telegram.js'),
   import('../calibration/store.js'),
-  import('../bookmaker/observer.js')
+  import('../bookmaker/observer.js'),
+  import('../evidence/live_journal.js')
 ]);
 
 const database = openDatabase();
@@ -48,6 +49,15 @@ if (savedAlertPreferences && typeof savedAlertPreferences === 'object') {
   if (Array.isArray(savedAlertPreferences.disciplines)) settings.alertDisciplines = savedAlertPreferences.disciplines;
   if (Array.isArray(savedAlertPreferences.phases)) settings.alertPhases = savedAlertPreferences.phases;
 }
+// This is local, append-only PAPER observability for future starts only. The
+// currently running process cannot load this change until a normal cutover.
+const evidenceJournal = new LiveEvidenceJournal({
+  enabled: settings.paperMode === true && settings.liveTradingEnabled !== true && settings.autoExecution !== true && settings.evidenceJournalEnabled !== false,
+  paperSoakSessionId: process.env.ARBPULSE_PAPER_SOAK_SESSION_ID ?? null,
+  runtimePort: settings.port,
+  maxQueue: settings.evidenceJournalQueueMax,
+  depthLevels: settings.evidenceJournalDepthLevels
+});
 const apiSportConnector = new ApiSportBookmakerConnector({
   apiKey: settings.apiSportApiKey,
   bookmakers: settings.apiSportBookmakers,
@@ -56,7 +66,11 @@ const apiSportConnector = new ApiSportBookmakerConnector({
   maxStakeRub: settings.apiSportMaxStakeRub,
   freshnessMs: settings.maxQuoteAgeMs,
   webSocketFactory: (url) => new WebSocket(url),
-  onOddsDelta: (timing) => wsOddsRefreshScheduler.notify(timing)
+  onOddsDelta: (timing) => {
+    // Observe the already-applied delta without altering its freshness or scan.
+    evidenceJournal.observeQuoteVersions(timing.winnerQuotes, timing);
+    wsOddsRefreshScheduler.notify(timing);
+  }
 });
 const bookmakerConnector = apiSportConnector;
 const polymarketConnector = settings.polymarketMode === 'live'
@@ -86,16 +100,25 @@ const notifier = new TelegramNotifier({
   alertBookmakers: settings.alertBookmakers,
   alertDisciplines: settings.alertDisciplines,
   alertPhases: settings.alertPhases,
-  onAlertEvent: ({ event, item, at, signalId }) => {
-    if (event === 'attempt' && item.status !== 'EXECUTABLE') { const signal = calibrationStore.recordSignal(item, { signalCreatedAt: at, telegramAttemptAt: at }); void bookmakerObserver.enqueue(signal); return signal.signalId; }
+  onAlertEvent: ({ event, item, at, signalId, alertType, timing, error }) => {
+    if (event === 'attempt') {
+      const signal = item.status !== 'EXECUTABLE' ? calibrationStore.recordSignal(item, { signalCreatedAt: at, telegramAttemptAt: at }) : null;
+      if (signal) void bookmakerObserver.enqueue(signal);
+      evidenceJournal.observeTelegram('attempt', { signalId: signal?.signalId ?? null, candidateId: item.id ?? null, candidateDetectedAt: item.firstSeenAt ?? item.createdAt ?? null, bookmaker: item.bookmaker?.name ?? null, alertType, at, phase: item.phase ?? null, status: item.status ?? null, rawArbRoiPct: item.rawArbRoiPct ?? null });
+      return signal?.signalId ?? null;
+    }
     if (event === 'sent' && signalId) calibrationStore.markTelegramSent(signalId, at);
+    if (event === 'delivery' || event === 'failed') evidenceJournal.observeTelegram(event, { signalId: signalId ?? item?.calibrationSignalId ?? null, candidateId: item?.id ?? null, alertType, at, phase: item?.phase ?? null, timing: timing ?? null, error: error ? String(error).slice(0, 300) : null });
+    if (event === 'manual-requested') evidenceJournal.observeManual('MANUAL_VERIFY_REQUESTED', { signalId, candidateId: item?.id ?? null, at, phase: item?.phase ?? null });
     return null;
   },
   onCalibrationVerify: ({ signalId, manualObservedAt, actualBookmakerOdds }) => {
     const signal = calibrationStore.get(signalId);
     if (!signal) return { error: 'NOT_FOUND' };
     const book = signal.polymarketTokenId && typeof polymarketConnector.getCachedOrderBook === 'function' ? polymarketConnector.getCachedOrderBook(signal.polymarketTokenId) : null;
-    return calibrationStore.verify(signalId, { observedAt: manualObservedAt, actualBookmakerOdds, polymarketBook: book });
+    const result = calibrationStore.verify(signalId, { observedAt: manualObservedAt, actualBookmakerOdds, polymarketBook: book });
+    evidenceJournal.observeManual('MANUAL_VERIFY_RESULT', { signalId, manualObservedAt, actualBookmakerOdds, phase: signal.phase ?? 'UNKNOWN', polymarketVerification: book ? 'LOCAL_CACHE' : 'UNAVAILABLE', result });
+    return result;
   },
   runtimePort: settings.port,
   onAlertPreferencesChange: ({ enabled, verifiedEnabled, testCandidatesEnabled, minEdge, bookmakers, disciplines, phases }) => {
@@ -111,6 +134,12 @@ const notifier = new TelegramNotifier({
 });
 const detector = new OpportunityDetector({ bookmakerConnector, polymarketConnector, repository, getSettings: () => settings });
 const executionEngine = new ExecutionEngine({ detector, repository, getSettings: () => settings, polymarketTrader });
+const initialBookmakerStatus = bookmakerConnector.getStatus?.() ?? null;
+evidenceJournal.start({
+  safety: { paperMode: settings.paperMode, liveTradingEnabled: settings.liveTradingEnabled, autoExecution: settings.autoExecution },
+  health: { bookmaker: initialBookmakerStatus, polymarket: polymarketConnector.getStatus?.() ?? null },
+  baseline: { apiSport: initialBookmakerStatus ? { restRequestsSession: initialBookmakerStatus.restRequestsSession ?? null, wsFrames: initialBookmakerStatus.wsFrames ?? null, wsOddsDeltas: initialBookmakerStatus.wsOddsDeltas ?? null } : null }
+});
 const wsClients = new Set();
 const publicDirectory = resolve('web');
 let refreshInFlight = false;
@@ -144,6 +173,13 @@ async function refreshAndBroadcast({ wsOddsTrigger = null } = {}) {
   }
   try {
     const opportunities = await detector.refresh();
+    evidenceJournal.observeOpportunities(opportunities, {
+      health: {
+        bookmaker: bookmakerConnector.getStatus?.() ?? null,
+        polymarket: polymarketConnector.getStatus?.() ?? null,
+        notifications: notifier.getStatus?.() ?? null
+      }
+    });
     void notifier.notifyOpportunities(opportunities, Date.now(), { maxQuoteAgeMs: settings.maxQuoteAgeMs });
     executionEngine.advancePaperExecutions();
     lastSuccessfulRefreshAt = Date.now();
@@ -152,6 +188,7 @@ async function refreshAndBroadcast({ wsOddsTrigger = null } = {}) {
     broadcast({ type: 'executions', data: repository.listExecutions() });
   } catch (error) {
     lastRefreshError = String(error?.message ?? error).slice(0, 500);
+    evidenceJournal.observeError('refresh', error);
     console.error('Live refresh failed:', error);
     broadcast({ type: 'error', data: { message: 'Live refresh failed.' } });
   } finally {
@@ -176,7 +213,8 @@ function heartbeatPayload() {
     polymarket: polymarketConnector.getStatus?.(),
     trading: polymarketTrader.getStatus(),
     notifications: notifier.getStatus(),
-    fx: fxState
+    fx: fxState,
+    evidenceJournal: evidenceJournal.getStatus()
   });
   return {
     now: Date.now(),
@@ -188,7 +226,8 @@ function heartbeatPayload() {
     lastWsOddsScanStartedAt: lastWsOddsScanStartedAt || null,
     lastWsOddsScanLatencyMs,
     lastWsOddsScanDeltaCount,
-    services
+    services,
+    evidenceJournal: evidenceJournal.getStatus()
   };
 }
 
@@ -223,7 +262,7 @@ const server = createServer(async (request, response) => {
       serveUtils(response, url.pathname);
       return;
     }
-    serveStatic(response, url.pathname === '/verify/latest' || url.pathname.startsWith('/verify/') ? '/verify.html' : url.pathname === '/analysis' ? '/analysis.html' : url.pathname.startsWith('/analysis/replay') ? '/replay.html' : url.pathname);
+    serveStatic(response, url.pathname === '/verify/latest' || url.pathname.startsWith('/verify/') ? '/verify.html' : url.pathname === '/analysis' ? '/analysis.html' : url.pathname === '/analysis/evidence' ? '/evidence.html' : url.pathname.startsWith('/analysis/replay') ? '/replay.html' : url.pathname);
   } catch (error) {
     console.error('Request failed:', error);
     json(response, 500, { error: 'INTERNAL_ERROR', message: 'Unexpected server error.' });
@@ -297,7 +336,11 @@ async function handleApi(request, response, url) {
     const signal = calibrationStore.get(String(payload.signalId ?? ''));
     if (!signal) return json(response, 404, { error: 'NOT_FOUND' });
     const book = signal.polymarketTokenId && typeof polymarketConnector.getCachedOrderBook === 'function' ? polymarketConnector.getCachedOrderBook(signal.polymarketTokenId) : null;
-    return json(response, 200, calibrationStore.verify(signal.signalId, { observedAt: Number(payload.observedAt) || Date.now(), actualBookmakerOdds: payload.actualBookmakerOdds, note: payload.note, polymarketBook: book }));
+    const observedAt = Number(payload.observedAt) || Date.now();
+    evidenceJournal.observeManual('MANUAL_VERIFY_REQUESTED', { signalId: signal.signalId, manualObservedAt: observedAt, channel: 'web', phase: signal.phase ?? 'UNKNOWN' });
+    const result = calibrationStore.verify(signal.signalId, { observedAt, actualBookmakerOdds: payload.actualBookmakerOdds, note: payload.note, polymarketBook: book });
+    evidenceJournal.observeManual('MANUAL_VERIFY_RESULT', { signalId: signal.signalId, manualObservedAt: observedAt, channel: 'web', phase: signal.phase ?? 'UNKNOWN', polymarketVerification: book ? 'LOCAL_CACHE' : 'UNAVAILABLE', result });
+    return json(response, 200, result);
   }
   if (request.method === 'GET' && pathname === '/api/events') {
     return json(response, 200, detector.getSourceEvents());
@@ -455,6 +498,18 @@ function scheduleFxRefresh() {
 }
 scheduleFxRefresh();
 server.listen(settings.port, () => console.log(`ArbPulse running on http://localhost:${settings.port} (${settings.paperMode ? 'PAPER MODE' : 'READ ONLY'})`));
+let evidenceShutdownStarted = false;
+async function closeEvidenceJournal(reason) {
+  if (evidenceShutdownStarted) return;
+  evidenceShutdownStarted = true;
+  try { await evidenceJournal.close(reason); } catch { /* Journal failure cannot block shutdown. */ }
+}
+server.on('close', () => { void closeEvidenceJournal('server-close'); });
+for (const signal of ['SIGINT', 'SIGTERM']) {
+  process.once(signal, () => {
+    void closeEvidenceJournal(signal).finally(() => server.close(() => process.exit(0)));
+  });
+}
 notifier.startCommandPolling(() => {
   const opportunities = publicOpportunities(detector.list()).filter((item) => item.lifecycleStatus !== 'DISAPPEARED');
   const bookmaker = bookmakerConnector.getStatus?.() ?? {};

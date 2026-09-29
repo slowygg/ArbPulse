@@ -1,0 +1,14 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>ArbPulse — Evidence Journal</title>
+<style>body{font:15px system-ui;background:#071421;color:#e8f1f7;max-width:1100px;margin:20px auto;padding:20px}.card{background:#0d2032;border-radius:12px;padding:16px;margin:12px 0}.muted{color:#9db2c4}pre{white-space:pre-wrap;overflow:auto}</style>
+<h1>Evidence Journal V2</h1>
+<p class="muted">Локальная read-only сводка. Она не включает торговые действия и не делает внешних запросов.</p>
+<div class="card"><h2>Текущая PAPER-система</h2><pre id="health">Loading…</pre></div>
+<div class="card"><h2>Историческая evidence-сводка</h2><p class="muted">После нормального cutover используйте <code>paper:replay:coverage -- --session=&lt;session&gt;</code> для выбранной V2 сессии.</p><pre id="analysis">Loading…</pre></div>
+<script>
+Promise.all([fetch('/api/health').then(r=>r.json()),fetch('/api/analysis').then(r=>r.json())])
+ .then(([health,analysis])=>{document.querySelector('#health').textContent=JSON.stringify(health.services?.evidenceJournal??{status:'NOT ACTIVE'},null,2);document.querySelector('#analysis').textContent=JSON.stringify(analysis,null,2)})
+ .catch(()=>document.querySelector('#health').textContent='Local evidence status unavailable');
+</script>

@@ -1,1 +1,9 @@
-<!doctype html><meta charset="utf-8"><title>ArbPulse Replay</title><style>body{background:#071421;color:#e8f1f7;font:15px system-ui;margin:30px}select{padding:8px}pre{white-space:pre-wrap;background:#0d2032;padding:16px;border-radius:10px}</style><h1>Offline PAPER Replay</h1><p>Available after normal cutover. Read-only evidence timeline.</p><select><option>PRODUCTION_CURRENT</option><option>SHADOW_ALL</option><option>LIVE_ONLY</option><option>PREMATCH_ONLY</option></select><pre>Use npm.cmd run paper:replay -- --session=&lt;id&gt; for deterministic offline results.</pre>
+<!doctype html>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>ArbPulse Replay</title>
+<style>body{background:#071421;color:#e8f1f7;font:15px system-ui;max-width:1000px;margin:30px auto;padding:0 18px}select,input{padding:8px;background:#10283d;color:#e8f1f7;border:1px solid #38526a;border-radius:7px}pre{white-space:pre-wrap;background:#0d2032;padding:16px;border-radius:10px}.muted{color:#9db2c4}</style>
+<h1>Offline PAPER Replay</h1>
+<p class="muted">Read-only forensic view. V2 Evidence Journal is preferred when present; legacy soak data remains supported as a fallback.</p>
+<p><label>Session <input placeholder="runtime session id"></label> <label>Policy <select><option>PRODUCTION_CURRENT</option><option>SHADOW_ALL</option><option>RAW_EDGE_3</option><option>RAW_EDGE_5</option><option>RAW_EDGE_10</option><option>LIVE_ONLY</option><option>PREMATCH_ONLY</option></select></label> <label>Delay <select><option>0 ms</option><option>1 sec</option><option>2 sec</option><option>3 sec</option><option>5 sec</option><option>10 sec</option></select></label></p>
+<pre>Run: npm.cmd run paper:replay -- --session=&lt;session&gt; --policy=PRODUCTION_CURRENT
+Coverage: npm.cmd run paper:replay:coverage -- --session=&lt;session&gt;
+Timeline and candidate forensic rendering become available after the normal cutover. No external request, order, or trading control is present on this page.</pre>
