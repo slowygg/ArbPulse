@@ -5,6 +5,8 @@ const finite = (value) => value === null || value === undefined || value === '' 
 const BOOKMAKERS = ['PARI', 'MelBet', 'BetBoom', 'Marathon', 'UNKNOWN'];
 const PHASES = ['LIVE', 'PREMATCH', 'UNKNOWN'];
 const EPSILON = 1e-6;
+const POST_SIGNAL_WINDOWS_MS = [1_000, 2_000, 3_000, 5_000, 10_000, 15_000, 30_000, 60_000];
+const POST_SIGNAL_WINDOW_TOLERANCE_MS = 2_000;
 
 function canonicalBookmaker(value) {
   const text = String(value ?? '').trim().toLowerCase();
@@ -132,6 +134,47 @@ function readV2Events(root, session) {
   return { events, diagnostics };
 }
 
+function quoteIdentity(observation) {
+  return [observation.eventId, observation.bookmaker, observation.outcomeKey, observation.observedAt, observation.providerSourceTimestamp, observation.odds].join('|');
+}
+
+function normalizeQuoteObservation(observation = {}, sourceFile = null) {
+  const eventId = observation.eventId ?? observation.providerEventId;
+  const bookmaker = canonicalBookmaker(observation.bookmaker ?? observation.bookmakerName ?? observation.bookmakerSlug);
+  const outcomeKey = observation.outcomeKey ?? observation.outcomeId;
+  const observedAt = finite(observation.localReceivedTimestamp ?? observation.receivedTimestamp ?? observation.wsFrameReceivedTimestamp ?? observation.observedAt);
+  const odds = finite(observation.odds);
+  if (!eventId || !outcomeKey || bookmaker === 'UNKNOWN' || observedAt === null || odds === null) return null;
+  return {
+    eventId: String(eventId), bookmaker, outcomeKey: String(outcomeKey).trim().toLowerCase(), odds, observedAt,
+    providerSourceTimestamp: finite(observation.providerSourceTimestamp ?? observation.sourceTimestamp),
+    wsFrameReceivedTimestamp: finite(observation.wsFrameReceivedTimestamp ?? observation.frameReceivedAt),
+    oddsChanged: observation.oddsChanged === true, sourceTimestampChanged: observation.sourceTimestampChanged === true,
+    sourceFile
+  };
+}
+
+function readSoakQuoteObservations(root) {
+  if (!existsSync(root)) return { observations: [], diagnostics: [] };
+  const observations = []; const diagnostics = []; const identities = new Set();
+  for (const entry of readdirSync(root, { withFileTypes: true }).filter((item) => item.isFile() && item.name.endsWith('.jsonl')).sort((left, right) => left.name.localeCompare(right.name))) {
+    const file = join(root, entry.name);
+    for (const [index, line] of readFileSync(file, 'utf8').split(/\r?\n/).entries()) {
+      if (!line) continue;
+      let sample;
+      try { sample = JSON.parse(line); } catch { diagnostics.push({ file, line: index + 1, reason: 'MALFORMED_JSON' }); continue; }
+      for (const raw of sample?.health?.services?.bookmaker?.recentWinnerQuoteObservations ?? []) {
+        const observation = normalizeQuoteObservation(raw, file);
+        if (!observation) continue;
+        const identity = quoteIdentity(observation);
+        if (identities.has(identity)) continue;
+        identities.add(identity); observations.push(observation);
+      }
+    }
+  }
+  return { observations: observations.sort((left, right) => left.observedAt - right.observedAt), diagnostics };
+}
+
 function v2Rows(events, legacySignals) {
   const attempts = new Map(); const sends = new Map(); const manual = new Map(); const issues = emptyDataQuality();
   for (const event of events) {
@@ -186,6 +229,8 @@ function normalizeRow({ signal = {}, verification = {}, signalId, source, attemp
   const survived = verificationRoi === null ? null : (typeof verification.survived === 'boolean' ? verification.survived : (typeof verification.arbSurvived === 'boolean' ? verification.arbSurvived : verificationRoi > 0));
   return {
     signalId: String(signalId ?? verification.signalId ?? ''), source, candidateId: signal.candidateId ?? null,
+    eventId: signal.eventId ?? signal.providerEventId ?? signal.bookmakerEventId ?? null,
+    outcomeKey: signal.outcomeKey ?? signal.bookmakerOutcomeKey ?? signal.bookmakerOutcomeId ?? null,
     bookmaker: canonicalBookmaker(signal.bookmaker), discipline: signal.discipline ?? null, phase: canonicalPhase(signal.phase),
     signalAt, sentAt, observedAt, signalOdds, actualOdds, absoluteOddsDelta: absoluteDelta,
     absoluteOddsDifference: absoluteDelta === null ? null : Math.abs(absoluteDelta), relativeOddsDeltaPct: relativeDeltaPct,
@@ -193,10 +238,115 @@ function normalizeRow({ signal = {}, verification = {}, signalId, source, attemp
     oddsDifferenceBucket: relativeDeltaPct === null ? 'UNKNOWN' : differenceBucket(Math.abs(relativeDeltaPct), direction),
     manualDelayMs: signalAt !== null && observedAt !== null ? Math.max(0, observedAt - signalAt) : null,
     manualOpenDelayFromSentMs: sentAt !== null && observedAt !== null ? Math.max(0, observedAt - sentAt) : finite(verification.manualDelayMs),
+    providerSourceTimestamp: quoteSourceTimestamp,
     signalQuoteAgeMs: quoteSourceTimestamp !== null && signalAt !== null && signalAt >= quoteSourceTimestamp ? signalAt - quoteSourceTimestamp : null,
     signalRawRoiPct: signalRawRoi, verificationRawRoiPct: verificationRoi,
     roiDecayPctPoints: finite(verification.roiDecayPct ?? verification.roiDecayPctPoints) ?? (signalRawRoi !== null && verificationRoi !== null ? verificationRoi - signalRawRoi : null),
     arbSurvived: survived, verificationStatus: verification.status ?? null
+  };
+}
+
+function quoteLinkKey(row) {
+  if (!row.eventId || !row.outcomeKey || row.bookmaker === 'UNKNOWN') return null;
+  return [String(row.eventId), row.bookmaker, String(row.outcomeKey).trim().toLowerCase()].join('|');
+}
+
+function nearManualLevel(odds, actualOdds) {
+  if (!Number.isFinite(odds) || !Number.isFinite(actualOdds) || actualOdds <= 0) return null;
+  const difference = Math.abs((odds / actualOdds - 1) * 100);
+  if (difference <= EPSILON * 100) return 'EXACT';
+  if (difference <= 1) return 'WITHIN_1_PCT';
+  if (difference <= 2) return 'WITHIN_2_PCT';
+  return null;
+}
+
+function nearestObservation(observations, targetAt) {
+  const candidates = observations.filter((observation) => Math.abs(observation.observedAt - targetAt) <= POST_SIGNAL_WINDOW_TOLERANCE_MS);
+  if (!candidates.length) return null;
+  return candidates.sort((left, right) => Math.abs(left.observedAt - targetAt) - Math.abs(right.observedAt - targetAt) || left.observedAt - right.observedAt)[0];
+}
+
+function postSignalEvolution(rows, quoteObservations = []) {
+  const byLink = new Map();
+  for (const quote of quoteObservations) {
+    const key = [quote.eventId, quote.bookmaker, quote.outcomeKey].join('|');
+    const list = byLink.get(key) ?? [];
+    list.push(quote); byLink.set(key, list);
+  }
+  for (const list of byLink.values()) list.sort((left, right) => left.observedAt - right.observedAt);
+  const records = rows.map((row) => {
+    const key = quoteLinkKey(row);
+    const post = key && Number.isFinite(row.signalAt) ? (byLink.get(key) ?? []).filter((quote) => quote.observedAt >= row.signalAt) : [];
+    const timeline = post.map((quote) => ({
+      observedAt: quote.observedAt, offsetMs: quote.observedAt - row.signalAt, odds: quote.odds,
+      providerSourceTimestamp: quote.providerSourceTimestamp, oddsChanged: quote.oddsChanged,
+      sourceTimestampChanged: quote.sourceTimestampChanged,
+      oddsChangedFromSignal: Math.abs(quote.odds - row.signalOdds) > EPSILON,
+      sourceTimestampChangedFromSignal: Number.isFinite(quote.providerSourceTimestamp) && Number.isFinite(row.providerSourceTimestamp) && quote.providerSourceTimestamp !== row.providerSourceTimestamp,
+      manualMatchLevel: nearManualLevel(quote.odds, row.actualOdds)
+    }));
+    const firstChanged = timeline.find((quote) => quote.oddsChangedFromSignal) ?? null;
+    const firstSourceTimestampChange = timeline.find((quote) => quote.sourceTimestampChangedFromSignal) ?? null;
+    const firstManualApproach = timeline.find((quote) => quote.manualMatchLevel !== null) ?? null;
+    const firstManualExact = timeline.find((quote) => quote.manualMatchLevel === 'EXACT') ?? null;
+    const windows = Object.fromEntries(POST_SIGNAL_WINDOWS_MS.map((offsetMs) => {
+      const quote = nearestObservation(post, row.signalAt + offsetMs);
+      return [offsetMs, quote ? { observedAt: quote.observedAt, offsetMs: quote.observedAt - row.signalAt, odds: quote.odds, providerSourceTimestamp: quote.providerSourceTimestamp, oddsChanged: Math.abs(quote.odds - row.signalOdds) > EPSILON, sourceTimestampChanged: Number.isFinite(quote.providerSourceTimestamp) && Number.isFinite(row.providerSourceTimestamp) && quote.providerSourceTimestamp !== row.providerSourceTimestamp } : null];
+    }));
+    let classification;
+    if (row.direction === 'SAME') classification = 'MANUAL_ODDS_ALREADY_MATCHED_SIGNAL';
+    else if (!post.length) classification = 'NO_POST_SIGNAL_HISTORY';
+    else if (firstManualApproach && Number.isFinite(row.observedAt) && firstManualApproach.observedAt <= row.observedAt) classification = 'PROVIDER_CAUGHT_UP_BEFORE_MANUAL_CHECK';
+    else if (firstManualApproach) classification = 'PROVIDER_CAUGHT_UP_AFTER_MANUAL_CHECK';
+    else classification = 'PROVIDER_REMAINED_DIFFERENT';
+    return {
+      signalId: row.signalId, candidateId: row.candidateId, eventId: row.eventId, outcomeKey: row.outcomeKey, bookmaker: row.bookmaker,
+      phase: row.phase, signalOdds: row.signalOdds, actualOdds: row.actualOdds, signalAt: row.signalAt,
+      signalQuoteAgeMs: row.signalQuoteAgeMs, manualObservedAt: row.observedAt, manualVerificationDelayMs: row.manualDelayMs,
+      exactLinkAvailable: key !== null, postSignalHistoryAvailable: post.length > 0, classification,
+      firstPostSignalObservationAt: timeline[0]?.observedAt ?? null,
+      firstChangedOddsAt: firstChanged?.observedAt ?? null, firstChangedOdds: firstChanged?.odds ?? null,
+      timeToFirstOddsChangeMs: firstChanged?.offsetMs ?? null,
+      firstSourceTimestampChangeAt: firstSourceTimestampChange?.observedAt ?? null,
+      timeToFirstSourceTimestampChangeMs: firstSourceTimestampChange?.offsetMs ?? null,
+      firstProviderApproachAt: firstManualApproach?.observedAt ?? null,
+      firstProviderApproachLevel: firstManualApproach?.manualMatchLevel ?? null,
+      timeFromSignalToProviderMatchMs: firstManualExact?.offsetMs ?? null,
+      providerReachedManualExactly: firstManualExact !== null,
+      providerApproachedManualWithin2Pct: firstManualApproach !== null,
+      windows, timeline
+    };
+  });
+  const byBookmaker = {};
+  for (const bookmaker of BOOKMAKERS) {
+    const selected = records.filter((record) => record.bookmaker === bookmaker);
+    const history = selected.filter((record) => record.postSignalHistoryAvailable);
+    const changedWithin = (offsetMs) => history.filter((record) => Number.isFinite(record.timeToFirstOddsChangeMs) && record.timeToFirstOddsChangeMs <= offsetMs).length;
+    const exact = selected.filter((record) => record.classification === 'MANUAL_ODDS_ALREADY_MATCHED_SIGNAL').length;
+    const before = selected.filter((record) => record.classification === 'PROVIDER_CAUGHT_UP_BEFORE_MANUAL_CHECK').length;
+    const after = selected.filter((record) => record.classification === 'PROVIDER_CAUGHT_UP_AFTER_MANUAL_CHECK').length;
+    const different = selected.filter((record) => record.classification === 'PROVIDER_REMAINED_DIFFERENT').length;
+    byBookmaker[bookmaker] = {
+      verifiedSignals: selected.length, exactLinkAvailable: selected.filter((record) => record.exactLinkAvailable).length,
+      postSignalHistoryAvailable: history.length, originalExactMatch: { count: exact, pct: percent(exact, selected.length) },
+      providerChangedWithin: Object.fromEntries([2_000, 5_000, 10_000, 30_000, 60_000].map((offsetMs) => {
+        const count = changedWithin(offsetMs); return [offsetMs, { count, pct: percent(count, history.length) }];
+      })),
+      providerMatchedManualExactly: { count: selected.filter((record) => record.providerReachedManualExactly).length, pct: percent(selected.filter((record) => record.providerReachedManualExactly).length, history.length) },
+      providerApproachedManualWithin2Pct: { count: selected.filter((record) => record.providerApproachedManualWithin2Pct).length, pct: percent(selected.filter((record) => record.providerApproachedManualWithin2Pct).length, history.length) },
+      providerCaughtUpBeforeManual: { count: before, pct: percent(before, selected.length) }, providerCaughtUpAfterManual: { count: after, pct: percent(after, selected.length) },
+      providerRemainedDifferent: { count: different, pct: percent(different, selected.length) }, noPostSignalHistory: selected.filter((record) => record.classification === 'NO_POST_SIGNAL_HISTORY').length,
+      medianTimeToFirstOddsChangeMs: percentile(history.map((record) => record.timeToFirstOddsChangeMs), 0.5), medianTimeToProviderManualConvergenceMs: percentile(history.map((record) => record.timeFromSignalToProviderMatchMs), 0.5)
+    };
+  }
+  const classifications = Object.fromEntries(['PROVIDER_CAUGHT_UP_BEFORE_MANUAL_CHECK', 'PROVIDER_CAUGHT_UP_AFTER_MANUAL_CHECK', 'PROVIDER_REMAINED_DIFFERENT', 'NO_POST_SIGNAL_HISTORY', 'MANUAL_ODDS_ALREADY_MATCHED_SIGNAL'].map((name) => [name, records.filter((record) => record.classification === name).length]));
+  const linkable = records.filter((record) => record.exactLinkAvailable).length;
+  return {
+    source: 'Persisted paper-soak recentWinnerQuoteObservations only; no provider or bookmaker requests.',
+    windowToleranceMs: POST_SIGNAL_WINDOW_TOLERANCE_MS, windowOffsetsMs: POST_SIGNAL_WINDOWS_MS,
+    coverage: { verifiedSignals: records.length, exactSignalLinks: linkable, postSignalHistoryAvailable: records.filter((record) => record.postSignalHistoryAvailable).length, noExactSignalLink: records.length - linkable },
+    legacyCoverage: linkable ? (records.some((record) => record.postSignalHistoryAvailable) ? 'AVAILABLE_FOR_EXACT_LINKED_SIGNALS' : 'NO_POST_SIGNAL_HISTORY_FOR_LINKED_SIGNALS') : 'INSUFFICIENT_EXACT_SIGNAL_LINKAGE',
+    classifications, byBookmaker, records
   };
 }
 
@@ -302,7 +452,7 @@ function combinedIssues(...sets) {
   return all;
 }
 
-export function buildVerificationReport({ calibrationState = {}, evidenceEvents = [], evidenceDiagnostics = [], session = null } = {}) {
+export function buildVerificationReport({ calibrationState = {}, evidenceEvents = [], evidenceDiagnostics = [], quoteObservations = [], quoteObservationDiagnostics = [], session = null } = {}) {
   const legacy = legacyRows(calibrationState);
   const v2 = v2Rows(evidenceEvents, legacy.signals);
   const v2SignalIds = new Set(v2.rows.map((row) => row.signalId));
@@ -318,12 +468,14 @@ export function buildVerificationReport({ calibrationState = {}, evidenceEvents 
   const outliers = flagOutliers(uniqueRows);
   const rows = outliers.rows;
   const valid = rows.filter((row) => Number.isFinite(row.signalOdds) && Number.isFinite(row.actualOdds));
+  const normalizedQuoteObservations = quoteObservations.map((observation) => normalizeQuoteObservation(observation)).filter(Boolean);
+  const evolution = postSignalEvolution(valid, normalizedQuoteObservations);
   const selectedSources = { v2Rows: v2.rows.length, legacyRows: legacy.rows.length, usedV2: uniqueRows.filter((row) => row.source === 'V2').length, usedLegacy: uniqueRows.filter((row) => row.source === 'LEGACY').length };
   return {
     reportVersion: 1, dataSource: { primary: selectedSources.usedV2 ? 'Evidence Journal V2 (preferred) with legacy snapshot enrichment where available' : 'CalibrationStore legacy snapshots: data/calibration/signals.json', ...selectedSources, sessionLinkage: session && v2.rows.length ? 'AVAILABLE_V2_ONLY' : 'UNAVAILABLE' },
     interpretation: 'Manual verification measures the combined observed result after provider timing, ArbPulse processing, Telegram preparation/delivery, and human reaction time. It does not directly measure API-Sport or bookmaker API latency.',
     totals: { totalSignals: Object.keys(legacy.signals).length, manualVerificationRecords: allRows.length, validManualVerifications: valid.length, excludedAmbiguousSignals: allRows.length - uniqueRows.length, automaticVerificationsIgnored: issues.ignoredAutomaticVerifications },
-    dataQuality: { ...issues, evidenceDiagnostics, sampleSize: sampleClass(valid.length), outlierRule: outliers.rule, outlierThresholdRawRoiPct: outliers.threshold, outliers: rows.filter((row) => row.outlier).map((row) => ({ signalId: row.signalId, signalRawRoiPct: row.signalRawRoiPct })) },
+    dataQuality: { ...issues, evidenceDiagnostics, quoteObservationDiagnostics, sampleSize: sampleClass(valid.length), outlierRule: outliers.rule, outlierThresholdRawRoiPct: outliers.threshold, outliers: rows.filter((row) => row.outlier).map((row) => ({ signalId: row.signalId, signalRawRoiPct: row.signalRawRoiPct })) },
     summary: metrics(valid), byBookmaker: grouped(valid, (row) => row.bookmaker, BOOKMAKERS), byPhase: grouped(valid, (row) => row.phase, PHASES), bookmakerByPhase: bookmakerPhase(valid),
     byManualDelay: bucketed(valid, (row) => delayBucket(row.manualDelayMs), ['0_TO_2_SEC', '2_TO_5_SEC', '5_TO_10_SEC', '10_TO_20_SEC', '20_TO_60_SEC', '60_PLUS_SEC', 'UNKNOWN']),
     bySignalQuoteAge: bucketed(valid, (row) => quoteAgeBucket(row.signalQuoteAgeMs), ['0_TO_2_SEC', '2_TO_5_SEC', '5_TO_15_SEC', '15_TO_30_SEC', '30_TO_60_SEC', '60_PLUS_SEC', 'UNKNOWN']),
@@ -333,15 +485,17 @@ export function buildVerificationReport({ calibrationState = {}, evidenceEvents 
     sourceAgeAssociation: { overall: spearman(valid), PARI: spearman(valid.filter((row) => row.bookmaker === 'PARI')), MelBet: spearman(valid.filter((row) => row.bookmaker === 'MelBet')), interpretation: 'Descriptive association only. Quote source age and manual verification delay are distinct fields and neither establishes provider or bookmaker latency.' },
     largeMismatchCases: valid.filter((row) => row.relativeOddsDifferencePct > 5).map((row) => ({ signalId: row.signalId, bookmaker: row.bookmaker, signalOdds: row.signalOdds, actualOdds: row.actualOdds, relativeOddsDifferencePct: row.relativeOddsDifferencePct, relativeOddsDeltaPct: row.relativeOddsDeltaPct, signalQuoteAgeMs: row.signalQuoteAgeMs, manualVerificationDelayMs: row.manualDelayMs })).sort((left, right) => right.relativeOddsDifferencePct - left.relativeOddsDifferencePct),
     exactMatchCases: valid.filter((row) => row.direction === 'SAME').map((row) => ({ signalId: row.signalId, bookmaker: row.bookmaker, signalOdds: row.signalOdds, actualOdds: row.actualOdds, signalQuoteAgeMs: row.signalQuoteAgeMs, manualVerificationDelayMs: row.manualDelayMs })).sort((left, right) => (left.signalQuoteAgeMs ?? Infinity) - (right.signalQuoteAgeMs ?? Infinity)),
+    postSignalQuoteEvolution: evolution,
     allSamples: metrics(valid), withoutFlaggedOutliers: metrics(valid.filter((row) => !row.outlier)), alertPipelineTiming: pipelineTiming(evidenceEvents), rows
   };
 }
 
-export function loadVerificationInputs({ calibrationFile = resolve('data/calibration/signals.json'), evidenceRoot = resolve('data/evidence'), session = null } = {}) {
+export function loadVerificationInputs({ calibrationFile = resolve('data/calibration/signals.json'), evidenceRoot = resolve('data/evidence'), soakRoot = resolve('data/paper-soak'), session = null } = {}) {
   let calibrationState = {};
   if (existsSync(calibrationFile)) { try { calibrationState = JSON.parse(readFileSync(calibrationFile, 'utf8')); } catch { calibrationState = {}; } }
   const evidence = readV2Events(evidenceRoot, session);
-  return { calibrationState, evidenceEvents: evidence.events, evidenceDiagnostics: evidence.diagnostics, session };
+  const quotes = readSoakQuoteObservations(soakRoot);
+  return { calibrationState, evidenceEvents: evidence.events, evidenceDiagnostics: evidence.diagnostics, quoteObservations: quotes.observations, quoteObservationDiagnostics: quotes.diagnostics, session };
 }
 
 const pretty = (value, digits = 2) => Number.isFinite(value) ? value.toFixed(digits) : 'N/A';
@@ -362,6 +516,8 @@ export function formatVerificationReport(report) {
     '', 'PARI SOURCE AGE <=5s VS >5s', line('PARI <=5s', report.sourceAgeComparison.PARI.sourceAgeAtMost5s), line('PARI >5s', report.sourceAgeComparison.PARI.sourceAgeOver5s),
     '', 'MELBET SOURCE AGE <=5s VS >5s', line('MelBet <=5s', report.sourceAgeComparison.MelBet.sourceAgeAtMost5s), line('MelBet >5s', report.sourceAgeComparison.MelBet.sourceAgeOver5s),
     '', 'SOURCE AGE ASSOCIATION', `overall: ${report.sourceAgeAssociation.overall.method}; n=${report.sourceAgeAssociation.overall.samples}; rho=${pretty(report.sourceAgeAssociation.overall.coefficient, 3)}`,
+    '', 'POST-SIGNAL QUOTE EVOLUTION', `source: ${report.postSignalQuoteEvolution.source}`, `LEGACY_QUOTE_EVOLUTION_COVERAGE: ${report.postSignalQuoteEvolution.legacyCoverage}`, `exact signal links: ${report.postSignalQuoteEvolution.coverage.exactSignalLinks}/${report.postSignalQuoteEvolution.coverage.verifiedSignals}`, `post-signal history: ${report.postSignalQuoteEvolution.coverage.postSignalHistoryAvailable}`, `window tolerance: ${report.postSignalQuoteEvolution.windowToleranceMs}ms`, ...['PARI', 'MelBet'].map((name) => { const metric = report.postSignalQuoteEvolution.byBookmaker[name]; return `${name}: history=${metric.postSignalHistoryAvailable}/${metric.verifiedSignals}; changed<=2s=${countPct(metric.providerChangedWithin[2000])}; changed<=5s=${countPct(metric.providerChangedWithin[5000])}; exact provider/manual=${countPct(metric.providerMatchedManualExactly)}; beforeManual=${countPct(metric.providerCaughtUpBeforeManual)}; remainedDifferent=${countPct(metric.providerRemainedDifferent)}; noHistory=${metric.noPostSignalHistory}`; }),
+    '', 'PARI LARGE MISMATCH POST-SIGNAL TIMELINES', ...report.postSignalQuoteEvolution.records.filter((row) => row.bookmaker === 'PARI' && row.signalId && report.largeMismatchCases.some((item) => item.signalId === row.signalId)).map((row) => `${row.signalId}: ${row.classification}; firstChange=${pretty(row.timeToFirstOddsChangeMs)}ms; providerExactManual=${row.providerReachedManualExactly ? 'YES' : 'NO'}; timeline=${row.timeline.length ? row.timeline.map((quote) => `+${quote.offsetMs}ms:${quote.odds}`).join(', ') : 'N/A'}`),
     '', 'LARGE MISMATCH CASES (>5%)', ...(report.largeMismatchCases.length ? report.largeMismatchCases.map((row) => `${row.bookmaker} ${row.signalId}: ${row.signalOdds} -> ${row.actualOdds}; ${pretty(row.relativeOddsDeltaPct)}%; sourceAge=${pretty(row.signalQuoteAgeMs)}ms; manualDelay=${pretty(row.manualVerificationDelayMs)}ms`) : ['none']),
     '', 'EXACT MATCH CASES', ...(report.exactMatchCases.length ? report.exactMatchCases.map((row) => `${row.bookmaker} ${row.signalId}: odds=${row.signalOdds}; sourceAge=${pretty(row.signalQuoteAgeMs)}ms; manualDelay=${pretty(row.manualVerificationDelayMs)}ms`) : ['none']),
     '', 'ROI SURVIVAL', `verification ROI eligible: ${report.summary.arbSurvived.eligible}`, `ROI > 0%: ${report.summary.arbSurvived.roiAbove0}`, `ROI >= 0.5%: ${report.summary.arbSurvived.roiAtLeast0_5}`, `ROI >= 1%: ${report.summary.arbSurvived.roiAtLeast1}`,

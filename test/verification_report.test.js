@@ -5,8 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { buildVerificationReport, loadVerificationInputs } from '../reports/verification_report.js';
 
-function signal(id, { bookmaker = 'PARI', phase = 'LIVE', odds = 2, rawRoiPct = 5, createdAt = 1_000, providerAt = 500 } = {}) {
-  return { signalId: id, candidateId: `candidate-${id}`, bookmaker, phase, discipline: 'CS2', bookmakerOdds: odds, rawRoiPct, signalCreatedAt: createdAt, telegramAttemptAt: createdAt, telegramSentAt: createdAt + 100, bookmakerProviderTimestamp: providerAt, verifications: [] };
+function signal(id, { bookmaker = 'PARI', phase = 'LIVE', odds = 2, rawRoiPct = 5, createdAt = 1_000, providerAt = 500, eventId = null, outcomeKey = null } = {}) {
+  return { signalId: id, candidateId: `candidate-${id}`, eventId, outcomeKey, bookmaker, phase, discipline: 'CS2', bookmakerOdds: odds, rawRoiPct, signalCreatedAt: createdAt, telegramAttemptAt: createdAt, telegramSentAt: createdAt + 100, bookmakerProviderTimestamp: providerAt, verifications: [] };
 }
 function verification(id, actualBookmakerOdds, { observedAt = 2_000, roi = 1, status = 'VERIFIED_OBSERVATION' } = {}) {
   return { signalId: id, observedAt, actualBookmakerOdds, status, signalRawRoiPct: 5, verificationRawRoiPct: roi, roiDecayPct: roi - 5, survived: roi > 0, manualDelayMs: observedAt - 1_000 };
@@ -115,4 +115,55 @@ test('source age bucket boundaries include old exact matches and do not manufact
   assert.equal(report.bySignalQuoteAge.UNKNOWN.samples, 1);
   assert.equal(report.exactMatchCases.some((row) => row.signalQuoteAgeMs === 60_001), true);
   assert.equal(report.rows.find((row) => row.signalId === 'age-unknown').signalQuoteAgeMs, null);
+});
+
+function quote(eventId, bookmaker, outcomeKey, odds, observedAt, sourceTimestamp = observedAt) {
+  return { eventId, bookmaker, outcomeKey, odds, localReceivedTimestamp: observedAt, providerSourceTimestamp: sourceTimestamp };
+}
+
+test('post-signal quote evolution classifies before, after, different, exact, and missing history using exact quote keys', () => {
+  const rows = [
+    [signal('before', { eventId: 'event-before', outcomeKey: 'w2', odds: 2, createdAt: 1_000, providerAt: 900 }), [verification('before', 1.8, { observedAt: 5_000 })]],
+    [signal('after', { bookmaker: 'MelBet', eventId: 'event-after', outcomeKey: 'w1', odds: 2, createdAt: 1_000, providerAt: 900 }), [verification('after', 1.8, { observedAt: 2_000 })]],
+    [signal('different', { eventId: 'event-different', outcomeKey: 'w2', odds: 2, createdAt: 1_000, providerAt: 900 }), [verification('different', 1.8, { observedAt: 5_000 })]],
+    [signal('exact', { bookmaker: 'MelBet', eventId: 'event-exact', outcomeKey: 'w1', odds: 2, createdAt: 1_000, providerAt: 900 }), [verification('exact', 2, { observedAt: 5_000 })]],
+    [signal('missing', { eventId: 'event-missing', outcomeKey: 'w2', odds: 2, createdAt: 1_000, providerAt: 900 }), [verification('missing', 1.8, { observedAt: 5_000 })]]
+  ];
+  const report = buildVerificationReport({ calibrationState: state(rows), quoteObservations: [
+    quote('event-before', 'PARI', 'w2', 1.8, 2_000, 1_900),
+    quote('event-after', 'MelBet', 'w1', 1.8, 3_000, 2_900),
+    quote('event-different', 'PARI', 'w2', 1.5, 2_000, 1_900),
+    quote('event-different', 'PARI', 'w2', 1.5, 3_000, 2_900),
+    quote('event-exact', 'MelBet', 'w1', 1.6, 2_000, 1_900)
+  ] });
+  const evolution = report.postSignalQuoteEvolution;
+  assert.equal(evolution.records.find((row) => row.signalId === 'before').classification, 'PROVIDER_CAUGHT_UP_BEFORE_MANUAL_CHECK');
+  assert.equal(evolution.records.find((row) => row.signalId === 'after').classification, 'PROVIDER_CAUGHT_UP_AFTER_MANUAL_CHECK');
+  assert.equal(evolution.records.find((row) => row.signalId === 'different').classification, 'PROVIDER_REMAINED_DIFFERENT');
+  assert.equal(evolution.records.find((row) => row.signalId === 'exact').classification, 'MANUAL_ODDS_ALREADY_MATCHED_SIGNAL');
+  assert.equal(evolution.records.find((row) => row.signalId === 'missing').classification, 'NO_POST_SIGNAL_HISTORY');
+  assert.equal(evolution.byBookmaker.PARI.providerChangedWithin[2000].count, 2);
+  assert.equal(evolution.byBookmaker.MelBet.postSignalHistoryAvailable, 2);
+});
+
+test('post-signal evolution separates repeated odds, changed odds, and source timestamp changes without heuristic linkage', () => {
+  const item = signal('timeline', { eventId: 'e', outcomeKey: 'w1', odds: 2, createdAt: 1_000, providerAt: 900 });
+  const report = buildVerificationReport({ calibrationState: state([[item, [verification('timeline', 1.7, { observedAt: 8_000 })]]]), quoteObservations: [
+    quote('e', 'PARI', 'w1', 2, 1_500, 900),
+    quote('e', 'PARI', 'w1', 2, 2_000, 1_900),
+    quote('e', 'PARI', 'w1', 1.7, 3_000, 2_900),
+    quote('wrong-event', 'PARI', 'w1', 1.7, 1_100, 1_000),
+    quote('e', 'PARI', 'w2', 1.7, 1_100, 1_000)
+  ] });
+  const record = report.postSignalQuoteEvolution.records[0];
+  assert.equal(record.timeline.length, 3);
+  assert.equal(record.timeline[0].oddsChangedFromSignal, false);
+  assert.equal(record.timeline[0].sourceTimestampChangedFromSignal, false);
+  assert.equal(record.timeline[1].sourceTimestampChangedFromSignal, true);
+  assert.equal(record.timeline[1].oddsChangedFromSignal, false);
+  assert.equal(record.timeline[2].oddsChangedFromSignal, true);
+  assert.equal(record.firstChangedOddsAt, 3_000);
+  assert.equal(record.timeToFirstOddsChangeMs, 2_000);
+  assert.equal(record.timeToFirstSourceTimestampChangeMs, 1_000);
+  assert.equal(record.windows[1000].odds, 2);
 });
