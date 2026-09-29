@@ -64,7 +64,8 @@ function quoteAgeBucket(ageMs) {
   if (ageMs <= 5_000) return '2_TO_5_SEC';
   if (ageMs <= 15_000) return '5_TO_15_SEC';
   if (ageMs <= 30_000) return '15_TO_30_SEC';
-  return '30_PLUS_SEC';
+  if (ageMs <= 60_000) return '30_TO_60_SEC';
+  return '60_PLUS_SEC';
 }
 
 function emptyDataQuality() {
@@ -243,6 +244,38 @@ function bucketed(rows, bucket, labels) {
   return result;
 }
 
+function sourceAgeSplit(rows) {
+  const withAge = rows.filter((row) => Number.isFinite(row.signalQuoteAgeMs));
+  const fresh = withAge.filter((row) => row.signalQuoteAgeMs <= 5_000);
+  const old = withAge.filter((row) => row.signalQuoteAgeMs > 5_000);
+  return { total: rows.length, withSourceAge: withAge.length, withoutSourceAge: rows.length - withAge.length, sourceAgeAtMost5s: metrics(fresh), sourceAgeOver5s: metrics(old) };
+}
+
+function averageRanks(values) {
+  const ranked = values.map((value, index) => ({ value, index })).sort((left, right) => left.value - right.value);
+  const result = Array(values.length);
+  let start = 0;
+  while (start < ranked.length) {
+    let end = start;
+    while (end + 1 < ranked.length && ranked[end + 1].value === ranked[start].value) end += 1;
+    const rank = (start + 1 + end + 1) / 2;
+    for (let index = start; index <= end; index += 1) result[ranked[index].index] = rank;
+    start = end + 1;
+  }
+  return result;
+}
+
+function spearman(rows) {
+  const pairs = rows.filter((row) => Number.isFinite(row.signalQuoteAgeMs) && Number.isFinite(row.relativeOddsDifferencePct));
+  if (pairs.length < 5) return { samples: pairs.length, sampleSize: sampleClass(pairs.length), coefficient: null, method: 'INSUFFICIENT_NUMERIC_OBSERVATIONS' };
+  const x = averageRanks(pairs.map((row) => row.signalQuoteAgeMs)); const y = averageRanks(pairs.map((row) => row.relativeOddsDifferencePct));
+  const mean = (values) => values.reduce((sum, value) => sum + value, 0) / values.length;
+  const meanX = mean(x); const meanY = mean(y);
+  const numerator = x.reduce((sum, value, index) => sum + (value - meanX) * (y[index] - meanY), 0);
+  const denominator = Math.sqrt(x.reduce((sum, value) => sum + (value - meanX) ** 2, 0) * y.reduce((sum, value) => sum + (value - meanY) ** 2, 0));
+  return { samples: pairs.length, sampleSize: sampleClass(pairs.length), coefficient: denominator ? numerator / denominator : null, method: denominator ? 'SPEARMAN_RANK_DESCRIPTIVE' : 'NO_RANK_VARIATION' };
+}
+
 function flagOutliers(rows) {
   const values = rows.map((row) => row.signalRawRoiPct).filter(Number.isFinite).sort((left, right) => left - right);
   if (values.length < 4) return { rule: 'RAW_ROI_IQR_REQUIRES_AT_LEAST_4_SAMPLES', threshold: null, rows: rows.map((row) => ({ ...row, outlier: false })) };
@@ -293,7 +326,13 @@ export function buildVerificationReport({ calibrationState = {}, evidenceEvents 
     dataQuality: { ...issues, evidenceDiagnostics, sampleSize: sampleClass(valid.length), outlierRule: outliers.rule, outlierThresholdRawRoiPct: outliers.threshold, outliers: rows.filter((row) => row.outlier).map((row) => ({ signalId: row.signalId, signalRawRoiPct: row.signalRawRoiPct })) },
     summary: metrics(valid), byBookmaker: grouped(valid, (row) => row.bookmaker, BOOKMAKERS), byPhase: grouped(valid, (row) => row.phase, PHASES), bookmakerByPhase: bookmakerPhase(valid),
     byManualDelay: bucketed(valid, (row) => delayBucket(row.manualDelayMs), ['0_TO_2_SEC', '2_TO_5_SEC', '5_TO_10_SEC', '10_TO_20_SEC', '20_TO_60_SEC', '60_PLUS_SEC', 'UNKNOWN']),
-    bySignalQuoteAge: bucketed(valid, (row) => quoteAgeBucket(row.signalQuoteAgeMs), ['0_TO_2_SEC', '2_TO_5_SEC', '5_TO_15_SEC', '15_TO_30_SEC', '30_PLUS_SEC', 'UNKNOWN']),
+    bySignalQuoteAge: bucketed(valid, (row) => quoteAgeBucket(row.signalQuoteAgeMs), ['0_TO_2_SEC', '2_TO_5_SEC', '5_TO_15_SEC', '15_TO_30_SEC', '30_TO_60_SEC', '60_PLUS_SEC', 'UNKNOWN']),
+    byBookmakerQuoteAge: Object.fromEntries(BOOKMAKERS.map((bookmaker) => [bookmaker, bucketed(valid.filter((row) => row.bookmaker === bookmaker), (row) => quoteAgeBucket(row.signalQuoteAgeMs), ['0_TO_2_SEC', '2_TO_5_SEC', '5_TO_15_SEC', '15_TO_30_SEC', '30_TO_60_SEC', '60_PLUS_SEC', 'UNKNOWN'])])),
+    sourceAgeCoverage: { validManualVerifications: valid.length, withSourceAge: valid.filter((row) => Number.isFinite(row.signalQuoteAgeMs)).length, withoutSourceAge: valid.filter((row) => !Number.isFinite(row.signalQuoteAgeMs)).length },
+    sourceAgeComparison: { overall: sourceAgeSplit(valid), PARI: sourceAgeSplit(valid.filter((row) => row.bookmaker === 'PARI')), MelBet: sourceAgeSplit(valid.filter((row) => row.bookmaker === 'MelBet')) },
+    sourceAgeAssociation: { overall: spearman(valid), PARI: spearman(valid.filter((row) => row.bookmaker === 'PARI')), MelBet: spearman(valid.filter((row) => row.bookmaker === 'MelBet')), interpretation: 'Descriptive association only. Quote source age and manual verification delay are distinct fields and neither establishes provider or bookmaker latency.' },
+    largeMismatchCases: valid.filter((row) => row.relativeOddsDifferencePct > 5).map((row) => ({ signalId: row.signalId, bookmaker: row.bookmaker, signalOdds: row.signalOdds, actualOdds: row.actualOdds, relativeOddsDifferencePct: row.relativeOddsDifferencePct, relativeOddsDeltaPct: row.relativeOddsDeltaPct, signalQuoteAgeMs: row.signalQuoteAgeMs, manualVerificationDelayMs: row.manualDelayMs })).sort((left, right) => right.relativeOddsDifferencePct - left.relativeOddsDifferencePct),
+    exactMatchCases: valid.filter((row) => row.direction === 'SAME').map((row) => ({ signalId: row.signalId, bookmaker: row.bookmaker, signalOdds: row.signalOdds, actualOdds: row.actualOdds, signalQuoteAgeMs: row.signalQuoteAgeMs, manualVerificationDelayMs: row.manualDelayMs })).sort((left, right) => (left.signalQuoteAgeMs ?? Infinity) - (right.signalQuoteAgeMs ?? Infinity)),
     allSamples: metrics(valid), withoutFlaggedOutliers: metrics(valid.filter((row) => !row.outlier)), alertPipelineTiming: pipelineTiming(evidenceEvents), rows
   };
 }
@@ -320,6 +359,11 @@ export function formatVerificationReport(report) {
     '', 'BOOKMAKER x PHASE', ...['PARI LIVE', 'PARI PREMATCH', 'MelBet LIVE', 'MelBet PREMATCH', 'BetBoom LIVE', 'BetBoom PREMATCH', 'Marathon LIVE', 'Marathon PREMATCH'].map((name) => line(name, report.bookmakerByPhase[name])),
     '', 'BY MANUAL DELAY', ...Object.entries(report.byManualDelay).map(([name, metric]) => line(name, metric)),
     '', 'BY SIGNAL QUOTE AGE', ...Object.entries(report.bySignalQuoteAge).map(([name, metric]) => line(name, metric)),
+    '', 'PARI SOURCE AGE <=5s VS >5s', line('PARI <=5s', report.sourceAgeComparison.PARI.sourceAgeAtMost5s), line('PARI >5s', report.sourceAgeComparison.PARI.sourceAgeOver5s),
+    '', 'MELBET SOURCE AGE <=5s VS >5s', line('MelBet <=5s', report.sourceAgeComparison.MelBet.sourceAgeAtMost5s), line('MelBet >5s', report.sourceAgeComparison.MelBet.sourceAgeOver5s),
+    '', 'SOURCE AGE ASSOCIATION', `overall: ${report.sourceAgeAssociation.overall.method}; n=${report.sourceAgeAssociation.overall.samples}; rho=${pretty(report.sourceAgeAssociation.overall.coefficient, 3)}`,
+    '', 'LARGE MISMATCH CASES (>5%)', ...(report.largeMismatchCases.length ? report.largeMismatchCases.map((row) => `${row.bookmaker} ${row.signalId}: ${row.signalOdds} -> ${row.actualOdds}; ${pretty(row.relativeOddsDeltaPct)}%; sourceAge=${pretty(row.signalQuoteAgeMs)}ms; manualDelay=${pretty(row.manualVerificationDelayMs)}ms`) : ['none']),
+    '', 'EXACT MATCH CASES', ...(report.exactMatchCases.length ? report.exactMatchCases.map((row) => `${row.bookmaker} ${row.signalId}: odds=${row.signalOdds}; sourceAge=${pretty(row.signalQuoteAgeMs)}ms; manualDelay=${pretty(row.manualVerificationDelayMs)}ms`) : ['none']),
     '', 'ROI SURVIVAL', `verification ROI eligible: ${report.summary.arbSurvived.eligible}`, `ROI > 0%: ${report.summary.arbSurvived.roiAbove0}`, `ROI >= 0.5%: ${report.summary.arbSurvived.roiAtLeast0_5}`, `ROI >= 1%: ${report.summary.arbSurvived.roiAtLeast1}`,
     '', 'ALERT PIPELINE TIMING', report.alertPipelineTiming.status,
     '', 'LIMITATIONS', report.interpretation

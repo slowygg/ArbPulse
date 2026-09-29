@@ -77,3 +77,42 @@ test('local input loader reads legacy and V2 files without network access', () =
   const loaded = loadVerificationInputs({ calibrationFile: calibration, evidenceRoot: evidence, session: 'run' });
   assert.equal(Object.keys(loaded.calibrationState.signals).length, 1); assert.equal(loaded.evidenceEvents.length, 1);
 });
+
+test('source age analysis preserves source age separately from manual delay and lists exact and large mismatches', () => {
+  const freshExact = signal('fresh-exact', { bookmaker: 'PARI', odds: 2, createdAt: 10_000, providerAt: 8_000 });
+  const oldMismatch = signal('old-mismatch', { bookmaker: 'PARI', odds: 2, createdAt: 10_000, providerAt: 4_000 });
+  const melFreshMismatch = signal('mel-fresh-mismatch', { bookmaker: 'MelBet', odds: 2, createdAt: 10_000, providerAt: 9_500 });
+  const melUnknown = signal('mel-unknown', { bookmaker: 'MelBet', odds: 2, createdAt: 10_000, providerAt: null });
+  const report = buildVerificationReport({ calibrationState: state([
+    [freshExact, [verification('fresh-exact', 2, { observedAt: 70_000 })]],
+    [oldMismatch, [verification('old-mismatch', 1.8, { observedAt: 11_000 })]],
+    [melFreshMismatch, [verification('mel-fresh-mismatch', 1.7, { observedAt: 12_000 })]],
+    [melUnknown, [verification('mel-unknown', 2, { observedAt: 13_000 })]]
+  ]) });
+  assert.equal(report.bySignalQuoteAge['0_TO_2_SEC'].samples, 2);
+  assert.equal(report.bySignalQuoteAge['5_TO_15_SEC'].samples, 1);
+  assert.equal(report.bySignalQuoteAge.UNKNOWN.samples, 1);
+  assert.equal(report.sourceAgeComparison.PARI.sourceAgeAtMost5s.samples, 1);
+  assert.equal(report.sourceAgeComparison.PARI.sourceAgeOver5s.samples, 1);
+  assert.equal(report.sourceAgeComparison.MelBet.withoutSourceAge, 1);
+  assert.equal(report.largeMismatchCases.length, 2);
+  assert.equal(report.exactMatchCases.length, 2);
+  assert.equal(report.exactMatchCases[0].signalId, 'fresh-exact');
+  assert.equal(report.rows.find((row) => row.signalId === 'fresh-exact').signalQuoteAgeMs, 2_000);
+  assert.equal(report.rows.find((row) => row.signalId === 'fresh-exact').manualDelayMs, 60_000);
+});
+
+test('source age bucket boundaries include old exact matches and do not manufacture unknown source ages', () => {
+  const ages = [[2_000, '0_TO_2_SEC'], [5_000, '2_TO_5_SEC'], [15_000, '5_TO_15_SEC'], [30_000, '15_TO_30_SEC'], [60_000, '30_TO_60_SEC'], [60_001, '60_PLUS_SEC']];
+  const entries = ages.map(([age], index) => {
+    const item = signal(`age-${index}`, { bookmaker: index % 2 ? 'MelBet' : 'PARI', odds: 2, createdAt: 100_000, providerAt: 100_000 - age });
+    return [item, [verification(item.signalId, 2, { observedAt: 101_000 + index })]];
+  });
+  const unknown = signal('age-unknown', { bookmaker: 'MelBet', odds: 2, createdAt: 100_000, providerAt: null });
+  entries.push([unknown, [verification('age-unknown', 1.8, { observedAt: 102_000 })]]);
+  const report = buildVerificationReport({ calibrationState: state(entries) });
+  for (const [, label] of ages) assert.equal(report.bySignalQuoteAge[label].samples, 1);
+  assert.equal(report.bySignalQuoteAge.UNKNOWN.samples, 1);
+  assert.equal(report.exactMatchCases.some((row) => row.signalQuoteAgeMs === 60_001), true);
+  assert.equal(report.rows.find((row) => row.signalId === 'age-unknown').signalQuoteAgeMs, null);
+});
