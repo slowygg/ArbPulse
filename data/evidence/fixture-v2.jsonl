@@ -1,0 +1,10 @@
+{"schemaVersion":2,"eventId":"fixture:1","seq":1,"sessionId":"fixture","eventType":"SESSION_STARTED","recordedAt":1700000000000,"source":"fixture","payload":{}}
+{"schemaVersion":2,"eventId":"fixture:2","seq":2,"sessionId":"fixture","eventType":"BOOKMAKER_QUOTE_VERSION","recordedAt":1700000001000,"source":"fixture","payload":{"bookmaker":"PARI","odds":1.5}}
+{"schemaVersion":2,"eventId":"fixture:3","seq":3,"sessionId":"fixture","eventType":"POLYMARKET_BOOK_VERSION","recordedAt":1700000001000,"source":"fixture","payload":{"bestAsk":0.4}}
+{"schemaVersion":2,"eventId":"fixture:4","seq":4,"sessionId":"fixture","eventType":"EVENT_MATCH_CREATED","recordedAt":1700000001100,"source":"fixture","payload":{"eventId":"e1"}}
+{"schemaVersion":2,"eventId":"fixture:5","seq":5,"sessionId":"fixture","eventType":"RAW_ARB_ENTERED","recordedAt":1700000001200,"source":"fixture","payload":{"rawRoiPct":5}}
+{"schemaVersion":2,"eventId":"fixture:6","seq":6,"sessionId":"fixture","eventType":"CANDIDATE_CREATED","recordedAt":1700000001200,"source":"fixture","payload":{"candidateId":"c1"}}
+{"schemaVersion":2,"eventId":"fixture:7","seq":7,"sessionId":"fixture","eventType":"TELEGRAM_ALERT_SENT","recordedAt":1700000001300,"source":"fixture","payload":{"candidateId":"c1"}}
+{"schemaVersion":2,"eventId":"fixture:8","seq":8,"sessionId":"fixture","eventType":"MANUAL_VERIFY_RESULT","recordedAt":1700000002000,"source":"fixture","payload":{"candidateId":"c1","actualOdds":1.45}}
+{"schemaVersion":2,"eventId":"fixture:9","seq":9,"sessionId":"fixture","eventType":"CANDIDATE_DISAPPEARED","recordedAt":1700000003000,"source":"fixture","payload":{"candidateId":"c1"}}
+{"schemaVersion":2,"eventId":"fixture:10","seq":10,"sessionId":"fixture","eventType":"SESSION_STOPPED","recordedAt":1700000004000,"source":"fixture","payload":{}}

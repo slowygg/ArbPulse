@@ -1,0 +1,1 @@
+import { validateJournal } from '../evidence/validator.js'; const file=process.argv.find((x)=>x.startsWith('--file='))?.slice(7);if(!file)throw new Error('--file is required');console.log(JSON.stringify(await validateJournal(file),null,2));

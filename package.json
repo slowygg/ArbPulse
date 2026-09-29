@@ -31,6 +31,7 @@
     "paper:replay": "node scripts/paper-replay.mjs",
     "paper:replay:compare": "node scripts/paper-replay-compare.mjs",
     "paper:replay:delays": "node scripts/paper-replay-delays.mjs",
+    "evidence:validate": "node scripts/evidence-validate.mjs",
     "test": "node --test"
   },
   "engines": {
