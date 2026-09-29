@@ -86,6 +86,13 @@ const polymarketTrader = new PolymarketTrader({
 });
 const calibrationStore = new CalibrationStore();
 const bookmakerObserver = new BookmakerObserver({ store: calibrationStore, getLocalPolymarketBook: (tokenId) => polymarketConnector.getCachedOrderBook?.(tokenId) });
+const signalEvidenceFields = (signal) => ({
+  signalId: signal?.signalId ?? null, candidateId: signal?.candidateId ?? null, eventId: signal?.eventId ?? null,
+  bookmaker: signal?.bookmaker ?? null, outcomeKey: signal?.outcomeKey ?? null, signalBookmakerOdds: signal?.bookmakerOdds ?? null,
+  bookmakerQuoteEventId: signal?.bookmakerQuoteEventId ?? null, telegramAlertAttemptEventId: signal?.telegramAlertAttemptEventId ?? null,
+  telegramAlertSentEventId: signal?.telegramAlertSentEventId ?? null, phase: signal?.phase ?? 'UNKNOWN', discipline: signal?.discipline ?? null,
+  providerSourceTimestamp: signal?.bookmakerProviderTimestamp ?? null, localObservedTimestamp: signal?.bookmakerReceivedAt ?? null
+});
 const notifier = new TelegramNotifier({
   token: settings.telegramBotToken,
   chatId: settings.telegramChatId,
@@ -102,14 +109,22 @@ const notifier = new TelegramNotifier({
   alertPhases: settings.alertPhases,
   onAlertEvent: ({ event, item, at, signalId, alertType, timing, error }) => {
     if (event === 'attempt') {
-      const signal = item.status !== 'EXECUTABLE' ? calibrationStore.recordSignal(item, { signalCreatedAt: at, telegramAttemptAt: at }) : null;
+      const reference = item.status !== 'EXECUTABLE' ? evidenceJournal.captureSignalReference(item, at) : null;
+      const signal = item.status !== 'EXECUTABLE' ? calibrationStore.recordSignal({ ...item, ...reference }, { signalCreatedAt: at, telegramAttemptAt: at }) : null;
       if (signal) void bookmakerObserver.enqueue(signal);
-      evidenceJournal.observeTelegram('attempt', { signalId: signal?.signalId ?? null, candidateId: item.id ?? null, candidateDetectedAt: item.firstSeenAt ?? item.createdAt ?? null, bookmaker: item.bookmaker?.name ?? null, alertType, at, phase: item.phase ?? null, status: item.status ?? null, rawArbRoiPct: item.rawArbRoiPct ?? null });
+      const evidence = evidenceJournal.observeTelegram('attempt', { ...signalEvidenceFields(signal), candidateId: signal?.candidateId ?? item.id ?? null, candidateDetectedAt: item.firstSeenAt ?? item.createdAt ?? null, alertType, at, status: item.status ?? null, rawArbRoiPct: item.rawArbRoiPct ?? null });
+      if (signal && evidence?.eventId) calibrationStore.markTelegramEvidence(signal.signalId, { attemptEventId: evidence.eventId });
       return signal?.signalId ?? null;
     }
-    if (event === 'sent' && signalId) calibrationStore.markTelegramSent(signalId, at);
-    if (event === 'delivery' || event === 'failed') evidenceJournal.observeTelegram(event, { signalId: signalId ?? item?.calibrationSignalId ?? null, candidateId: item?.id ?? null, alertType, at, phase: item?.phase ?? null, timing: timing ?? null, error: error ? String(error).slice(0, 300) : null });
-    if (event === 'manual-requested') evidenceJournal.observeManual('MANUAL_VERIFY_REQUESTED', { signalId, candidateId: item?.id ?? null, at, phase: item?.phase ?? null });
+    const resolvedSignalId = signalId ?? item?.calibrationSignalId ?? null;
+    const signal = resolvedSignalId ? calibrationStore.get(resolvedSignalId) : null;
+    if (event === 'sent' && signalId) {
+      calibrationStore.markTelegramSent(signalId, at);
+      const evidence = evidenceJournal.observeTelegram('sent', { ...signalEvidenceFields(calibrationStore.get(signalId)), alertType, at, timing: timing ?? null });
+      if (evidence?.eventId) calibrationStore.markTelegramEvidence(signalId, { sentEventId: evidence.eventId });
+    }
+    if (event === 'delivery' || event === 'failed') evidenceJournal.observeTelegram(event, { ...signalEvidenceFields(signal), signalId: resolvedSignalId, candidateId: signal?.candidateId ?? item?.id ?? null, alertType, at, timing: timing ?? null, error: error ? String(error).slice(0, 300) : null });
+    if (event === 'manual-requested') evidenceJournal.observeManual('MANUAL_VERIFY_REQUESTED', { ...signalEvidenceFields(signal), signalId: resolvedSignalId, candidateId: signal?.candidateId ?? item?.id ?? null, manualObservedAt: at });
     return null;
   },
   onCalibrationVerify: ({ signalId, manualObservedAt, actualBookmakerOdds }) => {
@@ -117,7 +132,7 @@ const notifier = new TelegramNotifier({
     if (!signal) return { error: 'NOT_FOUND' };
     const book = signal.polymarketTokenId && typeof polymarketConnector.getCachedOrderBook === 'function' ? polymarketConnector.getCachedOrderBook(signal.polymarketTokenId) : null;
     const result = calibrationStore.verify(signalId, { observedAt: manualObservedAt, actualBookmakerOdds, polymarketBook: book });
-    evidenceJournal.observeManual('MANUAL_VERIFY_RESULT', { signalId, manualObservedAt, actualBookmakerOdds, phase: signal.phase ?? 'UNKNOWN', polymarketVerification: book ? 'LOCAL_CACHE' : 'UNAVAILABLE', result });
+    evidenceJournal.observeManual('MANUAL_VERIFY_RESULT', { ...signalEvidenceFields(signal), signalId, manualObservedAt, actualBookmakerOdds, polymarketVerification: book ? 'LOCAL_CACHE' : 'UNAVAILABLE', result });
     return result;
   },
   runtimePort: settings.port,
@@ -342,9 +357,9 @@ async function handleApi(request, response, url) {
     if (!signal) return json(response, 404, { error: 'NOT_FOUND' });
     const book = signal.polymarketTokenId && typeof polymarketConnector.getCachedOrderBook === 'function' ? polymarketConnector.getCachedOrderBook(signal.polymarketTokenId) : null;
     const observedAt = Number(payload.observedAt) || Date.now();
-    evidenceJournal.observeManual('MANUAL_VERIFY_REQUESTED', { signalId: signal.signalId, manualObservedAt: observedAt, channel: 'web', phase: signal.phase ?? 'UNKNOWN' });
+    evidenceJournal.observeManual('MANUAL_VERIFY_REQUESTED', { ...signalEvidenceFields(signal), signalId: signal.signalId, manualObservedAt: observedAt, channel: 'web' });
     const result = calibrationStore.verify(signal.signalId, { observedAt, actualBookmakerOdds: payload.actualBookmakerOdds, note: payload.note, polymarketBook: book });
-    evidenceJournal.observeManual('MANUAL_VERIFY_RESULT', { signalId: signal.signalId, manualObservedAt: observedAt, channel: 'web', phase: signal.phase ?? 'UNKNOWN', polymarketVerification: book ? 'LOCAL_CACHE' : 'UNAVAILABLE', result });
+    evidenceJournal.observeManual('MANUAL_VERIFY_RESULT', { ...signalEvidenceFields(signal), signalId: signal.signalId, manualObservedAt: observedAt, channel: 'web', polymarketVerification: book ? 'LOCAL_CACHE' : 'UNAVAILABLE', result });
     return json(response, 200, result);
   }
   if (request.method === 'GET' && pathname === '/api/events') {

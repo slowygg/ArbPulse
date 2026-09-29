@@ -187,6 +187,8 @@ export class OpportunityDetector {
         drafts.push({
           matchKey: `${quote.bookmakerSlug ?? quote.bookmakerName ?? this.bookmakerConnector.name}|${quote.id}|${orderbook.id}|${normalizeMarketType(quote.market)}`,
           eventId: quote.id,
+          providerEventId: quote.providerEventId ?? null,
+          bookmakerOutcomeKey: quote.outcomeId ?? quote.providerOutcomeKey ?? null,
           marketId: orderbook.id,
           sport: quote.sport,
           sportId: quote.sportId ?? null,

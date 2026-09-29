@@ -176,9 +176,10 @@ function readSoakQuoteObservations(root) {
 }
 
 function v2Rows(events, legacySignals) {
-  const attempts = new Map(); const sends = new Map(); const manual = new Map(); const issues = emptyDataQuality();
+  const attempts = new Map(); const sends = new Map(); const manual = new Map(); const quotes = new Map(); const issues = emptyDataQuality();
   for (const event of events) {
     const signalId = event?.payload?.signalId;
+    if (event.eventType === 'BOOKMAKER_QUOTE_VERSION') quotes.set(event.eventId, event);
     if (!signalId) continue;
     if (event.eventType === 'TELEGRAM_ALERT_ATTEMPT') attempts.set(signalId, event);
     if (event.eventType === 'TELEGRAM_ALERT_SENT') sends.set(signalId, event);
@@ -192,6 +193,7 @@ function v2Rows(events, legacySignals) {
     if (results.length > 1) issues.multipleVerificationResults.push({ signalId, count: results.length, source: 'V2' });
     const snapshot = legacySignals[signalId] ?? null;
     const attempt = attempts.get(signalId); const sent = sends.get(signalId);
+    const quote = attempt?.payload?.bookmakerQuoteEventId ? quotes.get(attempt.payload.bookmakerQuoteEventId) ?? null : null;
     if (!snapshot && !attempt) issues.missingSignalSnapshots.push({ signalId, source: 'V2' });
     for (const event of results) {
       const payload = event.payload ?? {}; const result = payload.result ?? {};
@@ -201,17 +203,23 @@ function v2Rows(events, legacySignals) {
         roiDecayPct: finite(result.roiDecayPct ?? result.roiDecayPctPoints), survived: typeof result.survived === 'boolean' ? result.survived : (typeof result.arbSurvived === 'boolean' ? result.arbSurvived : null),
         manualDelayMs: finite(result.manualDelayMs)
       };
-      const signal = snapshot ?? {
-        signalId, signalCreatedAt: finite(attempt?.recordedAt ?? payload.at), telegramAttemptAt: finite(attempt?.recordedAt), telegramSentAt: finite(sent?.recordedAt),
-        bookmaker: attempt?.payload?.bookmaker ?? null, phase: payload.phase ?? attempt?.payload?.phase ?? null, discipline: attempt?.payload?.discipline ?? null,
-        rawRoiPct: finite(attempt?.payload?.rawArbRoiPct), bookmakerOdds: finite(result.signalBookmakerOdds), bookmakerProviderTimestamp: null
+      const signal = {
+        ...(snapshot ?? {}), signalId, signalCreatedAt: finite(snapshot?.signalCreatedAt ?? attempt?.recordedAt ?? payload.at), telegramAttemptAt: finite(snapshot?.telegramAttemptAt ?? attempt?.recordedAt), telegramSentAt: finite(snapshot?.telegramSentAt ?? sent?.recordedAt),
+        candidateId: snapshot?.candidateId ?? attempt?.payload?.candidateId ?? payload.candidateId ?? null,
+        eventId: snapshot?.eventId ?? attempt?.payload?.eventId ?? quote?.payload?.eventId ?? null,
+        outcomeKey: snapshot?.outcomeKey ?? attempt?.payload?.outcomeKey ?? quote?.payload?.outcomeKey ?? null,
+        bookmakerQuoteEventId: snapshot?.bookmakerQuoteEventId ?? attempt?.payload?.bookmakerQuoteEventId ?? null,
+        bookmaker: snapshot?.bookmaker ?? attempt?.payload?.bookmaker ?? quote?.payload?.bookmaker ?? null, phase: snapshot?.phase ?? payload.phase ?? attempt?.payload?.phase ?? null, discipline: snapshot?.discipline ?? attempt?.payload?.discipline ?? null,
+        rawRoiPct: finite(snapshot?.rawRoiPct ?? attempt?.payload?.rawArbRoiPct), bookmakerOdds: finite(snapshot?.bookmakerOdds ?? attempt?.payload?.signalBookmakerOdds ?? result.signalBookmakerOdds ?? quote?.payload?.odds),
+        bookmakerProviderTimestamp: finite(snapshot?.bookmakerProviderTimestamp ?? attempt?.payload?.providerSourceTimestamp ?? quote?.payload?.providerSourceTimestamp ?? quote?.payload?.sourceTimestamp),
+        bookmakerReceivedAt: finite(snapshot?.bookmakerReceivedAt ?? attempt?.payload?.localObservedTimestamp ?? quote?.payload?.localObservedTimestamp ?? quote?.payload?.receivedTimestamp)
       };
       const row = normalizeRow({ signal, verification, signalId, source: 'V2', attempt, sent });
       if (!Number.isFinite(row.signalOdds) || !Number.isFinite(row.actualOdds)) issues.v2Incomplete.push({ signalId, reason: 'MISSING_ODDS' });
       rows.push(row);
     }
   }
-  return { rows, issues, pipelineEvents: { attempts, sends } };
+  return { rows, issues, pipelineEvents: { attempts, sends, quotes } };
 }
 
 function normalizeRow({ signal = {}, verification = {}, signalId, source, attempt = null, sent = null }) {
@@ -468,7 +476,8 @@ export function buildVerificationReport({ calibrationState = {}, evidenceEvents 
   const outliers = flagOutliers(uniqueRows);
   const rows = outliers.rows;
   const valid = rows.filter((row) => Number.isFinite(row.signalOdds) && Number.isFinite(row.actualOdds));
-  const normalizedQuoteObservations = quoteObservations.map((observation) => normalizeQuoteObservation(observation)).filter(Boolean);
+  const journalQuoteObservations = evidenceEvents.filter((event) => event.eventType === 'BOOKMAKER_QUOTE_VERSION').map((event) => normalizeQuoteObservation({ ...(event.payload ?? {}), observedAt: event.recordedAt }, event._file ?? null)).filter(Boolean);
+  const normalizedQuoteObservations = [...quoteObservations, ...journalQuoteObservations].map((observation) => normalizeQuoteObservation(observation)).filter(Boolean);
   const evolution = postSignalEvolution(valid, normalizedQuoteObservations);
   const selectedSources = { v2Rows: v2.rows.length, legacyRows: legacy.rows.length, usedV2: uniqueRows.filter((row) => row.source === 'V2').length, usedLegacy: uniqueRows.filter((row) => row.source === 'LEGACY').length };
   return {

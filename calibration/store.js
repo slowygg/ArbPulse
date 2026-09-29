@@ -25,6 +25,8 @@ export class CalibrationStore {
     const signalId = `SIG-${createHash('sha256').update(base).digest('hex').slice(0, 16)}`;
     const snapshot = {
       signalId, verifyId, candidateId, signalCreatedAt, telegramAttemptAt, telegramSentAt: null,
+      eventId: safe(item.providerEventId ?? item.eventId), outcomeKey: safe(item.bookmakerOutcomeKey ?? item.bookmaker?.outcomeKey ?? item.bookmaker?.outcomeId),
+      bookmakerQuoteEventId: safe(item.bookmakerQuoteEventId), telegramAlertAttemptEventId: null, telegramAlertSentEventId: null,
       bookmaker: safe(item.bookmaker?.name), discipline: safe(item.discipline ?? item.sport), phase: safe(item.phase),
       homeTeam: safe(item.homeTeam), awayTeam: safe(item.awayTeam), marketType: safe(item.marketType),
       bookmakerSelection: safe(item.bookmaker?.outcome), bookmakerOdds: finite(item.bookmaker?.odds),
@@ -40,6 +42,12 @@ export class CalibrationStore {
     this.state.signals[signalId] = snapshot; this.persist(); return snapshot;
   }
   markTelegramSent(signalId, at = this.now()) { const s = this.state.signals[signalId]; if (!s) return; s.telegramSentAt = at; this.persist(); }
+  markTelegramEvidence(signalId, { attemptEventId = undefined, sentEventId = undefined } = {}) {
+    const s = this.state.signals[signalId]; if (!s) return;
+    if (attemptEventId !== undefined) s.telegramAlertAttemptEventId = safe(attemptEventId);
+    if (sentEventId !== undefined) s.telegramAlertSentEventId = safe(sentEventId);
+    this.persist();
+  }
   recordAutomaticVerification(signalId, data = {}) { const s = this.get(signalId); if (!s) return { error: 'NOT_FOUND' }; const actual = finite(data.actualBookmakerOdds); const pm = data.polymarketBook; const pmPrice = finite(pm?.bestAsk ?? pm?.vwap); const pmAge = pm?.timestamp ? Math.max(0, (data.oddsObservedAt ?? this.now()) - Number(pm.timestamp)) : null; const result = { signalId, verificationType: 'AUTOMATIC_BOOKMAKER', observedAt: data.oddsObservedAt ?? null, status: data.status ?? 'UNAVAILABLE', reason: safe(data.reason), timing: data.timing ?? null, actualBookmakerOdds: actual, verificationPmBestAsk: pmPrice, verificationPmBookAge: pmAge, verificationPmLiquidity: finite(pm?.availableLiquidityUsdc) }; Object.assign(result, actual ? rawChange(s.bookmakerOdds, actual) : {}); if (actual && pmPrice && pmAge != null && pmAge <= MAX_AGE_MS) { result.verificationRawRoiPct = rawRoi(actual, pmPrice); result.roiDecayPctPoints = s.rawRoiPct != null ? result.verificationRawRoiPct - s.rawRoiPct : null; result.arbSurvived = result.verificationRawRoiPct > 0; } else if (result.status === 'VERIFIED_OBSERVATION') result.status = 'POLYMARKET_VERIFICATION_UNAVAILABLE'; s.verifications.push(result); this.state.verifications.push(result); this.persist(); return result; }
   get(signalId) { return this.state.signals[signalId] ?? null; }
   listUnresolved({ limit = 30, now = this.now(), maxAgeMs = 24 * 60 * 60 * 1000 } = {}) { return Object.values(this.state.signals).filter((s) => !s.verifications?.length && now - Number(s.signalCreatedAt) <= maxAgeMs).sort((a, b) => b.signalCreatedAt - a.signalCreatedAt).slice(0, limit); }

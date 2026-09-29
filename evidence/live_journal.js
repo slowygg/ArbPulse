@@ -19,6 +19,11 @@ function sourceAge(timestamp, now) {
   return value !== null && value > 0 && value <= now ? now - value : null;
 }
 
+function quoteKey(eventId, bookmakerSlug, outcomeKey) {
+  if (!eventId || !bookmakerSlug || !outcomeKey) return null;
+  return `${eventId}|${String(bookmakerSlug).toLowerCase()}|${String(outcomeKey).toLowerCase()}`;
+}
+
 function opportunitySnapshot(candidate, now, depthLevels) {
   const bookmakerTimestamp = finite(candidate?.sourceTimestamps?.bookmaker ?? candidate?.bookmakerTimestamp);
   const polymarketTimestamp = finite(candidate?.sourceTimestamps?.polymarket ?? candidate?.polymarketTimestamp);
@@ -27,7 +32,7 @@ function opportunitySnapshot(candidate, now, depthLevels) {
   const freshBoth = bookmakerAgeMs !== null && polymarketAgeMs !== null && bookmakerAgeMs <= 15_000 && polymarketAgeMs <= 15_000;
   const asks = safeArray(candidate?.polymarket?.asks, depthLevels).map((ask) => ({ price: finite(ask?.price), size: finite(ask?.size) }));
   return {
-    candidateId: candidateKey(candidate), eventId: candidate?.eventId ?? null, marketId: candidate?.marketId ?? null,
+    candidateId: candidateKey(candidate), eventId: candidate?.providerEventId ?? candidate?.eventId ?? null, candidateEventId: candidate?.eventId ?? null, marketId: candidate?.marketId ?? null,
     sport: candidate?.sport ?? null, discipline: candidate?.discipline ?? null, phase: phaseOf(candidate),
     teams: { home: candidate?.homeTeam ?? null, away: candidate?.awayTeam ?? null },
     marketType: candidate?.marketType ?? null, status: candidate?.status ?? null, lifecycleStatus: candidate?.lifecycleStatus ?? null,
@@ -36,7 +41,7 @@ function opportunitySnapshot(candidate, now, depthLevels) {
     orientationEvidence: candidate?.bookmaker?.orientationEvidence ?? candidate?.orientationEvidence ?? 'NONE',
     bookmaker: {
       name: candidate?.bookmaker?.name ?? null, slug: candidate?.bookmaker?.slug ?? null,
-      outcome: candidate?.bookmaker?.outcome ?? null, odds: finite(candidate?.bookmaker?.odds),
+      outcome: candidate?.bookmaker?.outcome ?? null, outcomeKey: candidate?.bookmakerOutcomeKey ?? candidate?.bookmaker?.outcomeKey ?? candidate?.bookmaker?.outcomeId ?? null, odds: finite(candidate?.bookmaker?.odds),
       sourceTimestamp: bookmakerTimestamp, observedAt: finite(candidate?.observedTimestamps?.bookmaker), ageMs: bookmakerAgeMs
     },
     polymarket: {
@@ -68,24 +73,55 @@ export class LiveEvidenceJournal {
     this.started = false;
     this.closed = false;
     this.lastByKey = new Map();
+    this.quoteEventIds = new Map();
     this.candidates = new Map();
     this.failures = 0;
     this.lastFailure = null;
   }
 
-  record(eventType, payload, { source = 'runtime', key = null, recordedAt = this.now() } = {}) {
+  recordEvent(eventType, payload, { source = 'runtime', key = null, recordedAt = this.now() } = {}) {
     if (!this.enabled || this.closed) return false;
     try {
       const signature = compact(payload);
       if (key && this.lastByKey.get(key) === signature) return false;
-      const written = this.writer.append({ eventType, sessionId: this.sessionId, recordedAt, source, payload });
-      if (written && key) this.lastByKey.set(key, signature);
-      return written;
+      const event = this.writer.append({ eventType, sessionId: this.sessionId, recordedAt, source, payload });
+      if (event && key) this.lastByKey.set(key, signature);
+      return event || false;
     } catch (error) {
       this.failures += 1;
       this.lastFailure = String(error?.message ?? error).slice(0, 300);
       return false;
     }
+  }
+
+  record(eventType, payload, options = {}) { return Boolean(this.recordEvent(eventType, payload, options)); }
+
+  ensureBookmakerQuoteEvent(snapshot, now = this.now()) {
+    const key = quoteKey(snapshot.eventId, snapshot.bookmaker?.slug ?? snapshot.bookmaker?.name, snapshot.bookmaker?.outcomeKey);
+    if (!key) return null;
+    const existing = this.quoteEventIds.get(key);
+    if (existing) return existing;
+    const observedAt = finite(snapshot.bookmaker?.observedAt) ?? now;
+    const event = this.recordEvent('BOOKMAKER_QUOTE_VERSION', {
+      provider: 'opportunity-detector', eventId: snapshot.eventId, bookmaker: snapshot.bookmaker?.name ?? null,
+      bookmakerSlug: snapshot.bookmaker?.slug ?? null, selection: snapshot.bookmaker?.outcome ?? null,
+      outcomeKey: snapshot.bookmaker?.outcomeKey ?? null, market: snapshot.marketType ?? null, odds: snapshot.bookmaker?.odds ?? null,
+      sourceTimestamp: snapshot.bookmaker?.sourceTimestamp ?? null, providerSourceTimestamp: snapshot.bookmaker?.sourceTimestamp ?? null, receivedTimestamp: observedAt, localObservedTimestamp: observedAt,
+      frameReceivedAt: null, quoteCacheUpdatedAt: observedAt, isBettingActive: null, phase: snapshot.phase ?? 'UNKNOWN',
+      sourceTimestampChanged: null, oddsChanged: null
+    }, { source: 'opportunity-detector', key: `quote:${key}` });
+    if (event?.eventId) this.quoteEventIds.set(key, event.eventId);
+    return event?.eventId ?? null;
+  }
+
+  captureSignalReference(candidate, now = this.now()) {
+    const snapshot = opportunitySnapshot(candidate, now, this.depthLevels);
+    const bookmakerQuoteEventId = this.ensureBookmakerQuoteEvent(snapshot, now);
+    return {
+      providerEventId: snapshot.eventId, bookmakerOutcomeKey: snapshot.bookmaker?.outcomeKey ?? null,
+      bookmakerQuoteEventId, bookmakerProviderTimestamp: snapshot.bookmaker?.sourceTimestamp ?? null,
+      bookmakerReceivedAt: snapshot.bookmaker?.observedAt ?? null
+    };
   }
 
   start({ safety = {}, health = null, baseline = null } = {}) {
@@ -105,18 +141,20 @@ export class LiveEvidenceJournal {
   observeQuoteVersions(quotes = [], context = {}) {
     let observed = 0;
     for (const quote of quotes) {
+      const outcomeKey = quote?.outcomeId ?? quote?.providerOutcomeKey ?? null;
       const payload = {
         provider: 'api-sport', eventId: quote?.providerEventId ?? quote?.eventId ?? context.matchId ?? null,
         bookmaker: quote?.bookmakerName ?? quote?.bookmakerSlug ?? null, bookmakerSlug: quote?.bookmakerSlug ?? null,
-        selection: quote?.outcome ?? quote?.outcomeId ?? null, market: quote?.market ?? 'Match Winner', odds: finite(quote?.odds),
-        sourceTimestamp: finite(quote?.sourceTimestamp), receivedTimestamp: finite(quote?.receivedTimestamp ?? context.frameReceivedAt),
+        selection: quote?.outcome ?? outcomeKey, outcomeKey, market: quote?.market ?? 'Match Winner', odds: finite(quote?.odds),
+        sourceTimestamp: finite(quote?.sourceTimestamp), providerSourceTimestamp: finite(quote?.sourceTimestamp), receivedTimestamp: finite(quote?.receivedTimestamp ?? context.frameReceivedAt), localObservedTimestamp: finite(quote?.receivedTimestamp ?? context.frameReceivedAt),
         frameReceivedAt: finite(context.frameReceivedAt), quoteCacheUpdatedAt: finite(context.quoteCacheUpdatedAt),
         isBettingActive: quote?.isBettingActive ?? null, phase: quote?.phase ?? 'UNKNOWN',
         orientationVerified: quote?.orientationVerified === true, sourceTimestampChanged: quote?.sourceTimestampChanged ?? null,
         oddsChanged: quote?.oddsChanged ?? null
       };
-      const identity = `${payload.eventId}|${payload.bookmakerSlug}|${payload.selection}|${payload.market}`;
-      if (this.record('BOOKMAKER_QUOTE_VERSION', payload, { source: 'api-sport-ws', key: `quote:${identity}` })) observed += 1;
+      const identity = quoteKey(payload.eventId, payload.bookmakerSlug ?? payload.bookmaker, payload.outcomeKey);
+      const event = this.recordEvent('BOOKMAKER_QUOTE_VERSION', payload, { source: 'api-sport-ws', key: `quote:${identity}` });
+      if (event?.eventId) { if (identity) this.quoteEventIds.set(identity, event.eventId); observed += 1; }
     }
     return observed;
   }
@@ -126,6 +164,7 @@ export class LiveEvidenceJournal {
     const visible = new Set();
     for (const candidate of opportunities) {
       const snapshot = opportunitySnapshot(candidate, now, this.depthLevels);
+      snapshot.bookmakerQuoteEventId = this.ensureBookmakerQuoteEvent(snapshot, now);
       const id = snapshot.candidateId;
       visible.add(id);
       const previous = this.candidates.get(id);
@@ -148,7 +187,7 @@ export class LiveEvidenceJournal {
       if (!positive && wasPositive) this.record('RAW_ARB_EXITED', snapshot, { source: 'arbitrage' });
       if (snapshot.status === 'UNVERIFIED_MAPPING') this.record('CANDIDATE_BLOCKED', snapshot, { source: 'safety', key: `blocked:${id}` });
       if (first || previous.snapshot.orientationVerified !== snapshot.orientationVerified || previous.snapshot.orientationEvidence !== snapshot.orientationEvidence) this.record('ORIENTATION_EVIDENCE_CHANGED', { candidateId: id, orientationVerified: snapshot.orientationVerified, orientationEvidence: snapshot.orientationEvidence, phase: snapshot.phase }, { source: 'orientation', key: `orientation:${id}` });
-      if ((first || changed) && (snapshot.freshBoth || positive)) this.record('POLYMARKET_BOOK_VERSION', { candidateId: id, eventId: snapshot.eventId, phase: snapshot.phase, ...snapshot.polymarket }, { source: 'polymarket-cache', key: `pm:${id}` });
+      if ((first || changed) && (snapshot.freshBoth || positive)) this.record('POLYMARKET_BOOK_VERSION', { candidateId: id, eventId: snapshot.eventId, bookmakerQuoteEventId: snapshot.bookmakerQuoteEventId, phase: snapshot.phase, ...snapshot.polymarket }, { source: 'polymarket-cache', key: `pm:${id}` });
       this.candidates.set(id, { snapshot, positive });
     }
     for (const [id, previous] of this.candidates) {
@@ -160,11 +199,11 @@ export class LiveEvidenceJournal {
 
   observeTelegram(event, payload) {
     const type = event === 'attempt' ? 'TELEGRAM_ALERT_ATTEMPT' : event === 'sent' || event === 'delivery' ? 'TELEGRAM_ALERT_SENT' : 'TELEGRAM_ALERT_FAILED';
-    return this.record(type, payload, { source: 'telegram', key: event === 'delivery' ? `telegram-delivery:${payload.signalId ?? payload.candidateId}` : null });
+    return this.recordEvent(type, payload, { source: 'telegram', key: event === 'delivery' ? `telegram-delivery:${payload.signalId ?? payload.candidateId}` : null });
   }
 
   observeManual(eventType, payload) {
-    return this.record(eventType, payload, { source: 'manual-calibration' });
+    return this.recordEvent(eventType, payload, { source: 'manual-calibration' });
   }
 
   observeError(area, error) {

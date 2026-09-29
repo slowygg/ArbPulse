@@ -56,6 +56,26 @@ test('journal preserves phase, blocks secret-like values, and stays fail-isolate
   assert.equal(journal.getStatus().failures, 0);
 });
 
+test('journal exposes one immutable quote-event reference for a future signal', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'evidence-live-'));
+  const journal = new LiveEvidenceJournal({ enabled: true, sessionId: 'linked', directory, now: () => 10_000 });
+  const item = candidate({ providerEventId: 'EVT1', bookmakerOutcomeKey: 'w2' });
+  journal.observeQuoteVersions([{ providerEventId: 'EVT1', bookmakerName: 'PARI', bookmakerSlug: 'pari', outcome: 'Alpha', outcomeId: 'w2', odds: 2.65, sourceTimestamp: 9_900, receivedTimestamp: 10_000 }], { frameReceivedAt: 10_000, quoteCacheUpdatedAt: 10_000 });
+  const reference = journal.captureSignalReference(item, 10_000);
+  assert.equal(reference.providerEventId, 'EVT1');
+  assert.equal(reference.bookmakerOutcomeKey, 'w2');
+  assert.ok(reference.bookmakerQuoteEventId);
+  await journal.close();
+  const loaded = await readJournal(join(directory, 'linked.jsonl'));
+  const quote = loaded.events.find((entry) => entry.eventId === reference.bookmakerQuoteEventId);
+  assert.equal(quote.payload.eventId, 'EVT1');
+  assert.equal(quote.payload.bookmaker, 'PARI');
+  assert.equal(quote.payload.outcomeKey, 'w2');
+  assert.equal(quote.payload.odds, 2.65);
+  assert.equal(quote.payload.providerSourceTimestamp, 9_900);
+  assert.equal(quote.payload.localObservedTimestamp, 10_000);
+});
+
 test('v2 coverage and latency are derived only from journal rows', () => {
   const events = [
     { schemaVersion: 2, seq: 1, eventType: 'TELEGRAM_ALERT_ATTEMPT', recordedAt: 1_000, payload: { signalId: 's', phase: 'LIVE' } },
