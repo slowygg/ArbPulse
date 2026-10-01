@@ -26,7 +26,8 @@ const stringListSettingLower = (name, fallback) => {
 
 export const settings = {
   port: numberSetting('PORT', 8787),
-  bankRub: numberSetting('ARBPULSE_BANK_RUB', 100_000),
+  bankRub: numberSetting('ARBPULSE_BANK_RUB', 2_000),
+  minOpportunityEdge: numberSetting('ARBPULSE_MIN_OPPORTUNITY_EDGE', 0.03),
   minExecutableEdge: numberSetting('ARBPULSE_MIN_EXECUTABLE_EDGE', 0.02),
   maxExecutableEdge: numberSetting('ARBPULSE_MAX_EXECUTABLE_EDGE', 0.10),
   maxIndependentImpliedProbabilityDelta: numberSetting('ARBPULSE_MAX_INDEPENDENT_PROBABILITY_DELTA', 0.08),
@@ -82,6 +83,7 @@ export const settings = {
 
 export const publicSettings = (current, runtime = {}) => ({
   bankRub: current.bankRub,
+  minOpportunityEdge: current.minOpportunityEdge,
   minExecutableEdge: current.minExecutableEdge,
   maxExecutableEdge: current.maxExecutableEdge,
   maxIndependentImpliedProbabilityDelta: current.maxIndependentImpliedProbabilityDelta,

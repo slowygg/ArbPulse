@@ -15,7 +15,7 @@ test('detector revalidation forces only the selected sources and preserves unrel
   const calls = [];
   let block = false;
   let paperMode = true;
-  const detector = new OpportunityDetector({ repository, getSettings: () => ({ ...defaults, paperMode, usdcRubRate: 80 }),
+  const detector = new OpportunityDetector({ repository, getSettings: () => ({ ...defaults, bankRub: 100_000, paperMode, usdcRubRate: 80 }),
     bookmakerConnector: { name: 'API-Sport', getEvents: async () => [{ ...event, id: 'fixture', bookmakers: ['BetBoom'] }], getQuotes: async (options) => { calls.push(['quotes', options]); if (block) throw new Error('quota'); return [quote]; } },
     polymarketConnector: { getMarkets: async () => [book], getOrderBooks: async (options) => { calls.push(['books', options]); return [book]; } }
   });

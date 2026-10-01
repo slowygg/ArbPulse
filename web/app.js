@@ -1,9 +1,10 @@
 import { acceptSnapshot, isPositiveOpportunity, withFreshness } from './realtime.js';
 import { bookmakerProviderModel, meaningfulProviderTransition, polymarketProviderModel } from './provider-status.js';
 import { KNOWN_BOOKMAKERS, KNOWN_DISCIPLINES, KNOWN_PHASES, getBookmakerLabel, getDisciplineLabel, matchesBookmakerFilter, matchesDisciplineFilter } from '../utils/alert-filters.js';
+import { DEFAULT_MIN_OPPORTUNITY_EDGE, meetsMinimumRawEdge } from '../utils/opportunity-feed.js';
 
 const FILTER_KEY = 'arbpulse.liveFilters.v2';
-const defaultFilters = { discipline: 'all', phase: 'all', bookmaker: 'all', minRoi: 0, maxAge: 15, state: 'all', extreme: false, sort: 'edge' };
+const defaultFilters = { discipline: 'all', phase: 'all', bookmaker: 'all', minRoi: DEFAULT_MIN_OPPORTUNITY_EDGE * 100, maxAge: 15, state: 'all', extreme: false, sort: 'edge' };
 const state = {
   opportunities: [], diagnostics: [], quality: { stats: {}, records: [] }, executions: [],
   events: { bookmaker: [], polymarket: [], commonEventCount: 0 }, settings: null, stats: null,
@@ -83,6 +84,7 @@ function baseOpportunities() {
   return state.opportunities
     .map((item) => withFreshness(item, state.lastDataAt, state.settings?.maxQuoteAgeMs))
     .filter(isPositiveOpportunity)
+    .filter((item) => meetsMinimumRawEdge(item, state.settings?.minOpportunityEdge ?? DEFAULT_MIN_OPPORTUNITY_EDGE))
     .filter((item) => matchesBookmakerFilter(item, state.settings?.alertBookmakers))
     .filter((item) => matchesDisciplineFilter(item, state.settings?.alertDisciplines));
 }
@@ -411,7 +413,7 @@ async function refreshHistory() { try { state.executions = await api('/api/histo
 function populateSettings() {
   if (!state.settings) return;
   const form = $('#settings-form');
-  for (const [key, value] of Object.entries(state.settings)) { const field = form.elements.namedItem(key); if (!field || document.activeElement === field) continue; if (field.type === 'checkbox') field.checked = Boolean(value); else field.value = ['minExecutableEdge', 'alertMinEdge'].includes(key) ? value * 100 : value; }
+  for (const [key, value] of Object.entries(state.settings)) { const field = form.elements.namedItem(key); if (!field || document.activeElement === field) continue; if (field.type === 'checkbox') field.checked = Boolean(value); else field.value = ['minOpportunityEdge', 'minExecutableEdge', 'alertMinEdge'].includes(key) ? value * 100 : value; }
   renderFilterChips('bookmaker-chips', 'alertBookmakers', KNOWN_BOOKMAKERS, getBookmakerLabel); renderFilterChips('discipline-chips', 'alertDisciplines', KNOWN_DISCIPLINES, getDisciplineLabel); renderFilterChips('phase-chips', 'alertPhases', KNOWN_PHASES, (value) => value.toUpperCase()); $('#trading-warning').textContent = 'PAPER MODE is enforced. Real orders remain disabled.';
 }
 
@@ -422,7 +424,7 @@ function renderFilterChips(containerId, settingName, knownValues, labelFn) {
 
 async function saveSettings(event) {
   event.preventDefault(); const form = event.currentTarget; const payload = Object.fromEntries(new FormData(form).entries());
-  payload.alertBookmakers = Array.from(form.querySelectorAll('input[name="alertBookmakers"]:checked')).map((input) => input.value); payload.alertDisciplines = Array.from(form.querySelectorAll('input[name="alertDisciplines"]:checked')).map((input) => input.value); payload.alertPhases = Array.from(form.querySelectorAll('input[name="alertPhases"]:checked')).map((input) => input.value); payload.minExecutableEdge = Number(payload.minExecutableEdge) / 100; payload.alertMinEdge = Number(payload.alertMinEdge) / 100;
+  payload.alertBookmakers = Array.from(form.querySelectorAll('input[name="alertBookmakers"]:checked')).map((input) => input.value); payload.alertDisciplines = Array.from(form.querySelectorAll('input[name="alertDisciplines"]:checked')).map((input) => input.value); payload.alertPhases = Array.from(form.querySelectorAll('input[name="alertPhases"]:checked')).map((input) => input.value); payload.minOpportunityEdge = Number(payload.minOpportunityEdge) / 100; payload.minExecutableEdge = Number(payload.minExecutableEdge) / 100; payload.alertMinEdge = Number(payload.alertMinEdge) / 100;
   payload.alertsEnabled = form.elements.namedItem('alertsEnabled').checked;
   payload.alertVerifiedEnabled = form.elements.namedItem('alertVerifiedEnabled').checked;
   payload.alertTestCandidatesEnabled = form.elements.namedItem('alertTestCandidatesEnabled').checked;

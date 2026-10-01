@@ -7,6 +7,7 @@ import { buildHealthServices } from './health.js';
 import { calculatePaperStats, readPaperStatsResetAt, resetPaperStats } from './paper-stats.js';
 import { CbrFxProvider } from '../fx/cbr.js';
 import { createWsOddsRefreshScheduler } from './ws_refresh_scheduler.js';
+import { filterOpportunityFeed } from '../utils/opportunity-feed.js';
 
 loadDotEnv();
 
@@ -28,7 +29,7 @@ const [{ settings, publicSettings }, { openDatabase }, { Repository }, { ApiSpor
 const database = openDatabase();
 const repository = new Repository(database);
 const persistedRuntimeSettings = repository.getPreference('runtime_settings');
-const persistedSettingKeys = ['bankRub', 'minExecutableEdge', 'minPotentialProfitRub', 'minExecutableStakeRub', 'maxQuoteAgeMs', 'maxBankPerOpportunityRub', 'maxSingleOrderRub'];
+const persistedSettingKeys = ['bankRub', 'minOpportunityEdge', 'minExecutableEdge', 'minPotentialProfitRub', 'minExecutableStakeRub', 'maxQuoteAgeMs', 'maxBankPerOpportunityRub', 'maxSingleOrderRub'];
 if (persistedRuntimeSettings && typeof persistedRuntimeSettings === 'object') {
   for (const key of persistedSettingKeys) {
     const value = Number(persistedRuntimeSettings[key]);
@@ -172,7 +173,7 @@ let lastWsOddsScanDeltaCount = 0;
 const isPositiveOpportunity = (item) => item?.status === 'EXECUTABLE'
   ? Number(item?.executableEdge) > 0 && Number(item?.potentialProfitRub) > 0
   : Number(item?.rawArbRoiPct) > 0;
-const publicOpportunities = (opportunities) => opportunities.filter(isPositiveOpportunity);
+const publicOpportunities = (opportunities) => filterOpportunityFeed(opportunities.filter(isPositiveOpportunity), settings.minOpportunityEdge);
 
 async function refreshAndBroadcast({ wsOddsTrigger = null } = {}) {
   if (refreshInFlight) {
@@ -413,7 +414,7 @@ async function handleApi(request, response, url) {
 }
 
 function updateSettings(payload) {
-  const numericKeys = ['bankRub', 'minExecutableEdge', 'minPotentialProfitRub', 'minExecutableStakeRub', 'maxQuoteAgeMs', 'maxBankPerOpportunityRub', 'maxSingleOrderRub', 'alertMinEdge'];
+  const numericKeys = ['bankRub', 'minOpportunityEdge', 'minExecutableEdge', 'minPotentialProfitRub', 'minExecutableStakeRub', 'maxQuoteAgeMs', 'maxBankPerOpportunityRub', 'maxSingleOrderRub', 'alertMinEdge'];
   for (const key of numericKeys) {
     if (!(key in payload)) continue;
     const value = Number(payload[key]);
