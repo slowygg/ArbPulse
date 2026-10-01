@@ -106,15 +106,17 @@ export class Repository {
 
     drafts.forEach((input) => {
       const draft = { ...input, qualityVersion: 2, qualityMeasuredSince: now, measuredPeakEdge: input.executableEdge ?? 0, measuredPeakProfit: input.potentialProfitRub ?? 0 };
+      draft.currentRawEdgePct = Number.isFinite(Number(input.rawArbRoiPct)) ? Number(input.rawArbRoiPct) : null;
       seen.add(draft.matchKey);
       const existing = getByKey.get(draft.matchKey);
       if (!existing) {
         const sequence = this.database.prepare("SELECT count(*) AS count FROM opportunities WHERE id LIKE ?").get(`ARB-${datePart(now)}-%`).count + 1;
         const id = `ARB-${datePart(now)}-${String(sequence).padStart(6, '0')}`;
-        const snapshot = JSON.stringify(draft);
         const maxExecutable = draft.maxExecutableRub ?? 0;
         const everExecutable = draft.status === 'EXECUTABLE' ? 1 : 0;
         const peakPotentialProfit = draft.potentialProfitRub ?? 0;
+        draft.peakRawEdgePct = draft.currentRawEdgePct;
+        const snapshot = JSON.stringify(draft);
         insert.run(id, draft.matchKey, draft.eventId, draft.marketId, draft.status, 'NEW', now, now, draft.executableEdge ?? 0, draft.executableEdge ?? 0, 1, maxExecutable, 0, null, everExecutable, peakPotentialProfit, snapshot);
         return parseOpportunity({ id, first_seen: now, last_seen: now, peak_edge: draft.executableEdge ?? 0, average_edge: draft.executableEdge ?? 0, update_count: 1, max_executable: maxExecutable, executable_lifetime: 0, lifecycle_status: 'NEW', reason_disappeared: null, ever_executable: everExecutable, peak_potential_profit: peakPotentialProfit, status: draft.status, snapshot });
       }
@@ -134,6 +136,7 @@ export class Repository {
       const executableLifetimeMs = (old.qualityVersion === 2 ? old.executableLifetimeMs : 0) + (consecutive ? gap : 0);
       const everExecutable = (old.qualityVersion === 2 && old.everExecutable) || draft.status === 'EXECUTABLE';
       const peakPotentialProfitRub = Math.max(old.peakPotentialProfitRub, draft.potentialProfitRub ?? 0);
+      draft.peakRawEdgePct = Math.max(Number(old.peakRawEdgePct ?? old.rawArbRoiPct ?? -Infinity), Number(draft.currentRawEdgePct ?? -Infinity));
       const lifecycleStatus = old.lifecycleStatus === 'DISAPPEARED'
         ? 'NEW'
         : materialSignature(old) === materialSignature(draft) ? 'ACTIVE' : 'UPDATED';

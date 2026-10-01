@@ -13,6 +13,7 @@ const draft = (changes = {}) => ({
   bestAsk: 0.4,
   vwap: 0.405,
   executableEdge: 0.04,
+  rawArbRoiPct: 0.055,
   potentialProfitRub: 400,
   maxExecutableRub: 10_000,
   bookmakerStakeRub: 5_000,
@@ -30,6 +31,8 @@ test('opportunity lifecycle tracks new, active, updated, and disappeared states'
   assert.equal(created.maxExecutableStakeRub, 10_000);
   assert.equal(created.everExecutable, true);
   assert.equal(created.peakPotentialProfitRub, 400);
+  assert.equal(created.currentRawEdgePct, 0.055);
+  assert.equal(created.peakRawEdgePct, 0.055);
 
   const [active] = repository.syncOpportunities([draft()], 1_100);
   assert.equal(active.lifecycleStatus, 'ACTIVE');
@@ -41,6 +44,7 @@ test('opportunity lifecycle tracks new, active, updated, and disappeared states'
   assert.equal(updated.averageEdge, (0.04 + 0.04 + 0.06) / 3);
   assert.equal(updated.maxExecutableStakeRub, 12_000);
   assert.equal(updated.executableLifetimeMs, 200);
+  assert.equal(updated.peakRawEdgePct, 0.055);
 
   const [temporarilyStale] = repository.syncOpportunities([], 1_300, { disappearanceGraceMs: 500 });
   assert.equal(temporarilyStale.status, 'STALE');

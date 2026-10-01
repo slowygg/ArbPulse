@@ -2,6 +2,7 @@ export function acceptSnapshot(state, snapshot) {
   const generatedAt = snapshot.generatedAt ?? 0;
   if (generatedAt < state.lastDataAt) return false;
   state.opportunities = snapshot.opportunities ?? [];
+  state.opportunityHistory = snapshot.history ?? [];
   state.stats = snapshot.stats;
   state.lastDataAt = generatedAt;
   for (const key of ['diagnostics', 'quality', 'events']) {

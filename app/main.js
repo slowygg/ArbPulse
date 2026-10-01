@@ -184,6 +184,14 @@ const isPositiveOpportunity = (item) => item?.status === 'EXECUTABLE'
   ? Number(item?.executableEdge) > 0 && Number(item?.potentialProfitRub) > 0
   : Number(item?.rawArbRoiPct) > 0;
 const publicOpportunities = (opportunities) => filterOpportunityFeed(opportunities.filter(isPositiveOpportunity), settings.minOpportunityEdge);
+const OPPORTUNITY_HISTORY_RETENTION_MS = 30_000;
+const publicOpportunityHistory = (now = Date.now()) => filterOpportunityFeed(
+  detector.list({ includeDisappeared: true, includeStale: true })
+    .filter(isPositiveOpportunity)
+    .filter((item) => (item.lifecycleStatus === 'DISAPPEARED' || item.status === 'STALE') && Number.isFinite(Number(item.lastSeen))
+      && now - Number(item.lastSeen) <= OPPORTUNITY_HISTORY_RETENTION_MS),
+  settings.minOpportunityEdge
+);
 
 function marathonOrientationCandidates() {
   return buildMarathonOrientationCandidates(
@@ -222,7 +230,7 @@ async function refreshAndBroadcast({ wsOddsTrigger = null } = {}) {
     executionEngine.advancePaperExecutions();
     lastSuccessfulRefreshAt = Date.now();
     lastRefreshError = null;
-    broadcast({ type: 'opportunities', data: { opportunities: publicOpportunities(opportunities), diagnostics: repository.listDiagnostics(50), quality: repository.listOpportunityQuality(100), events: detector.getSourceEvents(), stats: getStats(opportunities), generatedAt: lastSuccessfulRefreshAt } });
+    broadcast({ type: 'opportunities', data: { opportunities: publicOpportunities(opportunities), history: publicOpportunityHistory(), diagnostics: repository.listDiagnostics(50), quality: repository.listOpportunityQuality(100), events: detector.getSourceEvents(), stats: getStats(opportunities), generatedAt: lastSuccessfulRefreshAt } });
     broadcast({ type: 'executions', data: repository.listExecutions() });
   } catch (error) {
     lastRefreshError = String(error?.message ?? error).slice(0, 500);
@@ -336,7 +344,7 @@ server.on('upgrade', (request, socket, head) => {
   socket.on('error', () => wsClients.delete(socket));
   handleWebSocketControls(socket, head);
   const opportunities = detector.list();
-  sendWebSocket(socket, { type: 'opportunities', data: { opportunities: publicOpportunities(opportunities), diagnostics: repository.listDiagnostics(50), quality: repository.listOpportunityQuality(100), events: detector.getSourceEvents(), stats: getStats(opportunities), generatedAt: lastSuccessfulRefreshAt || null } });
+  sendWebSocket(socket, { type: 'opportunities', data: { opportunities: publicOpportunities(opportunities), history: publicOpportunityHistory(), diagnostics: repository.listDiagnostics(50), quality: repository.listOpportunityQuality(100), events: detector.getSourceEvents(), stats: getStats(opportunities), generatedAt: lastSuccessfulRefreshAt || null } });
 });
 
 async function handleApi(request, response, url) {
@@ -387,7 +395,12 @@ async function handleApi(request, response, url) {
       verificationTimestamp: payload.verificationTimestamp,
       note: payload.note
     });
-    return json(response, 200, { observation: row, report: marathonOrientationStore.report() });
+    // Re-run the normal PAPER detector once so event-specific evidence becomes
+    // visible immediately. This never changes production orientation rules or
+    // enables execution; it only refreshes the existing local opportunity view.
+    let refreshed = false;
+    try { await detector.refresh(); refreshed = true; } catch { /* Evidence is saved even if a refresh is temporarily unavailable. */ }
+    return json(response, 200, { observation: row, report: marathonOrientationStore.report(), refreshed });
   }
   if (request.method === 'GET' && pathname === '/api/analysis') { const { loadEvidence } = await import('../scripts/paper-evidence.js'); return json(response, 200, await loadEvidence()); }
   if (request.method === 'GET' && pathname === '/api/calibration/latest') return json(response, 200, calibrationStore.listUnresolved());
@@ -415,7 +428,7 @@ async function handleApi(request, response, url) {
       includeDisappeared: url.searchParams.get('includeDisappeared') === 'true',
       includeStale: url.searchParams.get('includeStale') === 'true'
     });
-    return json(response, 200, { opportunities: publicOpportunities(opportunities), stats: getStats(opportunities), generatedAt: lastSuccessfulRefreshAt || null });
+    return json(response, 200, { opportunities: publicOpportunities(opportunities), history: publicOpportunityHistory(), stats: getStats(opportunities), generatedAt: lastSuccessfulRefreshAt || null });
   }
   if (request.method === 'GET' && pathname === '/api/diagnostics') {
     return json(response, 200, repository.listDiagnostics(url.searchParams.get('limit') ?? 100));
