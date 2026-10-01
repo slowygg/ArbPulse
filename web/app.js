@@ -8,7 +8,7 @@ const defaultFilters = { discipline: 'all', phase: 'all', bookmaker: 'all', minR
 const state = {
   opportunities: [], diagnostics: [], quality: { stats: {}, records: [] }, executions: [],
   events: { bookmaker: [], polymarket: [], commonEventCount: 0 }, settings: null, stats: null,
-  health: null, funnel: null, plan: null, socket: null, reconnectTimer: null,
+  health: null, funnel: null, plan: null, marathonOrientation: [], socket: null, reconnectTimer: null,
   lastHeartbeatAt: 0, lastDataAt: 0, activity: [], opportunityStates: new Map(), providerStates: new Map(),
   filters: loadStoredFilters(), selectedOpportunityId: null
 };
@@ -32,10 +32,10 @@ async function api(path, options = {}) {
 
 async function load() {
   try {
-    const [opportunities, diagnostics, quality, settings, history, health, events, funnel] = await Promise.all([
+    const [opportunities, diagnostics, quality, settings, history, health, events, funnel, marathonOrientation] = await Promise.all([
       api('/api/opportunities'), api('/api/diagnostics?limit=100'), api('/api/quality?limit=100'),
       api('/api/settings'), api('/api/history'), api('/api/health'), api('/api/events'),
-      api('/api/diagnostics/funnel').catch(() => null)
+      api('/api/diagnostics/funnel').catch(() => null), api('/api/marathon-orientation/candidates').catch(() => [])
     ]);
     acceptSnapshot(state, { ...opportunities, diagnostics, quality, events });
     state.settings = settings;
@@ -43,6 +43,7 @@ async function load() {
     state.executions = history;
     state.health = health;
     state.funnel = funnel;
+    state.marathonOrientation = marathonOrientation;
     trackExecutableTransitions(state.opportunities, false);
     recordOpportunityActivity(state.opportunities, true);
     pushActivity('info', `Snapshot loaded · ${state.opportunities.length} opportunities`);
@@ -201,7 +202,14 @@ function workspaceDetailTemplate(item) {
   const verified = currentState === 'EXECUTABLE' || currentState === 'VERIFIED';
   const link = bookmakerLink(item);
   const polymarketUrl = item.polymarket?.url;
-  return `<div class="selected-head"><div><p class="eyebrow">SELECTED OPPORTUNITY</p><h2>${escapeHtml(item.homeTeam ?? '—')} <span>vs</span> ${escapeHtml(item.awayTeam ?? '—')}</h2><p>${escapeHtml(disciplineLabel(normalizeDiscipline(item.discipline ?? item.sport)))} · ${escapeHtml(item.marketType ?? 'Match Winner')} · ${escapeHtml(item.bookmaker?.outcome ?? '—')}</p></div><div class="selected-state"><span class="phase-badge ${phase}">${phase.toUpperCase()}</span><b class="workspace-state ${currentState.toLowerCase()}">${currentState}</b></div></div><div class="workspace-metrics"><div><small>RAW EDGE</small><strong>${pct(raw)}</strong></div><div><small>PREVIEW EDGE</small><strong>${Number.isFinite(preview) ? pct(preview) : 'N/A'}</strong></div><div><small>QUOTE AGE</small><strong>${formatAge(item.quoteAgeMs)}</strong></div><div><small>BOOK ODDS</small><strong>${numberOrDash(item.bookmaker?.odds)}</strong></div><div><small>PM PRICE</small><strong>${numberOrDash(bestAsk)}</strong></div><div><small>PM LIQUIDITY</small><strong>${Number.isFinite(liquidity) ? `${decimal.format(liquidity)} USDC` : 'N/A'}</strong></div></div><div class="workspace-panels"><section class="workspace-card"><div class="section-head"><h3>SIZING PREVIEW</h3><span>PAPER ONLY</span></div>${workspaceSizingTemplate(item)}</section><section class="workspace-card"><div class="section-head"><h3>POLYMARKET ORDERBOOK</h3><span>${polymarketUrl ? 'LINK AVAILABLE' : 'LOCAL DATA'}</span></div><div class="workspace-kv"><span>Best ask <b>${numberOrDash(item.bestAsk)}</b></span><span>Depth <b>${Number.isFinite(liquidity) ? `${decimal.format(liquidity)} USDC` : 'N/A'}</b></span><span>VWAP <b>${numberOrDash(item.vwap)}</b></span><span>Required shares <b>${numberOrDash(item.polymarketShares)}</b></span><span>Required cost <b>${Number.isFinite(Number(item.polymarketCostUsd ?? item.polymarketCostUsdc)) ? `${decimal.format(Number(item.polymarketCostUsd ?? item.polymarketCostUsdc))} USD` : 'N/A'}</b></span></div></section></div><section class="workspace-actions"><button class="primary-button" data-workspace-action="verify" data-id="${escapeHtml(item.id)}">VERIFY</button><button class="action-button" data-workspace-action="bookmaker" data-id="${escapeHtml(item.id)}" ${link.url ? '' : 'disabled'}>${bookmakerLinkLabel(link)}</button><button class="action-button" data-workspace-action="bet-details" data-id="${escapeHtml(item.id)}">COPY BET DETAILS</button><button class="action-button" data-workspace-action="prepare" data-id="${escapeHtml(item.id)}" ${verified ? '' : 'disabled'}>PREPARE POLYMARKET</button></section><div class="workspace-reason ${currentState === 'BLOCKED' ? 'blocked' : ''}">${currentState === 'BLOCKED' ? `<b>BLOCKED</b> · ${escapeHtml(item.reason ?? 'Safety checks have not passed.')}` : 'PAPER preview only. No orders are submitted.'}</div>`;
+  return `<div class="selected-head"><div><p class="eyebrow">SELECTED OPPORTUNITY</p><h2>${escapeHtml(item.homeTeam ?? '—')} <span>vs</span> ${escapeHtml(item.awayTeam ?? '—')}</h2><p>${escapeHtml(disciplineLabel(normalizeDiscipline(item.discipline ?? item.sport)))} · ${escapeHtml(item.marketType ?? 'Match Winner')} · ${escapeHtml(item.bookmaker?.outcome ?? '—')}</p></div><div class="selected-state"><span class="phase-badge ${phase}">${phase.toUpperCase()}</span><b class="workspace-state ${currentState.toLowerCase()}">${currentState}</b></div></div><div class="workspace-metrics"><div><small>RAW EDGE</small><strong>${pct(raw)}</strong></div><div><small>PREVIEW EDGE</small><strong>${Number.isFinite(preview) ? pct(preview) : 'N/A'}</strong></div><div><small>QUOTE AGE</small><strong>${formatAge(item.quoteAgeMs)}</strong></div><div><small>BOOK ODDS</small><strong>${numberOrDash(item.bookmaker?.odds)}</strong></div><div><small>PM PRICE</small><strong>${numberOrDash(bestAsk)}</strong></div><div><small>PM LIQUIDITY</small><strong>${Number.isFinite(liquidity) ? `${decimal.format(liquidity)} USDC` : 'N/A'}</strong></div></div><div class="workspace-panels"><section class="workspace-card"><div class="section-head"><h3>SIZING PREVIEW</h3><span>PAPER ONLY</span></div>${workspaceSizingTemplate(item)}</section><section class="workspace-card"><div class="section-head"><h3>POLYMARKET ORDERBOOK</h3><span>${polymarketUrl ? 'LINK AVAILABLE' : 'LOCAL DATA'}</span></div><div class="workspace-kv"><span>Best ask <b>${numberOrDash(item.bestAsk)}</b></span><span>Depth <b>${Number.isFinite(liquidity) ? `${decimal.format(liquidity)} USDC` : 'N/A'}</b></span><span>VWAP <b>${numberOrDash(item.vwap)}</b></span><span>Required shares <b>${numberOrDash(item.polymarketShares)}</b></span><span>Required cost <b>${Number.isFinite(Number(item.polymarketCostUsd ?? item.polymarketCostUsdc)) ? `${decimal.format(Number(item.polymarketCostUsd ?? item.polymarketCostUsdc))} USD` : 'N/A'}</b></span></div></section></div>${marathonOrientationTemplate(item)}<section class="workspace-actions"><button class="primary-button" data-workspace-action="verify" data-id="${escapeHtml(item.id)}">VERIFY</button><button class="action-button" data-workspace-action="bookmaker" data-id="${escapeHtml(item.id)}" ${link.url ? '' : 'disabled'}>${bookmakerLinkLabel(link)}</button><button class="action-button" data-workspace-action="bet-details" data-id="${escapeHtml(item.id)}">COPY BET DETAILS</button><button class="action-button" data-workspace-action="prepare" data-id="${escapeHtml(item.id)}" ${verified ? '' : 'disabled'}>PREPARE POLYMARKET</button></section><div class="workspace-reason ${currentState === 'BLOCKED' ? 'blocked' : ''}">${currentState === 'BLOCKED' ? `<b>BLOCKED</b> · ${escapeHtml(item.reason ?? 'Safety checks have not passed.')}` : 'PAPER preview only. No orders are submitted.'}</div>`;
+}
+
+function marathonOrientationTemplate(item) {
+  if (String(item.bookmaker?.name ?? '').toLowerCase() !== 'marathon' || item.bookmaker?.orientationVerified === true) return '';
+  const row = state.marathonOrientation.find((candidate) => candidate.candidates?.includes(item.id) || candidate.candidateId === item.id);
+  if (!row) return '';
+  return `<section class="workspace-card marathon-orientation-card"><div class="section-head"><h3>MARATHON ORIENTATION</h3><span>NOT ACTIONABLE</span></div><p class="workspace-note">Verify which team Marathon displays as the first Result outcome. This records evidence only and does not unlock execution.</p><div class="workspace-kv"><span>Home · API w1 <b>${numberOrDash(row.w1Odds)}</b></span><span>Away · API w2 <b>${numberOrDash(row.w2Odds)}</b></span><span>Quote age <b>${formatAge(row.quoteAgeMs)}</b></span></div><label class="orientation-field">First outcome team<input data-marathon-first-team data-id="${escapeHtml(item.id)}" placeholder="Team shown first by Marathon" /></label><div class="workspace-kv"><label>Actual home odds<input type="number" min="1.01" step="0.01" data-marathon-home-odds data-id="${escapeHtml(item.id)}" /></label><label>Actual away odds<input type="number" min="1.01" step="0.01" data-marathon-away-odds data-id="${escapeHtml(item.id)}" /></label></div><label class="orientation-field">Note (optional)<input data-marathon-note data-id="${escapeHtml(item.id)}" /></label><button class="primary-button" data-marathon-verify data-id="${escapeHtml(item.id)}">VERIFY MARATHON ORIENTATION</button></section>`;
 }
 
 function workspaceSizingTemplate(item) {
@@ -216,6 +224,18 @@ function bindWorkspaceDetailActions() {
   document.querySelectorAll('[data-workspace-action="bookmaker"]').forEach((button) => button.addEventListener('click', () => openBookmaker(button.dataset.id)));
   document.querySelectorAll('[data-workspace-action="prepare"]').forEach((button) => button.addEventListener('click', () => prepare(button.dataset.id)));
   document.querySelectorAll('[data-workspace-action="bet-details"]').forEach((button) => button.addEventListener('click', () => copyBetDetails(button.dataset.id)));
+  document.querySelectorAll('[data-marathon-verify]').forEach((button) => button.addEventListener('click', () => verifyMarathonOrientation(button.dataset.id)));
+}
+
+async function verifyMarathonOrientation(candidateId) {
+  const first = document.querySelector(`[data-marathon-first-team][data-id="${CSS.escape(candidateId)}"]`)?.value?.trim();
+  const homeOdds = document.querySelector(`[data-marathon-home-odds][data-id="${CSS.escape(candidateId)}"]`)?.value;
+  const awayOdds = document.querySelector(`[data-marathon-away-odds][data-id="${CSS.escape(candidateId)}"]`)?.value;
+  const note = document.querySelector(`[data-marathon-note][data-id="${CSS.escape(candidateId)}"]`)?.value;
+  try {
+    await api('/api/marathon-orientation/verify', { method: 'POST', body: JSON.stringify({ candidateId, actualFirstOutcomeTeam: first, actualHomeOdds: homeOdds, actualAwayOdds: awayOdds, note }) });
+    showToast('Marathon orientation evidence saved. Actionability remains blocked.');
+  } catch (error) { showToast(error.message, true); }
 }
 
 function populateWorkspaceControls() {
