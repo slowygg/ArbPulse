@@ -45,6 +45,13 @@ const utcDay = (value) => {
   return Number.isNaN(date.getTime()) ? null : date.toISOString().slice(0, 10);
 };
 const isDailyQuotaError = (error) => /out of usage for today|limit\s+\d+\s+api requests per day|daily.+limit/i.test(error?.message ?? '');
+const REST_REQUEST_REASONS = new Set(['BOOTSTRAP', 'HOT_POLL', 'MANUAL_REFRESH', 'OTHER']);
+const REST_ENDPOINT = '/v2/esports/matches';
+
+function restRequestReason(value) {
+  const reason = String(value ?? 'OTHER').toUpperCase();
+  return REST_REQUEST_REASONS.has(reason) ? reason : 'OTHER';
+}
 const nextUtcQuotaProbe = (now) => {
   const date = new Date(now);
   return Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate() + 1, 0, 5);
@@ -463,7 +470,8 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
     webSocketUrl = 'wss://ws.api.api-sport.ru/',
     onOddsDelta = null,
     createEventOrientationResolver = null,
-    rawMarketDiagnostics = null
+    rawMarketDiagnostics = null,
+    restRequestLogLimit = 200
   } = {}) {
     super(bookmakers.map((slug) => BOOKMAKER_NAMES.get(slug) ?? slug).join(' + '));
     this.apiKey = apiKey;
@@ -495,6 +503,9 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
     this.lastRestSnapshotAt = 0;
     this.restRequestsSession = 0;
     this.restRequestsToday = 0;
+    this.restRequestReasonCounts = Object.fromEntries([...REST_REQUEST_REASONS].map((reason) => [reason, 0]));
+    this.restRequestLogLimit = Math.max(1, Math.min(1_000, Number(restRequestLogLimit) || 200));
+    this.recentRestRequests = [];
     this.restRequestDay = utcDay(Date.now());
     this.wsFrames = 0;
     this.wsAcks = 0;
@@ -528,7 +539,7 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
     return Array.from({ length: this.horizonDays }, (_, index) => utcDay(Date.now() + index * 86_400_000));
   }
 
-  async refreshDates(dates, { force = false } = {}) {
+  async refreshDates(dates, { force = false, reason = 'OTHER' } = {}) {
     if (!this.apiKey || !this.bookmakers.length) return [];
     const requested = new Set(dates);
     const cachedMatches = () => [...this.batches.entries()].filter(([date]) => requested.has(date)).flatMap(([, batch]) => batch.matches);
@@ -540,10 +551,11 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
     for (const date of dates) {
       const cached = this.batches.get(date);
       if (!force && cached && Date.now() - cached.fetchedAt < this.cacheMs) continue;
+      const request = this.beginRestRequest({ reason, date });
       try {
-        this.recordRestRequest();
         const payload = await this.requestGate.run(() => this.fetchJson(this.buildUrl(date), this.apiKey));
         const fetchedAt = Date.now();
+        this.finishRestRequest(request, { success: true, finishedAt: fetchedAt });
         const matches = asArray(payload?.matches ?? payload?.data ?? payload).filter((match) => mapApiSportEvent(match)).map((match) => ({ ...match, receivedTimestamp: fetchedAt }));
         for (const match of matches) {
           try { await this.rawMarketDiagnostics?.captureMatch(match, { event: mapApiSportEvent(match), capturedAt: fetchedAt }); } catch { /* Diagnostics must never affect ingestion. */ }
@@ -556,6 +568,7 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
         this.quotaBlockedUntil = 0;
       } catch (error) {
         this.lastErrorClass = classifyApiSportError(error);
+        this.finishRestRequest(request, { success: false, errorClass: this.lastErrorClass, finishedAt: Date.now() });
         errors.push(`${date}: ${String(error.message).split(this.apiKey).join('[redacted]')}`);
         if (isDailyQuotaError(error)) {
           const now = Date.now();
@@ -571,19 +584,24 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
     return cachedMatches();
   }
 
-  async getEvents({ events } = {}) {
+  async getEvents({ events, reason = null } = {}) {
     if (events?.length === 0) return [];
-    const matches = await this.refreshDates(this.datesForEvents(events));
+    const matches = await this.refreshDates(this.datesForEvents(events), {
+      reason: reason ?? (this.batches.size === 0 ? 'BOOTSTRAP' : 'OTHER')
+    });
     const active = matches.filter((match) => isActiveMatch(match));
     this.ensureRealtime(active);
     return active.map((match) => this.freshestMatch(match)).map((match) => mapApiSportDiagnosticEvent(match, this.bookmakers)).filter(Boolean);
   }
 
-  async getQuotes({ events, force = false, bookmakerName } = {}) {
+  async getQuotes({ events, force = false, bookmakerName, reason = null } = {}) {
     if (events?.length === 0) return [];
     const bookmakers = bookmakerName ? this.bookmakers.filter((slug) => BOOKMAKER_NAMES.get(slug) === bookmakerName) : this.bookmakers;
     if (!bookmakers.length) return [];
-    const matches = await this.refreshDates(this.datesForEvents(events), { force });
+    const matches = await this.refreshDates(this.datesForEvents(events), {
+      force,
+      reason: reason ?? (force ? 'MANUAL_REFRESH' : 'OTHER')
+    });
     if (this.streamNeedsResync) return [];
     const active = matches.filter((match) => isActiveMatch(match));
     this.ensureRealtime(active);
@@ -864,7 +882,7 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
     return { maxStakeRub: quote.maxStakeRub, stakeStepRub: quote.stakeStepRub };
   }
 
-  recordRestRequest(now = Date.now()) {
+  beginRestRequest({ now = Date.now(), reason = 'OTHER', date = null } = {}) {
     const day = utcDay(now);
     if (day !== this.restRequestDay) {
       this.restRequestDay = day;
@@ -872,6 +890,44 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
     }
     this.restRequestsSession += 1;
     this.restRequestsToday += 1;
+    const normalizedReason = restRequestReason(reason);
+    this.restRequestReasonCounts[normalizedReason] += 1;
+    return {
+      endpoint: REST_ENDPOINT,
+      category: 'ESPORTS_MATCHES',
+      reason: normalizedReason,
+      date: date === null || date === undefined ? null : String(date),
+      requestedAt: now
+    };
+  }
+
+  finishRestRequest(request, { success, finishedAt = Date.now(), errorClass = null } = {}) {
+    if (!request) return;
+    this.recentRestRequests.push({
+      endpoint: REST_ENDPOINT,
+      category: request.category ?? 'ESPORTS_MATCHES',
+      reason: restRequestReason(request.reason),
+      date: request.date ?? null,
+      requestedAt: Number(request.requestedAt) || finishedAt,
+      finishedAt,
+      durationMs: Math.max(0, finishedAt - (Number(request.requestedAt) || finishedAt)),
+      success: success === true,
+      errorClass: success === true ? null : String(errorClass ?? 'PROVIDER_ERROR').slice(0, 80)
+    });
+    if (this.recentRestRequests.length > this.restRequestLogLimit) this.recentRestRequests.splice(0, this.recentRestRequests.length - this.restRequestLogLimit);
+  }
+
+  getRestRequestDiagnostics() {
+    return {
+      restRequestsSession: this.restRequestsSession,
+      restRequestsToday: this.restRequestsToday,
+      wsFrames: this.wsFrames,
+      wsOddsDeltas: this.wsOddsDeltas,
+      targetedEventRefreshSupported: false,
+      documentedRequestShape: 'DATE_SCOPED_ESPORTS_MATCHES',
+      byReason: { ...this.restRequestReasonCounts },
+      recent: this.recentRestRequests.map((row) => ({ ...row }))
+    };
   }
 
   getStatus() {
@@ -939,6 +995,7 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
       lastRestSnapshotAt: this.lastRestSnapshotAt || null,
       restRequestsSession: this.restRequestsSession,
       restRequestsToday: this.restRequestsToday,
+      restRequestDiagnostics: this.getRestRequestDiagnostics(),
       wsFrames: this.wsFrames,
       wsAcks: this.wsAcks,
       wsOddsDeltas: this.wsOddsDeltas,

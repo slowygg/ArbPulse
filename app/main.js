@@ -461,6 +461,12 @@ async function handleApi(request, response, url) {
   }
   if (request.method === 'GET' && pathname === '/api/diagnostics/browser-timing') return json(response, 200, summarizeBrowserTimings(browserTimingSamples));
   if (request.method === 'GET' && pathname === '/api/diagnostics/pipeline-timing') return json(response, 200, summarizePipelineTimings(pipelineTimingSamples));
+  if (request.method === 'GET' && pathname === '/api/diagnostics/api-sport-requests') {
+    return json(response, 200, bookmakerConnector.getRestRequestDiagnostics?.() ?? {
+      restRequestsSession: 0, restRequestsToday: 0, wsFrames: 0, wsOddsDeltas: 0,
+      targetedEventRefreshSupported: false, documentedRequestShape: 'UNAVAILABLE', byReason: {}, recent: []
+    });
+  }
   if (request.method === 'POST' && pathname === '/api/diagnostics/browser-timing') {
     const payload = await readJson(request);
     const sample = normalizeBrowserTiming(payload);

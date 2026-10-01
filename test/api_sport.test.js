@@ -366,6 +366,55 @@ test('API-Sport REST URL requests bookmaker odds for exactly the supported espor
   assert.equal(url.searchParams.get('bookmaker_ids'), 'betboom,melbet,pari,marathon');
 });
 
+test('API-Sport REST accounting is bounded, reasoned, and excludes WebSocket frames', async () => {
+  class Socket {
+    constructor() { this.readyState = 1; this.events = new Map(); }
+    addEventListener(type, handler) { this.events.set(type, handler); }
+    send() {}
+    close() { this.readyState = 3; }
+    emit(type, data = {}) { this.events.get(type)?.(data); }
+  }
+  const fixture = structuredClone(match);
+  fixture.startTimestamp = Date.now() + 60_000;
+  const socket = new Socket();
+  const connector = new ApiSportBookmakerConnector({
+    apiKey: 'test-key', horizonDays: 1, restRequestLogLimit: 1,
+    fetchJson: async () => [fixture], webSocketFactory: () => socket
+  });
+  await connector.getEvents();
+  await connector.getQuotes({ force: true });
+  socket.emit('message', { data: JSON.stringify({ type: 'connected' }) });
+  socket.emit('message', { data: JSON.stringify({ type: 'subscribed' }) });
+  socket.emit('message', { data: JSON.stringify({
+    type: 'match_delta', matchId: fixture.id, timestamp: Date.now(),
+    changes: { updated: { oddsBk: fixture.oddsBk } }
+  }) });
+  const diagnostics = connector.getRestRequestDiagnostics();
+  assert.equal(diagnostics.restRequestsSession, 2);
+  assert.equal(diagnostics.byReason.BOOTSTRAP, 1);
+  assert.equal(diagnostics.byReason.MANUAL_REFRESH, 1);
+  assert.equal(diagnostics.recent.length, 1);
+  assert.equal(diagnostics.recent[0].endpoint, '/v2/esports/matches');
+  assert.equal(diagnostics.recent[0].success, true);
+  assert.equal(diagnostics.targetedEventRefreshSupported, false);
+  assert.equal(diagnostics.wsFrames, 3);
+  assert.equal(diagnostics.restRequestsSession, 2, 'WebSocket frames never increment REST accounting');
+  connector.stopRealtime();
+});
+
+test('API-Sport REST accounting records failures without endpoint secrets', async () => {
+  const connector = new ApiSportBookmakerConnector({
+    apiKey: 'secret-not-for-output', horizonDays: 1,
+    fetchJson: async () => { throw new Error('network timeout for secret-not-for-output'); }
+  });
+  await connector.getEvents();
+  const diagnostics = connector.getRestRequestDiagnostics();
+  assert.equal(diagnostics.recent.length, 1);
+  assert.equal(diagnostics.recent[0].success, false);
+  assert.equal(diagnostics.recent[0].errorClass, 'NETWORK_ERROR');
+  assert.equal(JSON.stringify(diagnostics), JSON.stringify(diagnostics).replace(/secret-not-for-output/g, ''));
+});
+
 test('API-Sport realtime uses one esports sport subscription with bookmaker odds', async () => {
   class Socket {
     constructor() { this.readyState = 1; this.events = new Map(); this.sent = []; }

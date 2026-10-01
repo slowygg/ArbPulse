@@ -24,6 +24,8 @@ test('API-Sport and Polymarket triggers merge into one bounded latest-wins refre
   assert.deepEqual(runs[1].polymarketTrigger.changes.map((change) => change.tokenId).sort(), ['pm-a', 'pm-b']);
   assert.equal(coordinator.getMetrics().maxPendingDepth, 1);
   assert.ok(coordinator.getMetrics().followUpRefreshes >= 1);
+  assert.equal(coordinator.getMetrics().realtimeRuns, 2);
+  assert.ok(coordinator.getMetrics().mergedUpdates >= 1);
 });
 
 test('due fallback yields to pending realtime work and executes once the queue clears', async () => {
@@ -42,4 +44,6 @@ test('due fallback yields to pending realtime work and executes once the queue c
   await tick(); await tick(); await tick();
   assert.deepEqual(runs, ['realtime', 'realtime', 'fallback']);
   assert.ok(coordinator.getMetrics().fallbackDeferredCount >= 1);
+  assert.ok(coordinator.getMetrics().fallbackDeferred >= 1);
+  assert.equal(coordinator.getMetrics().fallbackRuns, 1);
 });

@@ -70,7 +70,18 @@ export function createRealtimeRefreshState({ runRealtime, runFallback, now = () 
   let activePromise = null;
   let pending = null;
   let fallbackDue = false;
-  const metrics = { collapsedDeltas: 0, mergedApiSportTriggers: 0, mergedPmTriggers: 0, followUpRefreshes: 0, maxPendingDepth: 0, fallbackDeferredCount: 0 };
+  const metrics = {
+    realtimeRuns: 0,
+    fallbackRuns: 0,
+    fallbackDeferred: 0,
+    mergedUpdates: 0,
+    collapsedDeltas: 0,
+    mergedApiSportTriggers: 0,
+    mergedPmTriggers: 0,
+    followUpRefreshes: 0,
+    maxPendingDepth: 0,
+    fallbackDeferredCount: 0
+  };
 
   const drain = () => {
     if (activePromise) return activePromise;
@@ -84,11 +95,13 @@ export function createRealtimeRefreshState({ runRealtime, runFallback, now = () 
           pending = null;
           if (completedWork) metrics.followUpRefreshes += 1;
           completedWork = true;
+          metrics.realtimeRuns += 1;
           await runRealtime(materializeRealtimeTrigger(work));
           continue;
         }
         fallbackDue = false;
         completedWork = true;
+        metrics.fallbackRuns += 1;
         await runFallback();
       }
     })().finally(() => {
@@ -103,18 +116,31 @@ export function createRealtimeRefreshState({ runRealtime, runFallback, now = () 
       const hadPending = Boolean(pending);
       pending = mergeRealtimeTriggers(pending, incoming);
       pending.queueEnteredAt ??= now();
-      if (hadPending) metrics.collapsedDeltas += 1;
+      if (hadPending) {
+        metrics.collapsedDeltas += 1;
+        metrics.mergedUpdates += 1;
+      }
       metrics.mergedApiSportTriggers += Number(incoming?.wsOddsTrigger?.deltaCount) || 0;
       metrics.mergedPmTriggers += Number(incoming?.polymarketTrigger?.deltaCount) || 0;
       metrics.maxPendingDepth = Math.max(metrics.maxPendingDepth, 1);
       return drain();
     },
     requestFallback() {
-      if (fallbackDue || active || pending) metrics.fallbackDeferredCount += 1;
+      if (fallbackDue || active || pending) {
+        metrics.fallbackDeferredCount += 1;
+        metrics.fallbackDeferred += 1;
+      }
       fallbackDue = true;
       return drain();
     },
     get active() { return active; },
-    getMetrics() { return { ...metrics, pendingDepth: pending ? 1 : 0, fallbackDue }; }
+    getMetrics() {
+      return {
+        ...metrics,
+        pendingDepth: pending ? 1 : 0,
+        pendingRealtimeAgeMs: pending?.queueEnteredAt ? Math.max(0, now() - pending.queueEnteredAt) : null,
+        fallbackDue
+      };
+    }
   };
 }
