@@ -12,6 +12,7 @@ import { filterOpportunityFeed } from '../utils/opportunity-feed.js';
 import { MarathonOrientationStore, BookmakerOrientationStore, buildBookmakerOrientationCandidates, createBookmakerEventOrientationResolver } from '../calibration/marathon_orientation.js';
 import { normalizeBrowserTiming, summarizeBrowserTimings } from '../diagnostics/browser_timing.js';
 import { EvidenceStoreMaintenance } from '../storage/evidence_store_maintenance.js';
+import { StoragePressureGuard } from '../storage/disk_guard.js';
 
 loadDotEnv();
 
@@ -34,6 +35,11 @@ import { normalizePipelineTiming, summarizePipelineTimings } from '../diagnostic
 
 const database = openDatabase();
 const repository = new Repository(database);
+const storagePressureGuard = new StoragePressureGuard({
+  path: resolve('data', 'arbpulse.sqlite'),
+  thresholdBytes: settings.storagePressureThresholdBytes,
+  checkIntervalMs: settings.storageGuardCheckIntervalMs
+});
 const evidenceStoreMaintenance = new EvidenceStoreMaintenance({
   database,
   limits: {
@@ -77,6 +83,8 @@ const evidenceJournal = new LiveEvidenceJournal({
   paperSoakSessionId: process.env.ARBPULSE_PAPER_SOAK_SESSION_ID ?? null,
   runtimePort: settings.port,
   maxQueue: settings.evidenceJournalQueueMax,
+  maxEphemeralBytes: settings.evidenceJournalEphemeralMaxBytes,
+  diskGuard: storagePressureGuard,
   depthLevels: settings.evidenceJournalDepthLevels
 });
 const marathonOrientationStore = new MarathonOrientationStore();
@@ -361,6 +369,7 @@ function heartbeatPayload() {
     notifications: notifier.getStatus(),
     fx: fxState,
     evidenceJournal: evidenceJournal.getStatus(),
+    storage: storagePressureGuard.getStatus({ evidenceFile: resolve('data', 'evidence', `${evidenceJournal.sessionId}.jsonl`), archiveDirectory: resolve('data', 'evidence-archive'), extra: { retention: { ephemeralJournalMaxBytes: settings.evidenceJournalEphemeralMaxBytes, pressureThresholdBytes: settings.storagePressureThresholdBytes, guardCheckIntervalMs: settings.storageGuardCheckIntervalMs } } }),
     browserTiming: summarizeBrowserTimings(browserTimingSamples),
     pipelineTiming: summarizePipelineTimings(pipelineTimingSamples)
   });
@@ -466,6 +475,13 @@ async function handleApi(request, response, url) {
       restRequestsSession: 0, restRequestsToday: 0, wsFrames: 0, wsOddsDeltas: 0,
       targetedEventRefreshSupported: false, documentedRequestShape: 'UNAVAILABLE', byReason: {}, recent: []
     });
+  }
+  if (request.method === 'GET' && pathname === '/api/diagnostics/storage') {
+    return json(response, 200, storagePressureGuard.getStatus({
+      evidenceFile: resolve('data', 'evidence', `${evidenceJournal.sessionId}.jsonl`),
+      archiveDirectory: resolve('data', 'evidence-archive'),
+      extra: { retention: { ephemeralJournalMaxBytes: settings.evidenceJournalEphemeralMaxBytes, pressureThresholdBytes: settings.storagePressureThresholdBytes, guardCheckIntervalMs: settings.storageGuardCheckIntervalMs }, evidenceJournal: evidenceJournal.getStatus(), evidenceStore: evidenceStoreStatus }
+    }));
   }
   if (request.method === 'POST' && pathname === '/api/diagnostics/browser-timing') {
     const payload = await readJson(request);

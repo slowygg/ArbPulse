@@ -65,19 +65,29 @@ function opportunitySnapshot(candidate, now, depthLevels) {
   };
 }
 
+function opportunityUpdateSignature(snapshot) {
+  return compact({
+    candidateId: snapshot.candidateId, eventId: snapshot.eventId, marketId: snapshot.marketId,
+    status: snapshot.status, lifecycleStatus: snapshot.lifecycleStatus, freshBoth: snapshot.freshBoth,
+    rawArbRoiPct: snapshot.rawArbRoiPct, orientationVerified: snapshot.orientationVerified, orientationEvidence: snapshot.orientationEvidence,
+    bookmaker: { odds: snapshot.bookmaker?.odds, outcomeKey: snapshot.bookmaker?.outcomeKey, sourceTimestamp: snapshot.bookmaker?.sourceTimestamp },
+    polymarket: { bestAsk: snapshot.polymarket?.bestAsk, sourceTimestamp: snapshot.polymarket?.sourceTimestamp, vwap: snapshot.vwap }
+  });
+}
+
 /**
  * Fail-isolated bridge used only by future PAPER runtime starts. It observes
  * already-produced in-memory values; it never fetches, scans, or sends.
  */
 export class LiveEvidenceJournal {
-  constructor({ enabled = false, sessionId, paperSoakSessionId = null, runtimePort = null, directory = resolve('data/evidence'), maxQueue = 2_000, depthLevels = 5, now = () => Date.now(), writer = null } = {}) {
+  constructor({ enabled = false, sessionId, paperSoakSessionId = null, runtimePort = null, directory = resolve('data/evidence'), maxQueue = 2_000, maxEphemeralBytes = 256 * 1024 * 1024, depthLevels = 5, now = () => Date.now(), diskGuard = null, writer = null } = {}) {
     this.enabled = enabled === true;
     this.sessionId = sessionId ?? `runtime-${new Date(now()).toISOString().replace(/[-:.TZ]/g, '').slice(0, 14)}`;
     this.paperSoakSessionId = paperSoakSessionId || null;
     this.runtimePort = runtimePort ?? null;
     this.depthLevels = Math.max(1, Math.min(20, Number(depthLevels) || 5));
     this.now = now;
-    this.writer = writer ?? new EvidenceJournalWriter({ file: join(directory, `${this.sessionId}.jsonl`), maxQueue });
+    this.writer = writer ?? new EvidenceJournalWriter({ file: join(directory, `${this.sessionId}.jsonl`), maxQueue, maxEphemeralBytes, diskGuard });
     this.started = false;
     this.closed = false;
     this.lastByKey = new Map();
@@ -89,13 +99,13 @@ export class LiveEvidenceJournal {
     this.lastFailure = null;
   }
 
-  recordEvent(eventType, payload, { source = 'runtime', key = null, recordedAt = this.now() } = {}) {
+  recordEvent(eventType, payload, { source = 'runtime', key = null, recordedAt = this.now(), signature = null } = {}) {
     if (!this.enabled || this.closed) return false;
     try {
-      const signature = compact(payload);
-      if (key && this.lastByKey.get(key) === signature) return this.eventByKey.get(key) ?? false;
+      const eventSignature = signature ?? compact(payload);
+      if (key && this.lastByKey.get(key) === eventSignature) return this.eventByKey.get(key) ?? false;
       const event = this.writer.append({ eventType, sessionId: this.sessionId, recordedAt, source, payload });
-      if (event && key) { this.lastByKey.set(key, signature); this.eventByKey.set(key, event); }
+      if (event && key) { this.lastByKey.set(key, eventSignature); this.eventByKey.set(key, event); }
       return event || false;
     } catch (error) {
       this.failures += 1;
@@ -324,7 +334,12 @@ export class LiveEvidenceJournal {
       visible.add(id);
       const previous = this.candidates.get(id);
       const first = !previous;
-      const changed = compact(previous?.snapshot) !== compact(snapshot);
+      // Lifecycle updates are evidence, not a heartbeat. Ignore volatile
+      // receive/age/linkage fields so an unchanged opportunity is not
+      // rewritten on every realtime tick. Freshness transitions remain
+      // recorded separately below.
+      const snapshotSignature = opportunityUpdateSignature(snapshot);
+      const changed = first || previous.signature !== snapshotSignature;
       if (first) {
         this.record('EVENT_MATCH_CREATED', { candidateId: id, eventId: snapshot.eventId, teams: snapshot.teams, sport: snapshot.sport, discipline: snapshot.discipline, phase: snapshot.phase }, { source: 'opportunity-detector', key: `event:${id}` });
         this.record('MARKET_MATCH_CREATED', { candidateId: id, eventId: snapshot.eventId, marketId: snapshot.marketId, marketType: snapshot.marketType, phase: snapshot.phase }, { source: 'opportunity-detector', key: `market:${id}` });
@@ -332,7 +347,7 @@ export class LiveEvidenceJournal {
       } else if (changed) {
         this.record('EVENT_MATCH_UPDATED', { candidateId: id, eventId: snapshot.eventId, phase: snapshot.phase, teams: snapshot.teams }, { source: 'opportunity-detector', key: `event-updated:${id}` });
         this.record('MARKET_MATCH_UPDATED', { candidateId: id, marketId: snapshot.marketId, marketType: snapshot.marketType, phase: snapshot.phase }, { source: 'opportunity-detector', key: `market-updated:${id}` });
-        this.record('CANDIDATE_UPDATED', snapshot, { source: 'opportunity-detector', key: `candidate:${id}:updated` });
+        this.record('CANDIDATE_UPDATED', snapshot, { source: 'opportunity-detector', key: `candidate:${id}:updated`, signature: opportunityUpdateSignature(snapshot) });
       }
       if (first || previous.snapshot.freshBoth !== snapshot.freshBoth) this.record(snapshot.freshBoth ? 'FRESH_BOTH_ENTERED' : 'FRESH_BOTH_EXITED', { candidateId: id, phase: snapshot.phase, bookmakerAgeMs: snapshot.bookmaker.ageMs, polymarketAgeMs: snapshot.polymarket.ageMs }, { source: 'freshness' });
       const positive = snapshot.rawArbRoiPct !== null && snapshot.rawArbRoiPct > 0;
@@ -342,7 +357,7 @@ export class LiveEvidenceJournal {
       if (!positive && wasPositive) this.record('RAW_ARB_EXITED', snapshot, { source: 'arbitrage' });
       if (snapshot.status === 'UNVERIFIED_MAPPING') this.record('CANDIDATE_BLOCKED', snapshot, { source: 'safety', key: `blocked:${id}` });
       if (first || previous.snapshot.orientationVerified !== snapshot.orientationVerified || previous.snapshot.orientationEvidence !== snapshot.orientationEvidence) this.record('ORIENTATION_EVIDENCE_CHANGED', { candidateId: id, orientationVerified: snapshot.orientationVerified, orientationEvidence: snapshot.orientationEvidence, phase: snapshot.phase }, { source: 'orientation', key: `orientation:${id}` });
-      this.candidates.set(id, { snapshot, positive });
+      this.candidates.set(id, { snapshot, positive, signature: snapshotSignature });
     }
     for (const [id, previous] of this.candidates) {
       if (visible.has(id) || previous.disappeared) continue;
