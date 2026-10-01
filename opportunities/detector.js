@@ -1,4 +1,5 @@
 import { calculateArbitrage } from '../arbitrage/calculator.js';
+import { resolveBookmakerLink } from '../bookmaker/link_resolver.js';
 import { matchEvents } from '../matching/event_matcher.js';
 import { matchMarkets } from '../matching/market_matcher.js';
 import { normalizeMarketType } from '../normalization/markets.js';
@@ -194,6 +195,9 @@ export class OpportunityDetector {
           matchKey: `${quote.bookmakerSlug ?? quote.bookmakerName ?? this.bookmakerConnector.name}|${quote.id}|${orderbook.id}|${normalizeMarketType(quote.market)}`,
           eventId: quote.id,
           providerEventId: quote.providerEventId ?? null,
+          bookmakerSlug: quote.bookmakerSlug ?? null,
+          bookmakerMarketId: quote.marketId ?? null,
+          outcomeId: quote.outcomeId ?? quote.providerOutcomeKey ?? null,
           bookmakerOutcomeKey: quote.outcomeId ?? quote.providerOutcomeKey ?? null,
           // Immutable evidence id of the exact bookmaker quote version that
           // produced this candidate, when the runtime already recorded one.
@@ -210,6 +214,17 @@ export class OpportunityDetector {
           startsAt: quote.startsAt,
           sourceMode: /mock/i.test(quote.sourceName ?? this.bookmakerConnector.getStatus?.().source ?? '') || /mock/i.test(orderbook.source ?? '') ? 'mock' : quote.sourceName && orderbook.source === 'polymarket-live' ? 'live' : 'unknown',
           marketType: normalizeMarketType(quote.market),
+          bookmakerLink: resolveBookmakerLink({
+            bookmakerSlug: quote.bookmakerSlug,
+            providerEventId: quote.providerEventId,
+            marketId: quote.marketId,
+            outcomeId: quote.outcomeId ?? quote.providerOutcomeKey,
+            homeTeam: quote.homeTeam,
+            awayTeam: quote.awayTeam,
+            league: quote.league,
+            phase: quote.phase,
+            sourceUrl: quote.sourceUrl ?? quote.eventUrl ?? quote.url
+          }),
           bookmaker: {
             name: quote.bookmakerName ?? this.bookmakerConnector.name,
             slug: quote.bookmakerSlug ?? null,
@@ -217,6 +232,17 @@ export class OpportunityDetector {
             outcome: quote.outcome,
             odds: quote.odds,
             url: quote.url,
+            link: resolveBookmakerLink({
+              bookmakerSlug: quote.bookmakerSlug,
+              providerEventId: quote.providerEventId,
+              marketId: quote.marketId,
+              outcomeId: quote.outcomeId ?? quote.providerOutcomeKey,
+              homeTeam: quote.homeTeam,
+              awayTeam: quote.awayTeam,
+              league: quote.league,
+              phase: quote.phase,
+              sourceUrl: quote.sourceUrl ?? quote.eventUrl ?? quote.url
+            }),
             verification,
             independentQuoteVerified: verification.verified,
             orientationVerified: quote.orientationVerified === true,
