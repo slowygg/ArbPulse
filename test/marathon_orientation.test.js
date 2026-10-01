@@ -4,6 +4,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { MarathonOrientationStore, buildMarathonOrientationCandidates, classifyMarathonOrientation } from '../calibration/marathon_orientation.js';
+import { OrientationEvidence, mapApiSportWinnerQuotes } from '../connectors/bookmakers/api_sport.js';
 
 const base = { providerEventId: 'evt-1', phase: 'LIVE', discipline: 'CS2', homeTeam: 'SAW', awayTeam: 'Flame Hard', w1Odds: 1.8, w2Odds: 2.1, sourceTimestamp: 1000, quoteAgeMs: 1200 };
 
@@ -59,4 +60,86 @@ test('stale Marathon pair remains diagnostic and missing side is excluded', () =
   assert.equal(stale.status, 'STALE');
   assert.equal(stale.fresh, false);
   assert.deepEqual(buildMarathonOrientationCandidates(quotePair().slice(0, 1), { now: 10_000 }), []);
+});
+
+function marathonMatch(id = 'event-1', home = 'Alpha', away = 'Beta') {
+  return {
+    id,
+    status: 'inprogress',
+    startTimestamp: 1_000,
+    category: { name: 'Counter Strike 2' },
+    tournament: { name: 'Test League' },
+    homeTeam: { name: home },
+    awayTeam: { name: away },
+    oddsBk: {
+      marathon: {
+        updatedAt: 9_500,
+        isBettingActive: true,
+        markets: [{ name: { en: 'Result (2 way)' }, hasArgument: false, stakeKeys: ['w1', 'w2'], stakes: {
+          w1: { name: { en: 'Win1' }, factor: 1.8 },
+          w2: { name: { en: 'Win2' }, factor: 2.1 }
+        } }]
+      }
+    }
+  };
+}
+
+function withOrientationObservation(input, run) {
+  const dir = mkdtempSync(join(tmpdir(), 'arbpulse-marathon-event-orientation-'));
+  const store = new MarathonOrientationStore({ file: join(dir, 'orientation.jsonl'), now: () => 10_000 });
+  for (const row of input) store.append({ providerEventId: 'event-1', homeTeam: 'Alpha', awayTeam: 'Beta', quoteAgeMs: 500, sourceTimestamp: 9_500, actualHomeOdds: 1.8, actualAwayOdds: 2.1, ...row });
+  try { return run(store.createEventOrientationResolver({ maxQuoteAgeMs: 15_000 })); }
+  finally { rmSync(dir, { recursive: true, force: true }); }
+}
+
+test('manual W1_HOME_W2_AWAY evidence maps only its exact Marathon event', () => {
+  withOrientationObservation([{ actualFirstOutcomeTeam: 'Alpha' }], (eventOrientationResolver) => {
+    const quotes = mapApiSportWinnerQuotes(marathonMatch(), { bookmakers: ['marathon'], observedAt: 10_000, eventOrientationResolver });
+    assert.deepEqual(quotes.map((quote) => quote.outcome), ['Alpha', 'Beta']);
+    assert.ok(quotes.every((quote) => quote.orientationVerified === true));
+    assert.ok(quotes.every((quote) => quote.orientationEvidence === OrientationEvidence.MANUAL_EVENT_VERIFICATION));
+    assert.ok(quotes.every((quote) => quote.requiresIndependentOrientation === false));
+    assert.ok(quotes.every((quote) => quote.actionable !== true));
+
+    const sameTeamsDifferentEvent = mapApiSportWinnerQuotes(marathonMatch('event-2'), { bookmakers: ['marathon'], observedAt: 10_000, eventOrientationResolver });
+    assert.ok(sameTeamsDifferentEvent.every((quote) => quote.orientationVerified === false && quote.outcome === null));
+  });
+});
+
+test('manual W1_AWAY_W2_HOME evidence maps the exact event in reverse', () => {
+  withOrientationObservation([{ actualFirstOutcomeTeam: 'Beta' }], (eventOrientationResolver) => {
+    const quotes = mapApiSportWinnerQuotes(marathonMatch(), { bookmakers: ['marathon'], observedAt: 10_000, eventOrientationResolver });
+    assert.deepEqual(quotes.map((quote) => quote.outcome), ['Beta', 'Alpha']);
+    assert.ok(quotes.every((quote) => quote.orientationObservationId));
+    assert.ok(quotes.every((quote) => quote.orientationVerifiedAt === 10_000));
+  });
+});
+
+test('calibration candidate displays a manual mapping only for the verified event', () => {
+  withOrientationObservation([{ actualFirstOutcomeTeam: 'Alpha' }], (eventOrientationResolver) => {
+    const [candidate] = buildMarathonOrientationCandidates([
+      { bookmakerSlug: 'marathon', providerEventId: 'event-1', marketId: 'result', homeTeam: 'Alpha', awayTeam: 'Beta', providerOutcomeKey: 'w1', odds: 1.8, sourceTimestamp: 9_500, receivedTimestamp: 10_000 },
+      { bookmakerSlug: 'marathon', providerEventId: 'event-1', marketId: 'result', homeTeam: 'Alpha', awayTeam: 'Beta', providerOutcomeKey: 'w2', odds: 2.1, sourceTimestamp: 9_500, receivedTimestamp: 10_000 }
+    ], { now: 10_000, eventOrientationResolver });
+    assert.equal(candidate.orientationVerified, true);
+    assert.equal(candidate.w1Team, 'Alpha');
+    assert.equal(candidate.w2Team, 'Beta');
+    assert.equal(candidate.actionable, false);
+  });
+});
+
+test('mismatch, inconclusive, stale, or absent event evidence never verifies Marathon orientation', () => {
+  const inputs = [
+    [{ actualFirstOutcomeTeam: 'Other' }],
+    [{ actualFirstOutcomeTeam: 'Alpha', actualHomeOdds: null }],
+    [{ actualFirstOutcomeTeam: 'Alpha', quoteAgeMs: 20_000 }],
+    []
+  ];
+  for (const observations of inputs) {
+    withOrientationObservation(observations, (eventOrientationResolver) => {
+      const quotes = mapApiSportWinnerQuotes(marathonMatch(), { bookmakers: ['marathon'], observedAt: 10_000, eventOrientationResolver });
+      assert.ok(quotes.every((quote) => quote.orientationVerified === false));
+      assert.ok(quotes.every((quote) => quote.requiresIndependentOrientation === true));
+    });
+  }
 });

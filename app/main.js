@@ -61,6 +61,7 @@ const evidenceJournal = new LiveEvidenceJournal({
   maxQueue: settings.evidenceJournalQueueMax,
   depthLevels: settings.evidenceJournalDepthLevels
 });
+const marathonOrientationStore = new MarathonOrientationStore();
 const apiSportConnector = new ApiSportBookmakerConnector({
   apiKey: settings.apiSportApiKey,
   bookmakers: settings.apiSportBookmakers,
@@ -68,6 +69,7 @@ const apiSportConnector = new ApiSportBookmakerConnector({
   horizonDays: settings.apiSportHorizonDays,
   maxStakeRub: settings.apiSportMaxStakeRub,
   freshnessMs: settings.maxQuoteAgeMs,
+  createEventOrientationResolver: () => marathonOrientationStore.createEventOrientationResolver({ maxQuoteAgeMs: settings.maxQuoteAgeMs }),
   webSocketFactory: (url) => new WebSocket(url),
   rawMarketDiagnostics: new ApiSportRawMarketCapture({
     enabled: settings.paperMode === true && settings.liveTradingEnabled !== true && settings.autoExecution !== true,
@@ -94,7 +96,6 @@ const polymarketTrader = new PolymarketTrader({
   apiPassphrase: settings.polymarketApiPassphrase
 });
 const calibrationStore = new CalibrationStore();
-const marathonOrientationStore = new MarathonOrientationStore();
 const bookmakerObserver = new BookmakerObserver({ store: calibrationStore, getLocalPolymarketBook: (tokenId) => polymarketConnector.getCachedOrderBook?.(tokenId) });
 const signalEvidenceFields = (signal) => ({
   signalId: signal?.signalId ?? null, candidateId: signal?.candidateId ?? null, eventId: signal?.eventId ?? null,
@@ -187,7 +188,10 @@ const publicOpportunities = (opportunities) => filterOpportunityFeed(opportuniti
 function marathonOrientationCandidates() {
   return buildMarathonOrientationCandidates(
     bookmakerConnector.getNormalizedQuotes?.() ?? [],
-    { maxQuoteAgeMs: settings.maxQuoteAgeMs }
+    {
+      maxQuoteAgeMs: settings.maxQuoteAgeMs,
+      eventOrientationResolver: marathonOrientationStore.createEventOrientationResolver({ maxQuoteAgeMs: settings.maxQuoteAgeMs })
+    }
   );
 }
 

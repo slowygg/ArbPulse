@@ -17,12 +17,57 @@ export const MARATHON_ORIENTATION_CLASSIFICATIONS = Object.freeze([
   'INCONCLUSIVE'
 ]);
 
+const EVENT_VERIFIED_CLASSIFICATIONS = new Set(['W1_HOME_W2_AWAY', 'W1_AWAY_W2_HOME']);
+
+/**
+ * Produces a resolver scoped to exact provider event identity and its two event
+ * teams. It intentionally never generalizes an observation to another
+ * Marathon event, even when the team names happen to be identical.
+ */
+export function createMarathonEventOrientationResolver(observations = [], { maxQuoteAgeMs = 15_000 } = {}) {
+  const rows = Array.isArray(observations) ? observations.filter((row) => row && typeof row === 'object') : [];
+  return ({ bookmakerSlug, providerEventId, homeTeam, awayTeam, providerOutcomeKey } = {}) => {
+    if (String(bookmakerSlug ?? '').toLowerCase() !== 'marathon') return null;
+    const outcomeKey = String(providerOutcomeKey ?? '').toLowerCase();
+    if (outcomeKey !== 'w1' && outcomeKey !== 'w2') return null;
+    const eventId = String(providerEventId ?? '');
+    const home = normalize(homeTeam);
+    const away = normalize(awayTeam);
+    if (!eventId || !home || !away || home === away) return null;
+    const valid = rows.filter((row) => {
+      const recordedClassification = String(row.classification ?? '');
+      const age = finite(row.quoteAgeMs);
+      return EVENT_VERIFIED_CLASSIFICATIONS.has(recordedClassification)
+        && classifyMarathonOrientation(row) === recordedClassification
+        && String(row.providerEventId ?? '') === eventId
+        && normalize(row.homeTeam) === home
+        && normalize(row.awayTeam) === away
+        && age !== null && age >= 0 && age <= maxQuoteAgeMs;
+    });
+    const classifications = new Set(valid.map((row) => row.classification));
+    // Contradictory manual observations are evidence of uncertainty, not a
+    // reason to select whichever row happens to be newest.
+    if (classifications.size !== 1) return null;
+    const observation = [...valid].sort((a, b) => (finite(b.verificationTimestamp) ?? finite(b.recordedAt) ?? 0) - (finite(a.verificationTimestamp) ?? finite(a.recordedAt) ?? 0))[0];
+    const w1Home = observation.classification === 'W1_HOME_W2_AWAY';
+    const teamIndex = outcomeKey === 'w1' ? (w1Home ? 0 : 1) : (w1Home ? 1 : 0);
+    return {
+      verified: true,
+      teamIndex,
+      evidence: 'MANUAL_EVENT_VERIFICATION',
+      observationId: observation.observationId,
+      verificationTimestamp: finite(observation.verificationTimestamp) ?? finite(observation.recordedAt),
+      calibrationQuoteAgeMs: finite(observation.quoteAgeMs)
+    };
+  };
+}
+
 /**
  * Builds evidence-only Marathon pairs from normalized provider quotes.  This
  * intentionally runs before Polymarket matching: w1/w2 are provider outcome
  * identities, not team orientation.
  */
-export function buildMarathonOrientationCandidates(quotes = [], { now = Date.now(), maxQuoteAgeMs = 15_000 } = {}) {
+export function buildMarathonOrientationCandidates(quotes = [], { now = Date.now(), maxQuoteAgeMs = 15_000, eventOrientationResolver = null } = {}) {
   const grouped = new Map();
   for (const quote of Array.isArray(quotes) ? quotes : []) {
     if (String(quote?.bookmakerSlug ?? '').toLowerCase() !== 'marathon') continue;
@@ -46,10 +91,35 @@ export function buildMarathonOrientationCandidates(quotes = [], { now = Date.now
       orientationVerified: false,
       actionable: false
     };
+    const resolvedOrientation = quote.orientationVerified === true
+      ? {
+        verified: true,
+        teamIndex: quote.outcome === quote.homeTeam ? 0 : quote.outcome === quote.awayTeam ? 1 : -1,
+        evidence: quote.orientationEvidence,
+        observationId: quote.orientationObservationId,
+        verificationTimestamp: quote.orientationVerifiedAt
+      }
+      : typeof eventOrientationResolver === 'function'
+        ? eventOrientationResolver({
+          bookmakerSlug: quote.bookmakerSlug,
+          providerEventId,
+          homeTeam: quote.homeTeam,
+          awayTeam: quote.awayTeam,
+          providerOutcomeKey: outcomeKey
+        })
+        : null;
+    const orientationVerified = resolvedOrientation?.verified === true && [0, 1].includes(resolvedOrientation.teamIndex)
+      && resolvedOrientation.evidence === 'MANUAL_EVENT_VERIFICATION';
+    const teams = [quote.homeTeam ?? null, quote.awayTeam ?? null];
     const version = {
       odds: Number.isFinite(Number(quote.odds)) ? Number(quote.odds) : null,
       sourceTimestamp: Number.isFinite(Number(quote.sourceTimestamp)) ? Number(quote.sourceTimestamp) : null,
-      receivedTimestamp: Number.isFinite(Number(quote.receivedTimestamp ?? quote.receivedAt)) ? Number(quote.receivedTimestamp ?? quote.receivedAt) : null
+      receivedTimestamp: Number.isFinite(Number(quote.receivedTimestamp ?? quote.receivedAt)) ? Number(quote.receivedTimestamp ?? quote.receivedAt) : null,
+      outcome: orientationVerified ? teams[resolvedOrientation.teamIndex] : null,
+      orientationVerified,
+      orientationEvidence: orientationVerified ? resolvedOrientation.evidence : null,
+      orientationObservationId: orientationVerified ? resolvedOrientation.observationId ?? null : null,
+      orientationVerifiedAt: orientationVerified ? resolvedOrientation.verificationTimestamp ?? null : null
     };
     const previous = row[outcomeKey];
     const previousReceived = Number(previous?.receivedTimestamp ?? -Infinity);
@@ -64,6 +134,8 @@ export function buildMarathonOrientationCandidates(quotes = [], { now = Date.now
     });
     const quoteAgeMs = ages.some((age) => age === null) ? null : Math.max(...ages);
     const fresh = quoteAgeMs !== null && quoteAgeMs <= maxQuoteAgeMs && row.w1.sourceTimestamp <= now && row.w2.sourceTimestamp <= now;
+    const orientationVerified = row.w1.orientationVerified === true && row.w2.orientationVerified === true
+      && row.w1.orientationEvidence === 'MANUAL_EVENT_VERIFICATION' && row.w2.orientationEvidence === 'MANUAL_EVENT_VERIFICATION';
     return {
       ...row,
       w1Odds: row.w1.odds,
@@ -73,7 +145,13 @@ export function buildMarathonOrientationCandidates(quotes = [], { now = Date.now
       quoteAgeMs,
       freshness: fresh ? 'FRESH' : 'STALE',
       fresh,
-      status: fresh ? 'FRESH' : 'STALE'
+      status: fresh ? 'FRESH' : 'STALE',
+      orientationVerified,
+      orientationEvidence: orientationVerified ? 'MANUAL_EVENT_VERIFICATION' : 'NONE',
+      orientationObservationId: orientationVerified ? row.w1.orientationObservationId : null,
+      orientationVerifiedAt: orientationVerified ? row.w1.orientationVerifiedAt : null,
+      ...(orientationVerified ? { w1Team: row.w1.outcome, w2Team: row.w2.outcome } : {}),
+      actionable: false
     };
   }).sort((a, b) => (a.fresh === b.fresh ? (a.quoteAgeMs ?? Infinity) - (b.quoteAgeMs ?? Infinity) : a.fresh ? -1 : 1));
 }
@@ -139,6 +217,10 @@ export class MarathonOrientationStore {
     return readFileSync(this.file, 'utf8').split(/\r?\n/).filter(Boolean).flatMap((line) => {
       try { return [JSON.parse(line)]; } catch { return []; }
     });
+  }
+
+  createEventOrientationResolver(options = {}) {
+    return createMarathonEventOrientationResolver(this.list(), options);
   }
 
   report() {

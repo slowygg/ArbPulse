@@ -21,6 +21,7 @@ export const OrientationEvidence = Object.freeze({
   PROVIDER_TEAM_ID: 'PROVIDER_TEAM_ID',
   PROVIDER_TEAM_NAME: 'PROVIDER_TEAM_NAME',
   PROVIDER_EXPLICIT_HOME_AWAY: 'PROVIDER_EXPLICIT_HOME_AWAY',
+  MANUAL_EVENT_VERIFICATION: 'MANUAL_EVENT_VERIFICATION',
   DOCUMENTED_PROVIDER_CONTRACT: 'DOCUMENTED_PROVIDER_CONTRACT',
   NONE: 'NONE'
 });
@@ -357,7 +358,8 @@ export function mapApiSportWinnerQuotes(match, {
   bookmakers = ['betboom', 'melbet', 'pari', 'marathon'],
   maxStakeRub = 10_000,
   stakeStepRub = 10,
-  observedAt = Date.now()
+  observedAt = Date.now(),
+  eventOrientationResolver = null
 } = {}) {
   const event = mapApiSportEvent(match);
   if (!event) return [];
@@ -373,8 +375,26 @@ export function mapApiSportWinnerQuotes(match, {
       // Missing or self-contradictory provider outcome identity is not safe
       // enough to normalize, regardless of how the stake array is ordered.
       if (!outcomeKey) return;
-      const orientation = resolveApiSportOrientation(match, stake, market, index);
-      const teamIndex = orientation.teamIndex;
+      const providerOrientation = resolveApiSportOrientation(match, stake, market, index);
+      // Only a manually observed record for this exact Marathon provider event
+      // and this exact home/away pair can lift opaque W1/W2 orientation.
+      // Provider conflicts still fail closed rather than being overwritten.
+      const manualOrientation = bookmakerSlug === 'marathon' && typeof eventOrientationResolver === 'function' && !providerOrientation.verified && !providerOrientation.conflict
+        ? eventOrientationResolver?.({
+          bookmakerSlug,
+          providerEventId: event.providerEventId,
+          homeTeam: event.homeTeam,
+          awayTeam: event.awayTeam,
+          providerOutcomeKey: outcomeKey
+        })
+        : null;
+      const orientation = manualOrientation?.verified === true && [0, 1].includes(manualOrientation.teamIndex)
+        ? { ...manualOrientation, conflict: null }
+        : providerOrientation;
+      // Marathon's W1/W2 pair has no safe positional relationship to event
+      // teams. A provisional provider index is never exposed as a Marathon
+      // participant unless the exact event has verified orientation evidence.
+      const teamIndex = bookmakerSlug === 'marathon' && !orientation.verified ? -1 : orientation.teamIndex;
       const line = asArray(stake?.lines).find((candidate) => candidate?.argument === undefined || candidate?.argument === null || candidate?.argument === '')
         ?? (asArray(stake?.lines).length === 1 ? asArray(stake?.lines)[0] : null);
       const odds = numeric(stake?.factor) ?? numeric(line?.factor);
@@ -416,6 +436,9 @@ export function mapApiSportWinnerQuotes(match, {
         orientationVerified: orientation.verified,
         orientationEvidence: orientation.evidence,
         orientationConflict: orientation.conflict,
+        orientationObservationId: orientation.observationId ?? null,
+        orientationVerifiedAt: orientation.verificationTimestamp ?? null,
+        orientationCalibrationQuoteAgeMs: orientation.calibrationQuoteAgeMs ?? null,
         requiresIndependentOrientation: !orientation.verified,
         providerOutcomeRole: orientation.verified ? (teamIndex === 0 ? 'home' : 'away') : outcomeKey,
         providerOutcomeKey: outcomeKey,
@@ -439,6 +462,7 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
     webSocketFactory = null,
     webSocketUrl = 'wss://ws.api.api-sport.ru/',
     onOddsDelta = null,
+    createEventOrientationResolver = null,
     rawMarketDiagnostics = null
   } = {}) {
     super(bookmakers.map((slug) => BOOKMAKER_NAMES.get(slug) ?? slug).join(' + '));
@@ -453,6 +477,7 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
     this.webSocketFactory = webSocketFactory;
     this.webSocketUrl = webSocketUrl;
     this.onOddsDelta = typeof onOddsDelta === 'function' ? onOddsDelta : null;
+    this.createEventOrientationResolver = typeof createEventOrientationResolver === 'function' ? createEventOrientationResolver : null;
     this.rawMarketDiagnostics = rawMarketDiagnostics?.captureMatch ? rawMarketDiagnostics : null;
     this.batches = new Map();
     this.streamMatches = new Map();
@@ -568,11 +593,13 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
           return event && events.some((candidate) => matchEvents(event, candidate));
         })
       : active;
+    const eventOrientationResolver = this.getEventOrientationResolver();
     const quotes = targets.map((match) => this.freshestMatch(match)).flatMap((match) => mapApiSportWinnerQuotes(match, {
       bookmakers,
       maxStakeRub: this.maxStakeRub,
       stakeStepRub: this.stakeStepRub,
-      observedAt: match.receivedTimestamp
+      observedAt: match.receivedTimestamp,
+      eventOrientationResolver
     }));
     this.lastNormalizedQuotes = quotes.map((quote) => ({ ...quote }));
     return quotes;
@@ -580,6 +607,17 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
 
   getNormalizedQuotes() {
     return this.lastNormalizedQuotes.map((quote) => ({ ...quote }));
+  }
+
+  getEventOrientationResolver() {
+    try {
+      const resolver = this.createEventOrientationResolver?.();
+      return typeof resolver === 'function' ? resolver : null;
+    } catch {
+      // Calibration evidence is supplemental; an unavailable local store must
+      // never make provider quotes more permissive.
+      return null;
+    }
   }
 
   freshestMatch(restMatch) {
@@ -733,10 +771,12 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
   recordWsOddsDeltaTiming(message, receivedAt) {
     const matchId = String(message?.matchId ?? message?.data?.id ?? '');
     const cachedMatch = this.streamMatches.get(matchId);
+    const eventOrientationResolver = this.getEventOrientationResolver();
     const quoteSourceTimestamps = cachedMatch
       ? [...new Set(mapApiSportWinnerQuotes(cachedMatch, {
         bookmakers: this.bookmakers,
-        observedAt: receivedAt
+        observedAt: receivedAt,
+        eventOrientationResolver
       }).map((quote) => quote.sourceTimestamp).filter(Number.isFinite))].sort((a, b) => a - b)
       : [];
     const timing = {
@@ -760,7 +800,11 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
       if (board?.isBettingActive === false) this.freshnessDiagnostics.inactiveOrSuspendedBookmakerBoards += 1;
     }
     if (!cachedMatch) return [];
-    const quotes = mapApiSportWinnerQuotes(cachedMatch, { bookmakers: this.bookmakers, observedAt: receivedAt });
+    const quotes = mapApiSportWinnerQuotes(cachedMatch, {
+      bookmakers: this.bookmakers,
+      observedAt: receivedAt,
+      eventOrientationResolver: this.getEventOrientationResolver()
+    });
     const observedQuotes = [];
     let sawFreshQuote = false;
     for (const quote of quotes) {
@@ -831,11 +875,12 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
   getStatus() {
     const now = Date.now();
     const matches = [...this.batches.values()].flatMap((batch) => batch.matches).map((match) => this.freshestMatch(match));
+    const eventOrientationResolver = this.getEventOrientationResolver();
     const availability = Object.fromEntries(this.bookmakers.map((slug) => [BOOKMAKER_NAMES.get(slug) ?? slug, matches.filter((match) => match.hasBkOdds?.[slug]).length]));
     const bookmakerCoverage = Object.fromEntries(this.bookmakers.map((slug) => {
       const name = BOOKMAKER_NAMES.get(slug) ?? slug;
       const oddsEvents = matches.filter((match) => match.hasBkOdds?.[slug]).length;
-      const quotes = matches.flatMap((match) => mapApiSportWinnerQuotes(match, { bookmakers: [slug], observedAt: match.receivedTimestamp ?? now }));
+      const quotes = matches.flatMap((match) => mapApiSportWinnerQuotes(match, { bookmakers: [slug], observedAt: match.receivedTimestamp ?? now, eventOrientationResolver }));
       const freshQuotes = quotes.filter((quote) => Number.isFinite(quote.sourceTimestamp) && quote.sourceTimestamp > 0 && quote.sourceTimestamp <= now && now - quote.sourceTimestamp <= this.freshnessMs).length;
       return [name, { configured: true, configuredEvents: matches.length, rawOddsEvents: oddsEvents, oddsEvents, winnerMarkets: new Set(quotes.map((quote) => quote.providerEventId)).size, quotes: quotes.length, freshQuotes }];
     }));
@@ -852,7 +897,8 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
             : realFailure ? 'OFFLINE' : 'CONNECTING';
     const quoteCount = matches.reduce((total, match) => total + mapApiSportWinnerQuotes(match, {
       bookmakers: this.bookmakers,
-      observedAt: match.receivedTimestamp ?? now
+      observedAt: match.receivedTimestamp ?? now,
+      eventOrientationResolver
     }).length, 0);
     return {
       source: this.streamConnected ? 'api-sport-websocket' : 'api-sport-rest',
