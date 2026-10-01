@@ -36,7 +36,7 @@ async function load() {
     const [opportunities, diagnostics, quality, settings, history, health, events, funnel, marathonOrientation] = await Promise.all([
       api('/api/opportunities'), api('/api/diagnostics?limit=100'), api('/api/quality?limit=100'),
       api('/api/settings'), api('/api/history'), api('/api/health'), api('/api/events'),
-      api('/api/diagnostics/funnel').catch(() => null), api('/api/marathon-orientation/candidates').catch(() => [])
+      api('/api/diagnostics/funnel').catch(() => null), api('/api/bookmaker-orientation/candidates').catch(() => api('/api/marathon-orientation/candidates').catch(() => []))
     ]);
     acceptSnapshot(state, { ...opportunities, diagnostics, quality, events });
     state.settings = settings;
@@ -68,15 +68,15 @@ function renderMarathonOrientation() {
   const rows = Array.isArray(state.marathonOrientation) ? state.marathonOrientation : [];
   count.textContent = String(rows.length);
   if (!rows.length) {
-    list.innerHTML = '<div class="empty-inline">No current Marathon Result (2 way) pairs.</div>';
+    list.innerHTML = '<div class="empty-inline">No current bookmaker orientation pairs.</div>';
     return;
   }
   list.innerHTML = rows.map((row) => `<article class="marathon-orientation-card">
-    <div class="card-head"><div class="card-badges"><span class="phase-badge">${escapeHtml(String(row.phase ?? 'UNKNOWN'))}</span><span class="state-badge ${row.fresh ? 'detected' : 'stale'}">${escapeHtml(row.status ?? 'STALE')}</span></div><span class="card-source">${row.orientationVerified ? 'EVENT VERIFIED ONLY' : 'NOT ACTIONABLE'}</span></div>
+    <div class="card-head"><div class="card-badges"><span class="phase-badge">${escapeHtml(String(row.phase ?? 'UNKNOWN'))}</span><span class="state-badge ${row.fresh ? 'detected' : 'stale'}">${escapeHtml(row.status ?? 'STALE')}</span></div><span class="card-source">${escapeHtml(String(row.bookmaker ?? 'BOOKMAKER').toUpperCase())} — ${row.orientationVerified ? 'EVENT VERIFIED ONLY' : 'ORIENTATION REQUIRED'}</span></div>
     <h3>${escapeHtml(row.discipline ?? 'Esports')} · ${escapeHtml(row.providerEventId ?? '—')}</h3>
     <p class="workspace-note">Event teams${row.orientationVerified ? '' : ' (orientation not assigned)'}: Home/event side: <b>${escapeHtml(row.homeTeam ?? '—')}</b> · Away/event side: <b>${escapeHtml(row.awayTeam ?? '—')}</b></p>
-    <div class="workspace-kv"><span>Marathon w1 <b>${numberOrDash(row.w1?.odds)}</b></span><span>Marathon w2 <b>${numberOrDash(row.w2?.odds)}</b></span><span>Quote age <b>${formatAge(row.quoteAgeMs)}</b></span><span>Orientation <b>${row.orientationVerified ? 'VERIFIED FOR THIS EVENT ONLY' : 'UNVERIFIED'}</b></span></div>
-    ${row.orientationVerified ? `<p class="workspace-note">Marathon orientation verified for this event only: w1 → <b>${escapeHtml(row.w1Team ?? '—')}</b>; w2 → <b>${escapeHtml(row.w2Team ?? '—')}</b>. This is not a bookmaker-global rule.</p>` : ''}
+    <div class="workspace-kv"><span>${escapeHtml(String(row.bookmaker ?? 'Bookmaker'))} w1 <b>${numberOrDash(row.w1?.odds)}</b></span><span>${escapeHtml(String(row.bookmaker ?? 'Bookmaker'))} w2 <b>${numberOrDash(row.w2?.odds)}</b></span><span>Quote age <b>${formatAge(row.quoteAgeMs)}</b></span><span>Orientation <b>${row.orientationVerified ? 'VERIFIED FOR THIS EVENT ONLY' : 'UNVERIFIED'}</b></span></div>
+    ${row.orientationVerified ? `<p class="workspace-note">${escapeHtml(String(row.bookmaker ?? 'Bookmaker'))} orientation verified for this event only: w1 → <b>${escapeHtml(row.w1Team ?? '—')}</b>; w2 → <b>${escapeHtml(row.w2Team ?? '—')}</b>. This is not a bookmaker-global rule.</p>` : ''}
     <label class="orientation-field">Team shown as first outcome<input data-marathon-first-team data-id="${escapeHtml(row.candidateId)}" placeholder="Enter Marathon's first outcome team" /></label>
     <div class="workspace-kv"><label>Actual home odds<input type="number" min="1.01" step="0.01" data-marathon-home-odds data-id="${escapeHtml(row.candidateId)}" /></label><label>Actual away odds<input type="number" min="1.01" step="0.01" data-marathon-away-odds data-id="${escapeHtml(row.candidateId)}" /></label></div>
     <label class="orientation-field">Note (optional)<input data-marathon-note data-id="${escapeHtml(row.candidateId)}" /></label>
@@ -226,10 +226,15 @@ function workspaceDetailTemplate(item) {
 }
 
 function marathonOrientationTemplate(item) {
-  if (String(item.bookmaker?.name ?? '').toLowerCase() !== 'marathon' || item.bookmaker?.orientationVerified === true) return '';
-  const row = state.marathonOrientation.find((candidate) => candidate.candidates?.includes(item.id) || candidate.candidateId === item.id || String(candidate.providerEventId ?? '') === String(item.providerEventId ?? ''));
+  const bookmakerSlug = String(item.bookmaker?.slug ?? item.bookmaker?.name ?? '').toLowerCase();
+  if (!['marathon', 'melbet', 'pari'].includes(bookmakerSlug) || item.bookmaker?.orientationVerified === true) return '';
+  const row = state.marathonOrientation.find((candidate) => {
+    const sameBookmaker = String(candidate.bookmakerSlug ?? candidate.bookmaker ?? '').toLowerCase() === bookmakerSlug;
+    return sameBookmaker && (candidate.candidates?.includes(item.id) || candidate.candidateId === item.id || String(candidate.providerEventId ?? '') === String(item.providerEventId ?? ''));
+  });
   if (!row) return '';
-  return `<section class="workspace-card marathon-orientation-card"><div class="section-head"><h3>MARATHON ORIENTATION</h3><span>${row.orientationVerified ? 'EVENT VERIFIED ONLY' : 'NOT ACTIONABLE'}</span></div><p class="workspace-note">Verify which team Marathon displays as the first Result outcome. This records evidence only and never creates a bookmaker-global rule.</p><div class="workspace-kv"><span>Marathon w1 <b>${numberOrDash(row.w1Odds)}</b></span><span>Marathon w2 <b>${numberOrDash(row.w2Odds)}</b></span><span>Quote age <b>${formatAge(row.quoteAgeMs)}</b></span></div>${row.orientationVerified ? `<p class="workspace-note">Verified for this event only: w1 → <b>${escapeHtml(row.w1Team ?? '—')}</b>; w2 → <b>${escapeHtml(row.w2Team ?? '—')}</b>.</p>` : ''}<div class="orientation-actions"><button class="primary-button" data-marathon-verify data-choice="home" data-id="${escapeHtml(row.candidateId)}">W1 = ${escapeHtml(row.homeTeam ?? 'HOME')}</button><button class="action-button" data-marathon-verify data-choice="away" data-id="${escapeHtml(row.candidateId)}">W1 = ${escapeHtml(row.awayTeam ?? 'AWAY')}</button><button class="action-button" data-marathon-verify data-choice="inconclusive" data-id="${escapeHtml(row.candidateId)}">INCONCLUSIVE</button></div><label class="orientation-field">Actual home odds<input type="number" min="1.01" step="0.01" data-marathon-home-odds data-id="${escapeHtml(row.candidateId)}" value="${escapeHtml(row.homeOdds ?? '')}" /></label><label class="orientation-field">Actual away odds<input type="number" min="1.01" step="0.01" data-marathon-away-odds data-id="${escapeHtml(row.candidateId)}" value="${escapeHtml(row.awayOdds ?? '')}" /></label><label class="orientation-field">Note (optional)<input data-marathon-note data-id="${escapeHtml(row.candidateId)}" /></label></section>`;
+  const name = String(row.bookmaker ?? item.bookmaker?.name ?? bookmakerSlug).toUpperCase();
+  return `<section class="workspace-card marathon-orientation-card"><div class="section-head"><h3>${escapeHtml(name)} — ORIENTATION REQUIRED</h3><span>${row.orientationVerified ? 'EVENT VERIFIED ONLY' : 'NOT ACTIONABLE'}</span></div><p class="workspace-note">Verify which team ${escapeHtml(name)} displays as the first Result outcome. This records evidence only and never creates a bookmaker-global rule.</p><div class="workspace-kv"><span>${escapeHtml(name)} w1 <b>${numberOrDash(row.w1Odds)}</b></span><span>${escapeHtml(name)} w2 <b>${numberOrDash(row.w2Odds)}</b></span><span>Quote age <b>${formatAge(row.quoteAgeMs)}</b></span></div>${row.orientationVerified ? `<p class="workspace-note">Verified for this event only: w1 → <b>${escapeHtml(row.w1Team ?? '—')}</b>; w2 → <b>${escapeHtml(row.w2Team ?? '—')}</b>.</p>` : ''}<div class="orientation-actions"><button class="primary-button" data-marathon-verify data-choice="home" data-id="${escapeHtml(row.candidateId)}">W1 = ${escapeHtml(row.homeTeam ?? 'HOME')}</button><button class="action-button" data-marathon-verify data-choice="away" data-id="${escapeHtml(row.candidateId)}">W1 = ${escapeHtml(row.awayTeam ?? 'AWAY')}</button><button class="action-button" data-marathon-verify data-choice="inconclusive" data-id="${escapeHtml(row.candidateId)}">INCONCLUSIVE</button></div><label class="orientation-field">Actual home odds<input type="number" min="1.01" step="0.01" data-marathon-home-odds data-id="${escapeHtml(row.candidateId)}" value="${escapeHtml(row.homeOdds ?? '')}" /></label><label class="orientation-field">Actual away odds<input type="number" min="1.01" step="0.01" data-marathon-away-odds data-id="${escapeHtml(row.candidateId)}" value="${escapeHtml(row.awayOdds ?? '')}" /></label><label class="orientation-field">Note (optional)<input data-marathon-note data-id="${escapeHtml(row.candidateId)}" /></label></section>`;
 }
 
 function workspaceSizingTemplate(item) {
@@ -258,9 +263,9 @@ async function verifyMarathonOrientation(candidateId, choice = null) {
   const actualFirstOutcomeTeam = choice === 'home' ? row?.homeTeam : choice === 'away' ? row?.awayTeam : choice === 'inconclusive' ? '' : first;
   if (choice && !row) return showToast('Marathon candidate is no longer available.', true);
   try {
-    await api('/api/marathon-orientation/verify', { method: 'POST', body: JSON.stringify({ candidateId, actualFirstOutcomeTeam, actualHomeOdds: homeOdds, actualAwayOdds: awayOdds, note }) });
+    await api('/api/bookmaker-orientation/verify', { method: 'POST', body: JSON.stringify({ candidateId, bookmakerSlug: row?.bookmakerSlug, actualFirstOutcomeTeam, actualHomeOdds: homeOdds, actualAwayOdds: awayOdds, note }) });
     await load();
-    showToast('Marathon orientation evidence saved. Actionability remains blocked.');
+    showToast('Event-specific orientation evidence saved. Actionability remains blocked.');
   } catch (error) { showToast(error.message, true); }
 }
 

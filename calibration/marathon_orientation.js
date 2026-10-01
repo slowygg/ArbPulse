@@ -17,6 +17,8 @@ export const MARATHON_ORIENTATION_CLASSIFICATIONS = Object.freeze([
   'INCONCLUSIVE'
 ]);
 
+export const BOOKMAKER_ORIENTATION_SLUGS = Object.freeze(['marathon', 'melbet', 'pari']);
+
 const EVENT_VERIFIED_CLASSIFICATIONS = new Set(['W1_HOME_W2_AWAY', 'W1_AWAY_W2_HOME']);
 
 /**
@@ -24,10 +26,11 @@ const EVENT_VERIFIED_CLASSIFICATIONS = new Set(['W1_HOME_W2_AWAY', 'W1_AWAY_W2_H
  * teams. It intentionally never generalizes an observation to another
  * Marathon event, even when the team names happen to be identical.
  */
-export function createMarathonEventOrientationResolver(observations = [], { maxQuoteAgeMs = 15_000 } = {}) {
+export function createBookmakerEventOrientationResolver(observations = [], { maxQuoteAgeMs = 15_000, bookmakers = BOOKMAKER_ORIENTATION_SLUGS } = {}) {
   const rows = Array.isArray(observations) ? observations.filter((row) => row && typeof row === 'object') : [];
   return ({ bookmakerSlug, providerEventId, homeTeam, awayTeam, providerOutcomeKey } = {}) => {
-    if (String(bookmakerSlug ?? '').toLowerCase() !== 'marathon') return null;
+    const bookmaker = String(bookmakerSlug ?? '').toLowerCase();
+    if (!bookmakers.map((value) => String(value).toLowerCase()).includes(bookmaker)) return null;
     const outcomeKey = String(providerOutcomeKey ?? '').toLowerCase();
     if (outcomeKey !== 'w1' && outcomeKey !== 'w2') return null;
     const eventId = String(providerEventId ?? '');
@@ -39,6 +42,7 @@ export function createMarathonEventOrientationResolver(observations = [], { maxQ
       const age = finite(row.quoteAgeMs);
       return EVENT_VERIFIED_CLASSIFICATIONS.has(recordedClassification)
         && classifyMarathonOrientation(row) === recordedClassification
+        && String(row.bookmakerSlug ?? row.bookmaker ?? 'marathon').toLowerCase() === bookmaker
         && String(row.providerEventId ?? '') === eventId
         && normalize(row.homeTeam) === home
         && normalize(row.awayTeam) === away
@@ -62,26 +66,32 @@ export function createMarathonEventOrientationResolver(observations = [], { maxQ
   };
 }
 
+export function createMarathonEventOrientationResolver(observations = [], options = {}) {
+  return createBookmakerEventOrientationResolver(observations, { ...options, bookmakers: ['marathon'] });
+}
+
 /**
  * Builds evidence-only Marathon pairs from normalized provider quotes.  This
  * intentionally runs before Polymarket matching: w1/w2 are provider outcome
  * identities, not team orientation.
  */
-export function buildMarathonOrientationCandidates(quotes = [], { now = Date.now(), maxQuoteAgeMs = 15_000, eventOrientationResolver = null } = {}) {
+export function buildBookmakerOrientationCandidates(quotes = [], { now = Date.now(), maxQuoteAgeMs = 15_000, eventOrientationResolver = null, bookmakers = BOOKMAKER_ORIENTATION_SLUGS } = {}) {
   const grouped = new Map();
   for (const quote of Array.isArray(quotes) ? quotes : []) {
-    if (String(quote?.bookmakerSlug ?? '').toLowerCase() !== 'marathon') continue;
+    const bookmakerSlug = String(quote?.bookmakerSlug ?? '').toLowerCase();
+    if (!bookmakers.map((value) => String(value).toLowerCase()).includes(bookmakerSlug)) continue;
     const outcomeKey = String(quote.providerOutcomeKey ?? quote.outcomeId ?? '').toLowerCase();
     if (outcomeKey !== 'w1' && outcomeKey !== 'w2') continue;
     const providerEventId = quote.providerEventId ?? quote.eventId;
     if (!providerEventId) continue;
     const marketId = quote.marketId ?? quote.bookmakerMarketId ?? 'match-winner';
-    const key = `${providerEventId}|${marketId}`;
+    const key = `${bookmakerSlug}|${providerEventId}|${marketId}`;
     const row = grouped.get(key) ?? {
-      candidateId: `MARATHON-${providerEventId}-${marketId}`,
+      candidateId: `${bookmakerSlug.toUpperCase()}-${providerEventId}-${marketId}`,
       providerEventId: String(providerEventId),
       marketId,
-      bookmaker: 'Marathon',
+      bookmaker: quote.bookmakerName ?? bookmakerSlug,
+      bookmakerSlug,
       discipline: quote.discipline ?? quote.sport ?? null,
       phase: quote.phase ?? null,
       homeTeam: quote.homeTeam ?? null,
@@ -101,7 +111,7 @@ export function buildMarathonOrientationCandidates(quotes = [], { now = Date.now
       }
       : typeof eventOrientationResolver === 'function'
         ? eventOrientationResolver({
-          bookmakerSlug: quote.bookmakerSlug,
+          bookmakerSlug,
           providerEventId,
           homeTeam: quote.homeTeam,
           awayTeam: quote.awayTeam,
@@ -156,6 +166,10 @@ export function buildMarathonOrientationCandidates(quotes = [], { now = Date.now
   }).sort((a, b) => (a.fresh === b.fresh ? (a.quoteAgeMs ?? Infinity) - (b.quoteAgeMs ?? Infinity) : a.fresh ? -1 : 1));
 }
 
+export function buildMarathonOrientationCandidates(quotes = [], options = {}) {
+  return buildBookmakerOrientationCandidates(quotes, { ...options, bookmakers: ['marathon'] });
+}
+
 export function classifyMarathonOrientation({ homeTeam, awayTeam, actualFirstOutcomeTeam, actualHomeOdds, actualAwayOdds } = {}) {
   const home = normalize(homeTeam);
   const away = normalize(awayTeam);
@@ -178,6 +192,7 @@ function sanitizeObservation(input = {}, now = Date.now()) {
     observationId: safe(input.observationId) ?? `MAR-ORIENT-${recordedAt}-${safe(input.providerEventId) ?? 'unknown'}`,
     recordedAt,
     verificationTimestamp: finite(input.verificationTimestamp) ?? recordedAt,
+    bookmakerSlug: safe(input.bookmakerSlug ?? input.bookmaker)?.toLowerCase() ?? 'marathon',
     providerEventId: safe(input.providerEventId),
     phase: ['LIVE', 'PREMATCH'].includes(String(input.phase ?? '').toUpperCase()) ? String(input.phase).toUpperCase() : 'UNKNOWN',
     discipline: safe(input.discipline),
@@ -235,6 +250,50 @@ export class MarathonOrientationStore {
       mismatches: count('MISMATCH'),
       inconclusive: count('INCONCLUSIVE'),
       eventsChecked: new Set(rows.map((row) => row.providerEventId).filter(Boolean)).size,
+      observations: rows
+    };
+  }
+}
+
+export class BookmakerOrientationStore {
+  constructor({ file = 'data/calibration/bookmaker-orientation.jsonl', now = () => Date.now(), bookmakers = BOOKMAKER_ORIENTATION_SLUGS } = {}) {
+    this.file = file;
+    this.now = now;
+    this.bookmakers = new Set(bookmakers.map((value) => String(value).toLowerCase()));
+  }
+
+  append(input) {
+    const bookmakerSlug = String(input?.bookmakerSlug ?? input?.bookmaker ?? '').toLowerCase();
+    if (!this.bookmakers.has(bookmakerSlug)) throw new Error('UNSUPPORTED_ORIENTATION_BOOKMAKER');
+    const row = sanitizeObservation({ ...input, bookmakerSlug }, this.now());
+    mkdirSync(dirname(this.file), { recursive: true });
+    appendFileSync(this.file, `${JSON.stringify(row)}\n`, 'utf8');
+    return row;
+  }
+
+  list() {
+    if (!existsSync(this.file)) return [];
+    return readFileSync(this.file, 'utf8').split(/\r?\n/).filter(Boolean).flatMap((line) => {
+      try { return [JSON.parse(line)]; } catch { return []; }
+    });
+  }
+
+  createEventOrientationResolver(options = {}) {
+    return createBookmakerEventOrientationResolver(this.list(), { ...options, bookmakers: [...this.bookmakers] });
+  }
+
+  report() {
+    const rows = this.list();
+    const count = (classification) => rows.filter((row) => row.classification === classification).length;
+    return {
+      totalChecks: rows.length,
+      liveChecks: rows.filter((row) => row.phase === 'LIVE').length,
+      prematchChecks: rows.filter((row) => row.phase === 'PREMATCH').length,
+      w1HomeW2Away: count('W1_HOME_W2_AWAY'),
+      w1AwayW2Home: count('W1_AWAY_W2_HOME'),
+      mismatches: count('MISMATCH'),
+      inconclusive: count('INCONCLUSIVE'),
+      eventsChecked: new Set(rows.map((row) => `${row.bookmakerSlug}:${row.providerEventId}`).filter(Boolean)).size,
       observations: rows
     };
   }

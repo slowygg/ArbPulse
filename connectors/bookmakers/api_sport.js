@@ -376,10 +376,10 @@ export function mapApiSportWinnerQuotes(match, {
       // enough to normalize, regardless of how the stake array is ordered.
       if (!outcomeKey) return;
       const providerOrientation = resolveApiSportOrientation(match, stake, market, index);
-      // Only a manually observed record for this exact Marathon provider event
+      // Only a manually observed record for this exact provider event/bookmaker
       // and this exact home/away pair can lift opaque W1/W2 orientation.
       // Provider conflicts still fail closed rather than being overwritten.
-      const manualOrientation = bookmakerSlug === 'marathon' && typeof eventOrientationResolver === 'function' && !providerOrientation.verified && !providerOrientation.conflict
+      const manualOrientation = ['marathon', 'melbet', 'pari'].includes(bookmakerSlug) && typeof eventOrientationResolver === 'function' && !providerOrientation.verified && !providerOrientation.conflict
         ? eventOrientationResolver?.({
           bookmakerSlug,
           providerEventId: event.providerEventId,

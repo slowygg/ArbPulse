@@ -9,7 +9,7 @@ import { CbrFxProvider } from '../fx/cbr.js';
 import { createWsOddsRefreshScheduler } from './ws_refresh_scheduler.js';
 import { createRealtimeRefreshState } from './realtime_refresh_state.js';
 import { filterOpportunityFeed } from '../utils/opportunity-feed.js';
-import { MarathonOrientationStore, buildMarathonOrientationCandidates } from '../calibration/marathon_orientation.js';
+import { MarathonOrientationStore, BookmakerOrientationStore, buildBookmakerOrientationCandidates, createBookmakerEventOrientationResolver } from '../calibration/marathon_orientation.js';
 import { normalizeBrowserTiming, summarizeBrowserTimings } from '../diagnostics/browser_timing.js';
 import { EvidenceStoreMaintenance } from '../storage/evidence_store_maintenance.js';
 
@@ -80,6 +80,7 @@ const evidenceJournal = new LiveEvidenceJournal({
   depthLevels: settings.evidenceJournalDepthLevels
 });
 const marathonOrientationStore = new MarathonOrientationStore();
+const bookmakerOrientationStore = new BookmakerOrientationStore();
 let polymarketRefreshScheduler = null;
 const apiSportConnector = new ApiSportBookmakerConnector({
   apiKey: settings.apiSportApiKey,
@@ -88,7 +89,10 @@ const apiSportConnector = new ApiSportBookmakerConnector({
   horizonDays: settings.apiSportHorizonDays,
   maxStakeRub: settings.apiSportMaxStakeRub,
   freshnessMs: settings.maxQuoteAgeMs,
-  createEventOrientationResolver: () => marathonOrientationStore.createEventOrientationResolver({ maxQuoteAgeMs: settings.maxQuoteAgeMs }),
+  createEventOrientationResolver: () => createBookmakerEventOrientationResolver(
+    [...marathonOrientationStore.list(), ...bookmakerOrientationStore.list()],
+    { maxQuoteAgeMs: settings.maxQuoteAgeMs }
+  ),
   webSocketFactory: (url) => new WebSocket(url),
   rawMarketDiagnostics: new ApiSportRawMarketCapture({
     enabled: settings.paperMode === true && settings.liveTradingEnabled !== true && settings.autoExecution !== true,
@@ -218,14 +222,22 @@ const publicOpportunityHistory = (now = Date.now()) => filterOpportunityFeed(
   settings.minOpportunityEdge
 );
 
-function marathonOrientationCandidates() {
-  return buildMarathonOrientationCandidates(
+function bookmakerOrientationCandidates(bookmakers = ['marathon', 'melbet', 'pari']) {
+  return buildBookmakerOrientationCandidates(
     bookmakerConnector.getNormalizedQuotes?.() ?? [],
     {
       maxQuoteAgeMs: settings.maxQuoteAgeMs,
-      eventOrientationResolver: marathonOrientationStore.createEventOrientationResolver({ maxQuoteAgeMs: settings.maxQuoteAgeMs })
+      bookmakers,
+      eventOrientationResolver: createBookmakerEventOrientationResolver(
+        [...marathonOrientationStore.list(), ...bookmakerOrientationStore.list()],
+        { maxQuoteAgeMs: settings.maxQuoteAgeMs }
+      )
     }
   );
+}
+
+function marathonOrientationCandidates() {
+  return bookmakerOrientationCandidates(['marathon']);
 }
 
 function recordPipelineTiming(trigger, detectorTiming, publishedAt) {
@@ -483,17 +495,27 @@ async function handleApi(request, response, url) {
   if (request.method === 'GET' && pathname === '/api/calibration/report') return json(response, 200, calibrationStore.report());
   if (request.method === 'GET' && pathname === '/api/marathon-orientation/candidates') return json(response, 200, marathonOrientationCandidates());
   if (request.method === 'GET' && pathname === '/api/marathon-orientation/report') return json(response, 200, marathonOrientationStore.report());
-  if (request.method === 'POST' && pathname === '/api/marathon-orientation/verify') {
+  if (request.method === 'GET' && pathname === '/api/bookmaker-orientation/candidates') return json(response, 200, bookmakerOrientationCandidates());
+  if (request.method === 'GET' && pathname === '/api/bookmaker-orientation/report') return json(response, 200, {
+    marathon: marathonOrientationStore.report(),
+    other: bookmakerOrientationStore.report()
+  });
+  if (request.method === 'POST' && (pathname === '/api/marathon-orientation/verify' || pathname === '/api/bookmaker-orientation/verify')) {
     if (!settings.paperMode || settings.liveTradingEnabled || settings.autoExecution) return json(response, 409, { error: 'PAPER_MODE_REQUIRED' });
     const payload = await readJson(request);
-    const candidates = marathonOrientationCandidates();
+    const requestedBookmaker = String(payload.bookmakerSlug ?? payload.bookmaker ?? '').toLowerCase();
+    const candidates = pathname === '/api/marathon-orientation/verify'
+      ? marathonOrientationCandidates()
+      : bookmakerOrientationCandidates();
     const candidate = candidates.find((row) => row.candidateId === String(payload.candidateId ?? ''));
-    if (!candidate) return json(response, 404, { error: 'MARATHON_CANDIDATE_NOT_FOUND' });
-    const row = marathonOrientationStore.append({
+    if (!candidate || (requestedBookmaker && candidate.bookmakerSlug !== requestedBookmaker)) return json(response, 404, { error: 'ORIENTATION_CANDIDATE_NOT_FOUND' });
+    const store = candidate.bookmakerSlug === 'marathon' ? marathonOrientationStore : bookmakerOrientationStore;
+    const row = store.append({
       ...candidate,
+      bookmakerSlug: candidate.bookmakerSlug,
       actualFirstOutcomeTeam: payload.actualFirstOutcomeTeam,
-      actualHomeOdds: payload.actualHomeOdds,
-      actualAwayOdds: payload.actualAwayOdds,
+      actualHomeOdds: payload.actualHomeOdds ?? candidate.w1Odds,
+      actualAwayOdds: payload.actualAwayOdds ?? candidate.w2Odds,
       verificationTimestamp: payload.verificationTimestamp,
       note: payload.note
     });
@@ -502,7 +524,7 @@ async function handleApi(request, response, url) {
     // enables execution; it only refreshes the existing local opportunity view.
     let refreshed = false;
     try { await detector.refresh(); refreshed = true; } catch { /* Evidence is saved even if a refresh is temporarily unavailable. */ }
-    return json(response, 200, { observation: row, report: marathonOrientationStore.report(), refreshed });
+    return json(response, 200, { observation: row, report: store.report(), refreshed });
   }
   if (request.method === 'GET' && pathname === '/api/analysis') { const { loadEvidence } = await import('../scripts/paper-evidence.js'); return json(response, 200, await loadEvidence()); }
   if (request.method === 'GET' && pathname === '/api/calibration/latest') return json(response, 200, calibrationStore.listUnresolved());
