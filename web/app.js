@@ -10,7 +10,7 @@ const state = {
   events: { bookmaker: [], polymarket: [], commonEventCount: 0 }, settings: null, stats: null,
   health: null, funnel: null, plan: null, socket: null, reconnectTimer: null,
   lastHeartbeatAt: 0, lastDataAt: 0, activity: [], opportunityStates: new Map(), providerStates: new Map(),
-  filters: loadStoredFilters()
+  filters: loadStoredFilters(), selectedOpportunityId: null
 };
 const $ = (selector) => document.querySelector(selector);
 const rub = new Intl.NumberFormat('ru-RU', { style: 'currency', currency: 'RUB', maximumFractionDigits: 0 });
@@ -136,10 +136,90 @@ function renderCards() {
   $('#blocked-visible-count').textContent = blockedRows.length;
   $('#opportunities').innerHTML = confirmedRows.length ? confirmedRows.map(cardTemplate).join('') : emptyStateTemplate();
   $('#blocked-opportunities').innerHTML = blockedRows.length ? blockedRows.map(cardTemplate).join('') : '<div class="empty-cards"><h3>No blocked candidates right now</h3><p>Fresh positive candidates that fail mapping, orientation, liquidity or another safety check will appear here.</p></div>';
+  renderWorkspace(rows);
   document.querySelectorAll('[data-action="inspect"]').forEach((button) => button.addEventListener('click', () => prepare(button.dataset.id)));
   document.querySelectorAll('[data-action="bookmaker"]').forEach((button) => button.addEventListener('click', () => openBookmaker(button.dataset.id)));
   document.querySelectorAll('[data-action="polymarket"]').forEach((button) => button.addEventListener('click', () => openPolymarket(button.dataset.id)));
   document.querySelectorAll('[data-action="copy"]').forEach((button) => button.addEventListener('click', () => copyOpportunity(button.dataset.id)));
+}
+
+function workspaceState(item) {
+  if (item.status === 'EXECUTABLE') return 'EXECUTABLE';
+  if (item.status === 'UNVERIFIED_MAPPING' || ['BLOCKED', 'SUSPICIOUS', 'INVALID'].includes(item.status)) return 'BLOCKED';
+  if (item.status === 'STALE') return 'EXPIRED';
+  if (item.status === 'VERIFIED') return 'VERIFIED';
+  return 'DETECTED';
+}
+
+function renderWorkspace(rows) {
+  const feed = $('#workspace-feed-list');
+  const detail = $('#selected-opportunity');
+  const count = $('#workspace-feed-count');
+  if (!feed || !detail) return;
+  count.textContent = rows.length;
+  if (!rows.length) {
+    feed.innerHTML = '<div class="empty-inline">No opportunities above the 3% raw-edge feed threshold.</div>';
+    detail.innerHTML = '<div class="empty-inline">Waiting for an opportunity that passes the feed filter.</div>';
+    return;
+  }
+  if (!rows.some((item) => item.id === state.selectedOpportunityId)) state.selectedOpportunityId = rows[0].id;
+  feed.innerHTML = rows.map((item) => {
+    const selected = item.id === state.selectedOpportunityId;
+    const phase = normalizePhase(item.phase, item.startsAt);
+    return `<button type="button" class="workspace-feed-item ${selected ? 'selected' : ''}" data-workspace-select="${escapeHtml(item.id)}"><span class="workspace-feed-top"><b>${escapeHtml(item.homeTeam ?? '—')} <i>vs</i> ${escapeHtml(item.awayTeam ?? '—')}</b><em class="phase-badge ${phase}">${phase.toUpperCase()}</em></span><span class="workspace-feed-bottom"><span>${escapeHtml(item.bookmaker?.name ?? 'Bookmaker')} · ${escapeHtml(item.bookmaker?.outcome ?? '—')}</span><strong>${pct(item.rawArbRoiPct)}</strong><small>${formatAge(item.quoteAgeMs)} · ${workspaceState(item)}</small></span></button>`;
+  }).join('');
+  detail.innerHTML = workspaceDetailTemplate(rows.find((item) => item.id === state.selectedOpportunityId));
+  feed.querySelectorAll('[data-workspace-select]').forEach((button) => button.addEventListener('click', () => { state.selectedOpportunityId = button.dataset.workspaceSelect; renderWorkspace(rows); }));
+  bindWorkspaceDetailActions();
+  populateWorkspaceControls();
+}
+
+function workspaceDetailTemplate(item) {
+  if (!item) return '<div class="empty-inline">Select an opportunity to inspect its two-leg economics.</div>';
+  const phase = normalizePhase(item.phase, item.startsAt);
+  const currentState = workspaceState(item);
+  const raw = Number(item.rawArbRoiPct);
+  const preview = Number(item.previewRoiPct ?? item.executableGuaranteedRoiPct);
+  const bestAsk = Number(item.polymarketPrice ?? item.bestAsk);
+  const liquidity = Number(item.availableLiquidityUsdc);
+  const verified = currentState === 'EXECUTABLE' || currentState === 'VERIFIED';
+  const bookmakerUrl = item.bookmaker?.url;
+  const polymarketUrl = item.polymarket?.url;
+  return `<div class="selected-head"><div><p class="eyebrow">SELECTED OPPORTUNITY</p><h2>${escapeHtml(item.homeTeam ?? '—')} <span>vs</span> ${escapeHtml(item.awayTeam ?? '—')}</h2><p>${escapeHtml(disciplineLabel(normalizeDiscipline(item.discipline ?? item.sport)))} · ${escapeHtml(item.marketType ?? 'Match Winner')} · ${escapeHtml(item.bookmaker?.outcome ?? '—')}</p></div><div class="selected-state"><span class="phase-badge ${phase}">${phase.toUpperCase()}</span><b class="workspace-state ${currentState.toLowerCase()}">${currentState}</b></div></div><div class="workspace-metrics"><div><small>RAW EDGE</small><strong>${pct(raw)}</strong></div><div><small>PREVIEW EDGE</small><strong>${Number.isFinite(preview) ? pct(preview) : 'N/A'}</strong></div><div><small>QUOTE AGE</small><strong>${formatAge(item.quoteAgeMs)}</strong></div><div><small>BOOK ODDS</small><strong>${numberOrDash(item.bookmaker?.odds)}</strong></div><div><small>PM PRICE</small><strong>${numberOrDash(bestAsk)}</strong></div><div><small>PM LIQUIDITY</small><strong>${Number.isFinite(liquidity) ? `${decimal.format(liquidity)} USDC` : 'N/A'}</strong></div></div><div class="workspace-panels"><section class="workspace-card"><div class="section-head"><h3>SIZING PREVIEW</h3><span>PAPER ONLY</span></div>${workspaceSizingTemplate(item)}</section><section class="workspace-card"><div class="section-head"><h3>POLYMARKET ORDERBOOK</h3><span>${polymarketUrl ? 'LINK AVAILABLE' : 'LOCAL DATA'}</span></div><div class="workspace-kv"><span>Best ask <b>${numberOrDash(item.bestAsk)}</b></span><span>Depth <b>${Number.isFinite(liquidity) ? `${decimal.format(liquidity)} USDC` : 'N/A'}</b></span><span>VWAP <b>${numberOrDash(item.vwap)}</b></span><span>Required shares <b>${numberOrDash(item.polymarketShares)}</b></span><span>Required cost <b>${Number.isFinite(Number(item.polymarketCostUsd ?? item.polymarketCostUsdc)) ? `${decimal.format(Number(item.polymarketCostUsd ?? item.polymarketCostUsdc))} USD` : 'N/A'}</b></span></div></section></div><section class="workspace-actions"><button class="primary-button" data-workspace-action="verify" data-id="${escapeHtml(item.id)}">VERIFY</button><button class="action-button" data-workspace-action="bookmaker" data-id="${escapeHtml(item.id)}" ${bookmakerUrl ? '' : 'disabled'}>OPEN BOOKMAKER</button><button class="action-button" data-workspace-action="prepare" data-id="${escapeHtml(item.id)}" ${verified ? '' : 'disabled'}>PREPARE POLYMARKET</button></section><div class="workspace-reason ${currentState === 'BLOCKED' ? 'blocked' : ''}">${currentState === 'BLOCKED' ? `<b>BLOCKED</b> · ${escapeHtml(item.reason ?? 'Safety checks have not passed.')}` : 'PAPER preview only. No orders are submitted.'}</div>`;
+}
+
+function workspaceSizingTemplate(item) {
+  const available = item.sizingPreviewAvailable === true;
+  if (!available) return `<div class="workspace-unavailable">${escapeHtml(item.sizingPreviewUnavailableReason ?? item.reason ?? 'Sizing unavailable: required FX or liquidity data is missing.')}</div>`;
+  const costUsd = Number(item.polymarketCostUsd ?? item.polymarketCostUsdc);
+  return `<div class="workspace-kv"><span>Working capital <b>${moneyOrDash(Number(item.workingCapitalRub))}</b></span><span>Bookmaker stake <b>${moneyOrDash(Number(item.bookmakerStakeRub))}</b></span><span>PM cost USD <b>${Number.isFinite(costUsd) ? `${decimal.format(costUsd)} USD` : 'N/A'}</b></span><span>PM cost RUB <b>${moneyOrDash(Number(item.polymarketCostRub))}</b></span><span>PM shares <b>${numberOrDash(item.polymarketShares)}</b></span><span>Bookmaker wins <b>${signedRub(Number(item.profitIfBookmakerWinsRub))}</b></span><span>Polymarket wins <b>${signedRub(Number(item.profitIfPolymarketWinsRub))}</b></span><span>Guaranteed preview <b>${signedRub(Number(item.guaranteedProfitRub))}</b></span><span>Preview ROI <b>${pct(item.previewRoiPct)}</b></span></div>`;
+}
+
+function bindWorkspaceDetailActions() {
+  document.querySelectorAll('[data-workspace-action="verify"]').forEach((button) => button.addEventListener('click', () => verifyOpportunity(button.dataset.id)));
+  document.querySelectorAll('[data-workspace-action="bookmaker"]').forEach((button) => button.addEventListener('click', () => openBookmaker(button.dataset.id)));
+  document.querySelectorAll('[data-workspace-action="prepare"]').forEach((button) => button.addEventListener('click', () => prepare(button.dataset.id)));
+}
+
+function populateWorkspaceControls() {
+  if (!state.settings) return;
+  const bank = $('#workspace-bank-rub');
+  const edge = $('#workspace-min-edge');
+  if (bank && document.activeElement !== bank) bank.value = state.settings.bankRub ?? 2_000;
+  if (edge && document.activeElement !== edge) edge.value = Number(state.settings.minOpportunityEdge ?? DEFAULT_MIN_OPPORTUNITY_EDGE) * 100;
+  const item = state.opportunities.find((candidate) => candidate.id === state.selectedOpportunityId);
+  const summary = $('#workspace-control-summary');
+  if (summary && item) summary.innerHTML = `<span>Current bookmaker stake <b>${moneyOrDash(Number(item.bookmakerStakeRub))}</b></span><span>PM amount <b>${numberOrDash(item.polymarketShares)} shares</b></span><span>Returns <b>${signedRub(Number(item.guaranteedProfitRub ?? item.executableGuaranteedProfit))}</b></span>`;
+}
+
+async function saveWorkspaceControls() {
+  const bank = Number($('#workspace-bank-rub')?.value);
+  const edge = Number($('#workspace-min-edge')?.value) / 100;
+  if (!Number.isFinite(bank) || bank < 0 || !Number.isFinite(edge) || edge < 0) return showToast('Enter valid capital and edge values.', true);
+  const button = $('#workspace-save-controls'); button.disabled = true;
+  try { state.settings = await api('/api/settings', { method: 'PUT', body: JSON.stringify({ bankRub: bank, minOpportunityEdge: edge }) }); await load(); showToast('Workspace controls applied.'); }
+  catch (error) { showToast(error.message, true); }
+  finally { button.disabled = false; }
 }
 
 function cardTemplate(item) {
@@ -411,6 +491,18 @@ async function prepare(opportunityId) {
   } catch (error) { showToast(error.message, true); }
 }
 
+async function verifyOpportunity(opportunityId) {
+  const button = document.querySelector(`[data-workspace-action="verify"][data-id="${CSS.escape(opportunityId)}"]`);
+  if (button) { button.disabled = true; button.textContent = 'VERIFYING…'; }
+  try {
+    const result = await api(`/api/opportunities/${encodeURIComponent(opportunityId)}/verify`, { method: 'POST', body: '{}' });
+    const refreshed = result.opportunity ?? result;
+    state.opportunities = state.opportunities.map((item) => item.id === opportunityId ? { ...item, ...refreshed } : item);
+    renderStats(); renderCards(); showToast('Opportunity revalidated.');
+  } catch (error) { showToast(error.message, true); }
+  finally { if (button) { button.disabled = false; button.textContent = 'VERIFY'; } }
+}
+
 async function confirmExecution() {
   if (!state.plan) return;
   const button = $('#confirm-execution'); button.disabled = true; button.textContent = 'CHECKING…';
@@ -563,5 +655,6 @@ $('#settings-form').addEventListener('submit', saveSettings);
 $('#reset-paper-stats').addEventListener('click', resetPaperStats);
 $('#telegram-test').addEventListener('click', sendTelegramTest);
 $('#confirm-execution').addEventListener('click', confirmExecution);
+$('#workspace-save-controls').addEventListener('click', saveWorkspaceControls);
 
 applyFiltersToControls(); renderRoute(); renderNotificationButton(); renderRealtimeClock(); connectWebSocket(); await load();

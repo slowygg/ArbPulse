@@ -390,6 +390,13 @@ async function handleApi(request, response, url) {
     return json(response, 200, repository.listOpportunityQuality(url.searchParams.get('limit') ?? 100));
   }
   const opportunityMatch = pathname.match(/^\/api\/opportunities\/([^/]+)$/);
+  const opportunityVerifyMatch = pathname.match(/^\/api\/opportunities\/([^/]+)\/verify$/);
+  if (request.method === 'POST' && opportunityVerifyMatch) {
+    if (settings.paperMode !== true || settings.liveTradingEnabled === true || settings.autoExecution === true) return json(response, 409, { error: 'PAPER_MODE_REQUIRED' });
+    const id = decodeURIComponent(opportunityVerifyMatch[1]);
+    const opportunity = await detector.revalidate(id);
+    return opportunity ? json(response, 200, { opportunity, verifiedAt: Date.now(), revalidated: true }) : json(response, 404, { error: 'OPPORTUNITY_GONE', message: 'Opportunity is no longer available.' });
+  }
   if (request.method === 'GET' && opportunityMatch) {
     const opportunity = detector.get(decodeURIComponent(opportunityMatch[1]));
     return opportunity ? json(response, 200, opportunity) : json(response, 404, { error: 'NOT_FOUND' });

@@ -41,10 +41,15 @@
           <label>Sort<select id="sort-by"><option value="edge">Guaranteed ROI</option><option value="profit">Guaranteed profit</option><option value="freshness">Freshness</option><option value="time">Lifetime</option></select></label>
           <button class="ghost-button" id="reset-filters" type="button">Reset</button>
         </section>
-        <div class="results-heading"><div><h2>Confirmed opportunities</h2><span id="visible-count">0</span></div><small>Guaranteed metrics use backend-calculated stakes, liquidity and fees.</small></div>
-        <section id="opportunities" class="opportunity-grid" aria-live="polite"></section>
-        <div class="results-heading"><div><h2>Theoretical / blocked candidates</h2><span id="blocked-visible-count">0</span></div><small>Diagnostic only. These candidates cannot be executed until every safety check passes.</small></div>
-        <section id="blocked-opportunities" class="opportunity-grid" aria-live="polite"></section>
+        <section id="arb-workspace" class="arb-workspace" aria-label="Arbitrage workspace">
+          <aside class="workspace-feed panel"><div class="section-head"><div><p class="eyebrow">OPPORTUNITY FEED</p><h2>Markets</h2></div><span id="workspace-feed-count">0</span></div><div id="workspace-feed-list" class="workspace-feed-list"><div class="empty-inline">Waiting for opportunities…</div></div></aside>
+          <section id="selected-opportunity" class="selected-workspace panel"><div class="empty-inline">Select an opportunity to inspect its two-leg economics.</div></section>
+          <aside id="workspace-controls" class="workspace-controls panel"><div class="section-head"><div><p class="eyebrow">CALCULATOR</p><h2>Controls</h2></div><span>PAPER</span></div><label>Working capital, ₽<input id="workspace-bank-rub" type="number" min="0" step="100" /></label><label>Minimum raw edge, %<input id="workspace-min-edge" type="number" min="0" step="0.1" /></label><div id="workspace-control-summary" class="workspace-control-summary"></div><button id="workspace-save-controls" class="primary-button" type="button">APPLY CAPITAL</button><p class="workspace-note">Uses the existing calculator, FX cache, rounding and VWAP evidence. No order is submitted.</p></aside>
+        </section>
+        <div class="results-heading legacy-opportunity-results"><div><h2>Confirmed opportunities</h2><span id="visible-count">0</span></div><small>Guaranteed metrics use backend-calculated stakes, liquidity and fees.</small></div>
+        <section id="opportunities" class="opportunity-grid legacy-opportunity-results" aria-live="polite"></section>
+        <div class="results-heading legacy-opportunity-results"><div><h2>Theoretical / blocked candidates</h2><span id="blocked-visible-count">0</span></div><small>Diagnostic only. These candidates cannot be executed until every safety check passes.</small></div>
+        <section id="blocked-opportunities" class="opportunity-grid legacy-opportunity-results" aria-live="polite"></section>
         <section class="activity-panel"><div class="section-head"><div><p class="eyebrow">LIVE ACTIVITY</p><h2>Recent terminal events</h2></div><span>Last 20</span></div><div id="activity-list" class="activity-list"><div class="empty-inline">Waiting for the first update…</div></div></section>
       </section>
 
