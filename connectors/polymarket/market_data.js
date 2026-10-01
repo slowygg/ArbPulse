@@ -50,12 +50,16 @@ export function mapClobOrderBook(book, receivedTimestamp = Date.now()) {
 
 /** Applies public market-stream events to a token-indexed order-book cache. */
 export function applyMarketStreamEvent(cache, event, receivedTimestamp = Date.now()) {
+  const changed = [];
   if (event?.event_type === 'book') {
     const book = mapClobOrderBook(event, receivedTimestamp);
-    if (book.tokenId) cache.set(book.tokenId, book);
-    return;
+    if (book.tokenId) {
+      cache.set(book.tokenId, book);
+      changed.push({ tokenId: book.tokenId, sourceTimestamp: book.timestamp, receivedAt: receivedTimestamp });
+    }
+    return changed;
   }
-  if (event?.event_type !== 'price_change' || !Array.isArray(event.price_changes)) return;
+  if (event?.event_type !== 'price_change' || !Array.isArray(event.price_changes)) return changed;
   for (const change of event.price_changes) {
     const tokenId = String(change.asset_id ?? '');
     if (!tokenId) continue;
@@ -78,7 +82,9 @@ export function applyMarketStreamEvent(cache, event, receivedTimestamp = Date.no
       processedTimestamp: Date.now(),
       asks: [...levels].map(([levelPrice, levelShares]) => ({ price: levelPrice, shares: levelShares })).sort((a, b) => a.price - b.price)
     });
+    changed.push({ tokenId, sourceTimestamp: sourceTimestamp(event.timestamp, existing.timestamp), receivedAt: receivedTimestamp });
   }
+  return changed;
 }
 
 async function defaultFetchJson(url) {
@@ -103,7 +109,7 @@ async function mapWithConcurrency(items, limit, mapper) {
 
 /** Public Gamma/CLOB adapter. It never uses a wallet, API key, cookie, or trading endpoint. */
 export class PolymarketPublicMarketDataConnector {
-  constructor({ fetchJson = defaultFetchJson, marketLimit = 100, marketCacheMs = 30_000, bookConcurrency = 4, emptyBookRetryMs = 1_000, bookRefreshMs = 10_000, streamReplacementTimeoutMs = 10_000, webSocketFactory = null } = {}) {
+  constructor({ fetchJson = defaultFetchJson, marketLimit = 100, marketCacheMs = 30_000, bookConcurrency = 4, emptyBookRetryMs = 1_000, bookRefreshMs = 10_000, streamReplacementTimeoutMs = 10_000, webSocketFactory = null, onOrderBookUpdate = null } = {}) {
     this.fetchJson = fetchJson;
     this.marketLimit = marketLimit;
     this.marketCacheMs = marketCacheMs;
@@ -128,6 +134,7 @@ export class PolymarketPublicMarketDataConnector {
     this.marketRetryAt = 0;
     this.lastStreamMessageAt = 0;
     this.lastSuccessAt = 0;
+    this.onOrderBookUpdate = typeof onOrderBookUpdate === 'function' ? onOrderBookUpdate : null;
   }
 
   async getMarkets({ force = false } = {}) {
@@ -271,7 +278,11 @@ export class PolymarketPublicMarketDataConnector {
       if (message.data === 'PONG') return;
       try {
         const parsed = JSON.parse(String(message.data));
-        for (const event of Array.isArray(parsed) ? parsed : [parsed]) applyMarketStreamEvent(this.bookCache, event, Date.now());
+        const receivedAt = Date.now();
+        const changes = (Array.isArray(parsed) ? parsed : [parsed]).flatMap((event) => applyMarketStreamEvent(this.bookCache, event, receivedAt));
+        if (changes.length) {
+          try { this.onOrderBookUpdate?.({ source: 'polymarket', receivedAt, changes }); } catch { /* Hot-path observers are failure-isolated. */ }
+        }
       } catch { /* ignore malformed public frames */ }
     });
     socket.addEventListener('close', () => {
@@ -353,6 +364,23 @@ export class PolymarketPublicMarketDataConnector {
     const book = this.bookCache.get(String(tokenId));
     return book ? { ...book, asks: book.asks.map((level) => ({ ...level })) } : null;
   }
+
+  /** Returns cached book versions only; this never performs network I/O. */
+  getCachedOrderBooks({ tokenIds = [] } = {}) {
+    const requested = new Set(tokenIds.map(String));
+    return this.markets.filter((market) => requested.has(String(market.tokenId))).flatMap((market) => {
+      const book = this.bookCache.get(String(market.tokenId));
+      return book?.asks.length ? [{
+        ...market,
+        ...book,
+        id: market.id,
+        tokenId: market.tokenId,
+        sourceTimestamp: book.timestamp,
+        timestamp: book.receivedTimestamp,
+        receivedTimestamp: book.receivedTimestamp
+      }] : [];
+    });
+  }
 }
 
 /** Keeps local development usable when live data is unavailable; its source stays explicit. */
@@ -369,5 +397,6 @@ export class MockPolymarketMarketDataConnector {
     });
   }
   getCachedOrderBook() { return null; }
+  getCachedOrderBooks() { return []; }
   getStatus() { return { source: 'mock', connected: true, lastError: null, marketCount: mockMarkets.length }; }
 }

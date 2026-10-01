@@ -1,5 +1,12 @@
-const parseOpportunity = (row) => row && ({
-  ...JSON.parse(row.snapshot),
+const parseOpportunity = (row) => {
+  if (!row) return null;
+  const snapshot = JSON.parse(row.snapshot);
+  const episodeStartedAt = Number.isFinite(Number(snapshot.episodeStartedAt)) ? Number(snapshot.episodeStartedAt) : row.first_seen;
+  const episodeExecutableLifetimeMs = Number.isFinite(Number(snapshot.episodeExecutableLifetimeMs))
+    ? Number(snapshot.episodeExecutableLifetimeMs)
+    : (row.executable_lifetime ?? 0);
+  return {
+  ...snapshot,
   id: row.id,
   firstSeen: row.first_seen,
   lastSeen: row.last_seen,
@@ -10,11 +17,18 @@ const parseOpportunity = (row) => row && ({
   lifecycleStatus: row.lifecycle_status ?? 'NEW',
   maxExecutableStakeRub: row.max_executable ?? 0,
   executableLifetimeMs: row.executable_lifetime ?? 0,
+  episodeExecutableLifetimeMs,
   everExecutable: Boolean(row.ever_executable) || row.status === 'EXECUTABLE' || (row.executable_lifetime ?? 0) > 0,
   peakPotentialProfitRub: row.peak_potential_profit ?? 0,
   reasonDisappeared: row.reason_disappeared ?? null,
-  lifetimeMs: row.last_seen - row.first_seen
-});
+  // Match keys are intentionally stable. This duration is only the currently
+  // observed episode, never a claim that separated reappearances were one
+  // continuous executable window.
+  episodeStartedAt,
+  lifetimeMs: Math.max(0, row.last_seen - episodeStartedAt),
+  totalObservedLifetimeMs: Math.max(0, row.last_seen - row.first_seen)
+};
+};
 
 const parseExecution = (row) => row && ({
   ...JSON.parse(row.plan),
@@ -56,7 +70,13 @@ export class Repository {
     if (!changedSnapshot(this.lastQuotes, `${source}|${quote.id}`, { ...quote, processedTimestamp: undefined })) return;
     this.database.prepare(`INSERT INTO quotes (source, source_timestamp, received_timestamp, processed_timestamp, payload)
       VALUES (?, ?, ?, ?, ?)`)
-      .run(source, quote.timestamp, quote.receivedTimestamp, quote.processedTimestamp, JSON.stringify(quote));
+      .run(
+        source,
+        quote.timestamp ?? quote.sourceTimestamp ?? null,
+        quote.receivedTimestamp ?? null,
+        quote.processedTimestamp ?? quote.receivedTimestamp ?? Date.now(),
+        JSON.stringify(quote)
+      );
   }
 
   recordOrderBook(orderbook) {
@@ -95,7 +115,7 @@ export class Repository {
       .map((row) => JSON.parse(row.snapshot));
   }
 
-  syncOpportunities(drafts, now, { disappearanceGraceMs = 0 } = {}) {
+  syncOpportunities(drafts, now, { disappearanceGraceMs = 0, preserveUnseen = false } = {}) {
     const seen = new Set();
     const getByKey = this.database.prepare('SELECT * FROM opportunities WHERE match_key = ?');
     const insert = this.database.prepare(`INSERT INTO opportunities
@@ -105,7 +125,7 @@ export class Repository {
       WHERE id = ?`);
 
     drafts.forEach((input) => {
-      const draft = { ...input, qualityVersion: 2, qualityMeasuredSince: now, measuredPeakEdge: input.executableEdge ?? 0, measuredPeakProfit: input.potentialProfitRub ?? 0 };
+      const draft = { ...input, qualityVersion: 2, qualityMeasuredSince: now, episodeStartedAt: now, episodeExecutableLifetimeMs: 0, measuredPeakEdge: input.executableEdge ?? 0, measuredPeakProfit: input.potentialProfitRub ?? 0 };
       draft.currentRawEdgePct = Number.isFinite(Number(input.rawArbRoiPct)) ? Number(input.rawArbRoiPct) : null;
       seen.add(draft.matchKey);
       const existing = getByKey.get(draft.matchKey);
@@ -121,29 +141,40 @@ export class Repository {
         return parseOpportunity({ id, first_seen: now, last_seen: now, peak_edge: draft.executableEdge ?? 0, average_edge: draft.executableEdge ?? 0, update_count: 1, max_executable: maxExecutable, executable_lifetime: 0, lifecycle_status: 'NEW', reason_disappeared: null, ever_executable: everExecutable, peak_potential_profit: peakPotentialProfit, status: draft.status, snapshot });
       }
       const old = parseOpportunity(existing);
-      if (old.qualityVersion === 2) {
+      const reappeared = old.lifecycleStatus === 'DISAPPEARED';
+      if (old.qualityVersion === 2 && !reappeared) {
         draft.qualityMeasuredSince = old.qualityMeasuredSince ?? old.firstSeen;
+        draft.episodeStartedAt = old.episodeStartedAt ?? old.firstSeen;
         draft.measuredPeakEdge = Math.max(old.measuredPeakEdge ?? old.peakEdge, draft.measuredPeakEdge);
         draft.measuredPeakProfit = Math.max(old.measuredPeakProfit ?? old.peakPotentialProfitRub, draft.measuredPeakProfit);
       }
-      const updateCount = old.updateCount + 1;
+      const updateCount = reappeared ? 1 : old.updateCount + 1;
       const executableEdge = draft.executableEdge ?? 0;
-      const peakEdge = Math.max(old.peakEdge, executableEdge);
-      const averageEdge = (old.averageEdge * old.updateCount + executableEdge) / updateCount;
-      const maxExecutableStakeRub = Math.max(old.maxExecutableStakeRub, draft.maxExecutableRub ?? 0);
+      const peakEdge = reappeared ? executableEdge : Math.max(old.peakEdge, executableEdge);
+      const averageEdge = reappeared ? executableEdge : (old.averageEdge * old.updateCount + executableEdge) / updateCount;
+      const maxExecutableStakeRub = reappeared ? (draft.maxExecutableRub ?? 0) : Math.max(old.maxExecutableStakeRub, draft.maxExecutableRub ?? 0);
       const gap = Math.max(0, now - old.lastSeen);
-      const consecutive = old.qualityVersion === 2 && old.lifecycleStatus !== 'DISAPPEARED' && old.status === 'EXECUTABLE' && draft.status === 'EXECUTABLE' && gap <= 5_000;
+      const consecutive = !reappeared && old.qualityVersion === 2 && old.lifecycleStatus !== 'DISAPPEARED' && old.status === 'EXECUTABLE' && draft.status === 'EXECUTABLE' && gap <= 5_000;
+      // Keep the historic cumulative window for evidence, while the separate
+      // episode field prevents a reappeared stable identity from looking like
+      // one uninterrupted live opportunity.
       const executableLifetimeMs = (old.qualityVersion === 2 ? old.executableLifetimeMs : 0) + (consecutive ? gap : 0);
+      draft.episodeExecutableLifetimeMs = reappeared
+        ? 0
+        : (old.episodeExecutableLifetimeMs ?? old.executableLifetimeMs ?? 0) + (consecutive ? gap : 0);
       const everExecutable = (old.qualityVersion === 2 && old.everExecutable) || draft.status === 'EXECUTABLE';
-      const peakPotentialProfitRub = Math.max(old.peakPotentialProfitRub, draft.potentialProfitRub ?? 0);
-      draft.peakRawEdgePct = Math.max(Number(old.peakRawEdgePct ?? old.rawArbRoiPct ?? -Infinity), Number(draft.currentRawEdgePct ?? -Infinity));
-      const lifecycleStatus = old.lifecycleStatus === 'DISAPPEARED'
+      const peakPotentialProfitRub = reappeared ? (draft.potentialProfitRub ?? 0) : Math.max(old.peakPotentialProfitRub, draft.potentialProfitRub ?? 0);
+      draft.peakRawEdgePct = reappeared
+        ? draft.currentRawEdgePct
+        : Math.max(Number(old.peakRawEdgePct ?? old.rawArbRoiPct ?? -Infinity), Number(draft.currentRawEdgePct ?? -Infinity));
+      const lifecycleStatus = reappeared
         ? 'NEW'
         : materialSignature(old) === materialSignature(draft) ? 'ACTIVE' : 'UPDATED';
       update.run(draft.status, lifecycleStatus, now, peakEdge, averageEdge, updateCount, maxExecutableStakeRub, executableLifetimeMs, everExecutable ? 1 : 0, peakPotentialProfitRub, JSON.stringify(draft), old.id);
-      return { ...draft, id: old.id, firstSeen: old.firstSeen, lastSeen: now, peakEdge, averageEdge, updateCount, maxExecutableStakeRub, executableLifetimeMs, everExecutable, peakPotentialProfitRub, lifecycleStatus, reasonDisappeared: null, status: draft.status, lifetimeMs: now - old.firstSeen };
+      return { ...draft, id: old.id, firstSeen: old.firstSeen, lastSeen: now, peakEdge, averageEdge, updateCount, maxExecutableStakeRub, executableLifetimeMs, everExecutable, peakPotentialProfitRub, lifecycleStatus, reasonDisappeared: null, status: draft.status, lifetimeMs: now - draft.episodeStartedAt, totalObservedLifetimeMs: now - old.firstSeen };
     });
 
+    if (preserveUnseen) return this.listOpportunities({ includeStale: true });
     const active = this.database.prepare("SELECT * FROM opportunities WHERE lifecycle_status != 'DISAPPEARED'").all();
     const deferDisappearance = this.database.prepare("UPDATE opportunities SET status = 'STALE', lifecycle_status = 'ACTIVE', snapshot = ? WHERE id = ?");
     const disappear = this.database.prepare("UPDATE opportunities SET lifecycle_status = 'DISAPPEARED', executable_lifetime = ?, reason_disappeared = ?, snapshot = ? WHERE id = ?");

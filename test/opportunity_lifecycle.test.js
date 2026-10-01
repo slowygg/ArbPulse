@@ -84,6 +84,20 @@ test('unobserved outages and disappeared periods never add executable lifetime',
   database.close();
 });
 
+test('a disappeared opportunity that reappears starts a new visible lifecycle episode', () => {
+  const database = openDatabase(':memory:');
+  const repository = new Repository(database);
+  const [first] = repository.syncOpportunities([draft()], 1_000);
+  repository.syncOpportunities([], 2_000);
+  const [reappeared] = repository.syncOpportunities([draft()], 10_000);
+  assert.equal(reappeared.id, first.id, 'stable match identity is retained for evidence linkage');
+  assert.equal(reappeared.lifecycleStatus, 'NEW');
+  assert.equal(reappeared.episodeStartedAt, 10_000);
+  assert.equal(reappeared.lifetimeMs, 0, 'the UI must not call separated episodes continuous');
+  assert.equal(reappeared.totalObservedLifetimeMs, 9_000);
+  database.close();
+});
+
 test('demo and legacy records do not count as real actionable windows', () => {
   const database = openDatabase(':memory:');
   const repository = new Repository(database);

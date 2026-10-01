@@ -28,6 +28,7 @@ const [{ settings, publicSettings }, { openDatabase }, { Repository }, { ApiSpor
   import('../bookmaker/observer.js'),
   import('../evidence/live_journal.js')
 ]);
+import { normalizePipelineTiming, summarizePipelineTimings } from '../diagnostics/pipeline_timing.js';
 
 const database = openDatabase();
 const repository = new Repository(database);
@@ -63,6 +64,7 @@ const evidenceJournal = new LiveEvidenceJournal({
   depthLevels: settings.evidenceJournalDepthLevels
 });
 const marathonOrientationStore = new MarathonOrientationStore();
+let polymarketRefreshScheduler = null;
 const apiSportConnector = new ApiSportBookmakerConnector({
   apiKey: settings.apiSportApiKey,
   bookmakers: settings.apiSportBookmakers,
@@ -86,7 +88,11 @@ const apiSportConnector = new ApiSportBookmakerConnector({
 });
 const bookmakerConnector = apiSportConnector;
 const polymarketConnector = settings.polymarketMode === 'live'
-  ? new PolymarketPublicMarketDataConnector({ marketLimit: settings.polymarketMarketLimit, webSocketFactory: (url) => new WebSocket(url) })
+  ? new PolymarketPublicMarketDataConnector({
+    marketLimit: settings.polymarketMarketLimit,
+    webSocketFactory: (url) => new WebSocket(url),
+    onOrderBookUpdate: (timing) => polymarketRefreshScheduler?.notify(timing)
+  })
   : new MockPolymarketMarketDataConnector();
 const polymarketTrader = new PolymarketTrader({
   privateKey: settings.polymarketPrivateKey,
@@ -181,6 +187,7 @@ let lastWsOddsScanStartedAt = 0;
 let lastWsOddsScanLatencyMs = null;
 let lastWsOddsScanDeltaCount = 0;
 const browserTimingSamples = [];
+const pipelineTimingSamples = [];
 
 const isPositiveOpportunity = (item) => item?.status === 'EXECUTABLE'
   ? Number(item?.executableEdge) > 0 && Number(item?.potentialProfitRub) > 0
@@ -205,9 +212,32 @@ function marathonOrientationCandidates() {
   );
 }
 
-async function refreshAndBroadcast({ wsOddsTrigger = null } = {}) {
+function recordPipelineTiming(trigger, detectorTiming, publishedAt) {
+  if (!trigger || !detectorTiming) return;
+  const source = trigger.source ?? (trigger.winnerQuotes ? 'api-sport' : 'unknown');
+  const sourceTimestamp = source === 'api-sport'
+    ? Math.max(...(trigger.winnerQuotes ?? []).map((quote) => Number(quote.sourceTimestamp)).filter(Number.isFinite), Number(trigger.frameSourceTimestamp) || 0) || null
+    : Math.max(...(trigger.changes ?? []).map((change) => Number(change.sourceTimestamp)).filter(Number.isFinite), 0) || null;
+  const sample = normalizePipelineTiming({
+    source,
+    sourceTimestamp,
+    frameReceivedAt: trigger.frameReceivedAt ?? trigger.receivedAt,
+    cacheMutatedAt: trigger.cacheMutatedAt ?? trigger.receivedAt,
+    quoteNormalizedAt: trigger.quoteNormalizedAt ?? trigger.receivedAt,
+    scanStartedAt: detectorTiming.startedAt,
+    marketDataReadyAt: detectorTiming.marketDataReadyAt,
+    draftsBuiltAt: detectorTiming.draftsBuiltAt,
+    scanFinishedAt: detectorTiming.scanFinishedAt,
+    publishedAt
+  });
+  pipelineTimingSamples.push(sample);
+  if (pipelineTimingSamples.length > 1_000) pipelineTimingSamples.shift();
+}
+
+async function refreshAndBroadcast({ wsOddsTrigger = null, polymarketTrigger = null } = {}) {
+  const realtimeTrigger = wsOddsTrigger ?? polymarketTrigger;
   if (refreshInFlight) {
-    if (wsOddsTrigger) queuedWsOddsRefresh = wsOddsTrigger;
+    if (realtimeTrigger) queuedWsOddsRefresh = { wsOddsTrigger, polymarketTrigger };
     return;
   }
   refreshInFlight = true;
@@ -220,7 +250,10 @@ async function refreshAndBroadcast({ wsOddsTrigger = null } = {}) {
     lastWsOddsScanDeltaCount = wsOddsTrigger.deltaCount;
   }
   try {
-    const opportunities = await detector.refresh();
+    const opportunities = await detector.refresh({
+      scopedQuotes: wsOddsTrigger?.winnerQuotes,
+      polymarketTokenIds: polymarketTrigger?.changes?.map((change) => change.tokenId)
+    });
     evidenceJournal.observeOpportunities(opportunities, {
       health: {
         bookmaker: bookmakerConnector.getStatus?.() ?? null,
@@ -231,6 +264,7 @@ async function refreshAndBroadcast({ wsOddsTrigger = null } = {}) {
     void notifier.notifyOpportunities(opportunities, Date.now(), { maxQuoteAgeMs: settings.maxQuoteAgeMs });
     executionEngine.advancePaperExecutions();
     lastSuccessfulRefreshAt = Date.now();
+    recordPipelineTiming(realtimeTrigger, detector.getLastRefreshTiming(), lastSuccessfulRefreshAt);
     lastRefreshError = null;
     broadcast({ type: 'opportunities', data: { opportunities: publicOpportunities(opportunities), history: publicOpportunityHistory(), diagnostics: repository.listDiagnostics(50), quality: repository.listOpportunityQuality(100), events: detector.getSourceEvents(), stats: getStats(opportunities), generatedAt: lastSuccessfulRefreshAt } });
     broadcast({ type: 'executions', data: repository.listExecutions() });
@@ -245,14 +279,18 @@ async function refreshAndBroadcast({ wsOddsTrigger = null } = {}) {
     if (queuedWsOddsRefresh) {
       const queued = queuedWsOddsRefresh;
       queuedWsOddsRefresh = null;
-      queueMicrotask(() => { void refreshAndBroadcast({ wsOddsTrigger: queued }); });
+      queueMicrotask(() => { void refreshAndBroadcast(queued); });
     }
   }
 }
 
 const wsOddsRefreshScheduler = createWsOddsRefreshScheduler({
   delayMs: 200,
-  refresh: (wsOddsTrigger) => refreshAndBroadcast({ wsOddsTrigger })
+  refresh: (wsOddsTrigger) => refreshAndBroadcast({ wsOddsTrigger: { ...wsOddsTrigger, source: 'api-sport', frameReceivedAt: wsOddsTrigger.receivedAt } })
+});
+polymarketRefreshScheduler = createWsOddsRefreshScheduler({
+  delayMs: 200,
+  refresh: (polymarketTrigger) => refreshAndBroadcast({ polymarketTrigger: { ...polymarketTrigger, source: 'polymarket', frameReceivedAt: polymarketTrigger.receivedAt } })
 });
 
 function heartbeatPayload() {
@@ -263,7 +301,8 @@ function heartbeatPayload() {
     notifications: notifier.getStatus(),
     fx: fxState,
     evidenceJournal: evidenceJournal.getStatus(),
-    browserTiming: summarizeBrowserTimings(browserTimingSamples)
+    browserTiming: summarizeBrowserTimings(browserTimingSamples),
+    pipelineTiming: summarizePipelineTimings(pipelineTimingSamples)
   });
   return {
     now: Date.now(),
@@ -358,6 +397,7 @@ async function handleApi(request, response, url) {
     return;
   }
   if (request.method === 'GET' && pathname === '/api/diagnostics/browser-timing') return json(response, 200, summarizeBrowserTimings(browserTimingSamples));
+  if (request.method === 'GET' && pathname === '/api/diagnostics/pipeline-timing') return json(response, 200, summarizePipelineTimings(pipelineTimingSamples));
   if (request.method === 'POST' && pathname === '/api/diagnostics/browser-timing') {
     const payload = await readJson(request);
     const sample = normalizeBrowserTiming(payload);
@@ -570,7 +610,10 @@ function loadDotEnv() {
   }
 }
 
-setInterval(refreshAndBroadcast, 1_000).unref();
+// Realtime API-Sport and Polymarket deltas schedule scoped scans. This slower
+// fallback protects against missed stream events without competing every second
+// with latency-sensitive delta work.
+setInterval(refreshAndBroadcast, 15_000).unref();
 setInterval(() => broadcast({ type: 'heartbeat', data: heartbeatPayload() }), 1_000).unref();
 const FX_RETRY_WHEN_MISSING_MS = 60_000;
 function scheduleFxRefresh() {

@@ -144,6 +144,17 @@ test('Polymarket diagnostics distinguish source time from local receipt time', a
   assert.equal(status.staleBookCount, status.orderBookCount);
 });
 
+test('a usable Polymarket stream update notifies the local refresh observer without network I/O', async () => {
+  const updates = [];
+  const { sockets } = await setup({ onOrderBookUpdate: (timing) => updates.push(timing) });
+  openSocket(sockets[0]);
+  sockets[0].emit('message', { data: JSON.stringify({ event_type: 'price_change', timestamp: '2000', price_changes: [{ asset_id: 'a', side: 'SELL', price: '0.39', size: '25' }] }) });
+  assert.equal(updates.length, 1);
+  assert.equal(updates[0].source, 'polymarket');
+  assert.deepEqual(updates[0].changes.map((change) => change.tokenId), ['a']);
+  assert.equal(updates[0].changes[0].sourceTimestamp, 2_000);
+});
+
 test('a replacement socket that never opens eventually reports OFFLINE', async () => {
   const { connector, sockets } = await setup({ streamReplacementTimeoutMs: 30 });
   openSocket(sockets[0]);

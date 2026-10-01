@@ -40,6 +40,31 @@ test('detector revalidation forces only the selected sources and preserves unrel
   database.close();
 });
 
+test('a Polymarket delta rescan uses cached token evidence and does not disappear unrelated opportunities', async () => {
+  const database = openDatabase(':memory:');
+  const repository = new Repository(database);
+  const now = Date.now();
+  const event = { sport: 'esports', discipline: 'cs2', phase: 'live', league: 'CS2', homeTeam: 'Alpha', awayTeam: 'Beta', startsAt: new Date(now + 3_600_000).toISOString(), market: 'winner', timestamp: now, sourceTimestamp: now, receivedTimestamp: now };
+  const quote = { ...event, id: 'quote:a', outcome: 'Alpha', odds: 2.4, bookmakerName: 'PARI', bookmakerSlug: 'pari', sourceName: 'API-Sport', maxStakeRub: 10_000, stakeStepRub: 10, orientationVerified: true };
+  const book = { ...event, id: 'market:a', outcome: 'Beta', tokenId: 'beta', source: 'polymarket-live', asks: [{ price: 0.35, shares: 1_000 }] };
+  let fullReads = 0;
+  const detector = new OpportunityDetector({ repository, getSettings: () => ({ ...defaults, usdcRubRate: 80 }),
+    bookmakerConnector: {
+      name: 'API-Sport', getEvents: async () => [{ ...event, id: 'fixture' }], getQuotes: async () => { fullReads += 1; return [quote]; },
+      getNormalizedQuotes: () => [quote]
+    },
+    polymarketConnector: {
+      getMarkets: async () => [book], getOrderBooks: async () => [book], getCachedOrderBooks: ({ tokenIds }) => tokenIds.includes('beta') ? [book] : []
+    }
+  });
+  const [initial] = await detector.refresh();
+  await detector.refresh({ polymarketTokenIds: ['beta'] });
+  assert.equal(fullReads, 1, 'token-scoped refresh must not re-fetch all bookmaker quotes');
+  assert.equal(repository.getOpportunity(initial.id).lifecycleStatus, 'ACTIVE');
+  assert.equal(detector.getLastRefreshTiming().scope, 'polymarket-delta');
+  database.close();
+});
+
 test('independent bookmaker verification compares the same outcome across distinct feeds', () => {
   const event = { sport: 'esports', league: 'CS2', homeTeam: 'Alpha', awayTeam: 'Beta', startsAt: '2030-01-01T12:00:00Z', market: 'winner', outcome: 'Alpha' };
   const target = { ...event, sourceName: 'API-Sport', bookmakerName: 'MelBet', odds: 2 };

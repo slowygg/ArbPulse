@@ -47,18 +47,24 @@ export class OpportunityDetector {
     this.sourceEvents = { bookmaker: [], polymarket: [], commonEventCount: 0 };
     this.lastDiagnosticsSyncAt = 0;
     this.refreshRequest = null;
+    this.lastRefreshTiming = null;
   }
 
-  async refresh() {
+  async refresh(options = {}) {
     if (this.refreshRequest) return this.refreshRequest;
-    this.refreshRequest = this.refreshOnce();
+    this.refreshRequest = this.refreshOnce(options);
     try { return await this.refreshRequest; }
     finally { this.refreshRequest = null; }
   }
 
-  async refreshOnce() {
+  async refreshOnce({ scopedQuotes = null, polymarketTokenIds = null } = {}) {
+    const startedAt = Date.now();
     startScan();
     try {
+      const isBookmakerScoped = Array.isArray(scopedQuotes) && scopedQuotes.length > 0;
+      const isPolymarketScoped = Array.isArray(polymarketTokenIds) && polymarketTokenIds.length > 0;
+      if (isBookmakerScoped || isPolymarketScoped) return await this.refreshScoped({ scopedQuotes, polymarketTokenIds, startedAt });
+
       const polymarketMarkets = await this.polymarketConnector.getMarkets();
       const bookmakerEvents = await this.bookmakerConnector.getEvents({ events: polymarketMarkets });
       const matchedEventsCount = bookmakerEvents.filter((bookmakerEvent) =>
@@ -96,12 +102,44 @@ export class OpportunityDetector {
       }
       this.current = new Map(trackedOpportunities.map((opportunity) => [opportunity.id, opportunity]));
 
+      this.lastRefreshTiming = {
+        scope: 'full', startedAt, marketDataReadyAt: now, draftsBuiltAt: Date.now(), scanFinishedAt: Date.now()
+      };
+
       endScan();
       return this.repository.listOpportunities();
     } catch (error) {
       abortScan();
       throw error;
     }
+  }
+
+  async refreshScoped({ scopedQuotes, polymarketTokenIds, startedAt }) {
+    const isBookmakerScoped = Array.isArray(scopedQuotes) && scopedQuotes.length > 0;
+    const orderbooks = isBookmakerScoped
+      ? await this.polymarketConnector.getOrderBooks({ events: scopedQuotes })
+      : this.polymarketConnector.getCachedOrderBooks?.({ tokenIds: polymarketTokenIds }) ?? [];
+    const bookmakerQuotes = isBookmakerScoped
+      ? scopedQuotes
+      : this.bookmakerConnector.getNormalizedQuotes?.() ?? [];
+    const marketDataReadyAt = Date.now();
+    const now = marketDataReadyAt;
+    const drafts = this.buildDrafts(bookmakerQuotes, orderbooks, now);
+    const draftsBuiltAt = Date.now();
+    const trackedOpportunities = this.repository.syncOpportunities(drafts, now, {
+      disappearanceGraceMs: Math.max(this.getSettings().maxQuoteAgeMs * 3, 3_000),
+      preserveUnseen: true
+    });
+    this.current = new Map(trackedOpportunities.map((opportunity) => [opportunity.id, opportunity]));
+    this.lastRefreshTiming = {
+      scope: isBookmakerScoped ? 'bookmaker-delta' : 'polymarket-delta',
+      startedAt,
+      marketDataReadyAt,
+      draftsBuiltAt,
+      scanFinishedAt: Date.now()
+    };
+    endScan();
+    return this.repository.listOpportunities();
   }
 
   buildDrafts(bookmakerQuotes, orderbooks, now = Date.now()) {
@@ -304,6 +342,10 @@ export class OpportunityDetector {
       polymarket: this.sourceEvents.polymarket.map((event) => ({ ...event })),
       commonEventCount: this.sourceEvents.commonEventCount
     };
+  }
+
+  getLastRefreshTiming() {
+    return this.lastRefreshTiming ? { ...this.lastRefreshTiming } : null;
   }
 }
 

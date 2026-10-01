@@ -686,6 +686,7 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
           const outOfOrder = message.type === 'match_delta' && incomingTimestamp !== null
             && Number.isFinite(previous?.streamTimestamp) && incomingTimestamp < previous.streamTimestamp;
           const applied = applyApiSportStreamMessage(this.streamMatches, message, receivedAt);
+          const cacheMutatedAt = applied ? Date.now() : null;
           if (applied) {
             const updated = this.streamMatches.get(matchId);
             try { Promise.resolve(this.rawMarketDiagnostics?.captureMatch(updated, { event: mapApiSportEvent(updated), capturedAt: receivedAt })).catch(() => {}); } catch { /* Diagnostics are failure-isolated. */ }
@@ -694,7 +695,7 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
           if (applied) this.lastWsUpdateAt = this.lastStreamMessageAt;
           if (applied && message.type === 'match_delta' && hasOddsDelta(message)) {
             this.wsOddsDeltas += 1;
-            this.recordWsOddsDeltaTiming(message, this.lastStreamMessageAt);
+            this.recordWsOddsDeltaTiming(message, this.lastStreamMessageAt, cacheMutatedAt);
           }
           if (applied && message.type === 'match_snapshot') {
             this.streamReady = true;
@@ -768,7 +769,7 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
     if (socket?.readyState <= 1) socket.close();
   }
 
-  recordWsOddsDeltaTiming(message, receivedAt) {
+  recordWsOddsDeltaTiming(message, receivedAt, cacheMutatedAt = null) {
     const matchId = String(message?.matchId ?? message?.data?.id ?? '');
     const cachedMatch = this.streamMatches.get(matchId);
     const eventOrientationResolver = this.getEventOrientationResolver();
@@ -791,7 +792,8 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
     // This structural snapshot is intentionally passed only to the in-process
     // observer callback. It does not affect cache freshness or scan decisions.
     const winnerQuotes = this.recordWinnerQuoteObservations(cachedMatch, message, receivedAt);
-    try { this.onOddsDelta?.({ receivedAt, ...timing, winnerQuotes }); } catch { /* Refresh scheduling must not disrupt the stream. */ }
+    const quoteNormalizedAt = Date.now();
+    try { this.onOddsDelta?.({ receivedAt, cacheMutatedAt, quoteNormalizedAt, ...timing, winnerQuotes }); } catch { /* Refresh scheduling must not disrupt the stream. */ }
   }
 
   recordWinnerQuoteObservations(cachedMatch, message, receivedAt) {
