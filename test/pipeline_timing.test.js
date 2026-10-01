@@ -21,3 +21,20 @@ test('pipeline timing summary does not turn missing timestamps into zero-latency
   assert.equal(summary.summary.deltaToScanStartMs.samples, 2);
   assert.equal(summary.bySource['api-sport'].sourceToPublishMs.median, 4);
 });
+
+test('one correlated refresh keeps coalescing, queue, persistence and publish stages distinct', () => {
+  const sample = normalizePipelineTiming({
+    source: 'merged', frameReceivedAt: 1_000, coalescingEndAt: 1_200, queueEnteredAt: 1_200,
+    scanStartedAt: 1_500, lookupFinishedAt: 1_650, matchingMs: 40, calculatorMs: 8,
+    calculatorFinishedAt: 1_700, criticalPersistenceFinishedAt: 1_730,
+    scanFinishedAt: 1_740, publishedAt: 1_760
+  });
+  assert.equal(sample.coalescingMs, 200);
+  assert.equal(sample.queueWaitMs, 300);
+  assert.equal(sample.lookupMs, 150);
+  assert.equal(sample.matchingMs, 40);
+  assert.equal(sample.calculatorMs, 8);
+  assert.equal(sample.persistenceMs, 30);
+  assert.equal(sample.scanMs, 240);
+  assert.equal(sample.deltaToPublishMs, 760);
+});

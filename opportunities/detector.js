@@ -92,9 +92,12 @@ export class OpportunityDetector {
 
       const now = Date.now();
       const settings = this.getSettings();
-      const drafts = this.buildDrafts(bookmakerQuotes, orderbooks, now);
+      const workTiming = {};
+      const drafts = this.buildDrafts(bookmakerQuotes, orderbooks, now, workTiming);
+      const draftsBuiltAt = Date.now();
       const disappearanceGraceMs = Math.max(settings.maxQuoteAgeMs * 3, 3_000);
       const trackedOpportunities = this.repository.syncOpportunities(drafts, now, { disappearanceGraceMs });
+      const criticalPersistenceFinishedAt = Date.now();
       recordUnavailableWinnerMarkets({ bookmakerEvents, bookmakerQuotes, orderbooks });
       if (now - this.lastDiagnosticsSyncAt >= 10_000) {
         this.repository.syncDiagnostics(buildDiagnostics({ bookmakerEvents, bookmakerQuotes, orderbooks, drafts, now }), now);
@@ -103,7 +106,13 @@ export class OpportunityDetector {
       this.current = new Map(trackedOpportunities.map((opportunity) => [opportunity.id, opportunity]));
 
       this.lastRefreshTiming = {
-        scope: 'full', startedAt, marketDataReadyAt: now, draftsBuiltAt: Date.now(), scanFinishedAt: Date.now()
+        scope: 'full', startedAt, marketDataReadyAt: now, lookupFinishedAt: now,
+        draftsBuiltAt,
+        matchingMs: workTiming.matchingMs ?? null,
+        calculatorMs: workTiming.calculatorMs ?? null,
+        calculatorFinishedAt: draftsBuiltAt,
+        criticalPersistenceFinishedAt,
+        scanFinishedAt: criticalPersistenceFinishedAt
       };
 
       endScan();
@@ -117,32 +126,61 @@ export class OpportunityDetector {
   async refreshScoped({ scopedQuotes, polymarketTokenIds, startedAt }) {
     const isBookmakerScoped = Array.isArray(scopedQuotes) && scopedQuotes.length > 0;
     const orderbooks = isBookmakerScoped
-      ? await this.polymarketConnector.getOrderBooks({ events: scopedQuotes })
+      ? await this.getRelevantCachedOrFreshBooks(scopedQuotes)
       : this.polymarketConnector.getCachedOrderBooks?.({ tokenIds: polymarketTokenIds }) ?? [];
     const bookmakerQuotes = isBookmakerScoped
       ? scopedQuotes
       : this.bookmakerConnector.getNormalizedQuotes?.() ?? [];
     const marketDataReadyAt = Date.now();
     const now = marketDataReadyAt;
-    const drafts = this.buildDrafts(bookmakerQuotes, orderbooks, now);
+    const workTiming = {};
+    const drafts = this.buildDrafts(bookmakerQuotes, orderbooks, now, workTiming);
     const draftsBuiltAt = Date.now();
-    const trackedOpportunities = this.repository.syncOpportunities(drafts, now, {
+    const changedOpportunities = this.repository.syncOpportunities(drafts, now, {
       disappearanceGraceMs: Math.max(this.getSettings().maxQuoteAgeMs * 3, 3_000),
-      preserveUnseen: true
+      preserveUnseen: true,
+      scopedOnly: true
     });
-    this.current = new Map(trackedOpportunities.map((opportunity) => [opportunity.id, opportunity]));
+    for (const opportunity of changedOpportunities) this.current.set(opportunity.id, opportunity);
+    const criticalPersistenceFinishedAt = Date.now();
     this.lastRefreshTiming = {
       scope: isBookmakerScoped ? 'bookmaker-delta' : 'polymarket-delta',
       startedAt,
       marketDataReadyAt,
       draftsBuiltAt,
-      scanFinishedAt: Date.now()
+      lookupFinishedAt: marketDataReadyAt,
+      matchingMs: workTiming.matchingMs ?? null,
+      calculatorMs: workTiming.calculatorMs ?? null,
+      calculatorFinishedAt: draftsBuiltAt,
+      criticalPersistenceFinishedAt,
+      scanFinishedAt: criticalPersistenceFinishedAt
     };
     endScan();
-    return this.repository.listOpportunities();
+    return [...this.current.values()];
   }
 
-  buildDrafts(bookmakerQuotes, orderbooks, now = Date.now()) {
+  async getRelevantCachedOrFreshBooks(scopedQuotes) {
+    // A realtime lookup must not make an unrelated Gamma market-list request
+    // when the already loaded market index is sufficient. Fall back to the
+    // existing public loader for connectors that do not expose a cache yet.
+    const markets = this.polymarketConnector.getCachedMarkets?.()
+      ?? await this.polymarketConnector.getMarkets();
+    const tokenIds = markets
+      .filter((market) => scopedQuotes.some((quote) => matchEvents(quote, market)))
+      .map((market) => market.tokenId)
+      .filter(Boolean);
+    const cached = this.polymarketConnector.getCachedOrderBooks?.({ tokenIds }) ?? [];
+    // A cached complete book retains its original provider timestamp. It is
+    // safe to use when fresh; otherwise the existing connector refresh path
+    // is retained, preserving the 15-second source-freshness requirement.
+    const now = Date.now();
+    const fresh = cached.filter((book) => isFreshSourceRecord(book, now, this.getSettings().maxQuoteAgeMs));
+    return tokenIds.length > 0 && fresh.length === tokenIds.length
+      ? fresh
+      : this.polymarketConnector.getOrderBooks({ events: scopedQuotes });
+  }
+
+  buildDrafts(bookmakerQuotes, orderbooks, now = Date.now(), workTiming = null) {
     const settings = this.getSettings();
     const drafts = [];
     const reconciledQuotes = reconcilePositionalOutcomeMappings(bookmakerQuotes, orderbooks);
@@ -161,7 +199,10 @@ export class OpportunityDetector {
     recordRejectionReason(RejectionReason.STALE_QUOTES, staleBookmakerQuotes + stalePolymarketBooks);
     incrementFunnelCounter('verificationCandidates', selectedQuotes.length);
 
+    let matchingMs = 0;
+    let calculatorMs = 0;
     for (const quote of selectedQuotes) {
+      const matchingStartedAt = Date.now();
       const verification = assessBookmakerQuote(
         quote,
         reconciledQuotes,
@@ -192,11 +233,13 @@ export class OpportunityDetector {
         marketMatched = true;
         if (!oppositeOutcomes(quote, orderbook)) continue;
         oppositeOutcomeMatched = true;
+        matchingMs += Date.now() - matchingStartedAt;
         const bookmakerFresh = isFreshSourceRecord(quote, now, maxQuoteAgeMs);
         const polymarketFresh = isFreshSourceRecord(orderbook, now, maxQuoteAgeMs);
         if (bookmakerFresh) incrementFunnelCounter('matchedPairsFreshBookmaker');
         if (polymarketFresh) incrementFunnelCounter('matchedPairsFreshPolymarket');
         if (bookmakerFresh && polymarketFresh) incrementFunnelCounter('matchedPairsFreshBoth');
+        const calculatorStartedAt = Date.now();
         const calculation = calculateArbitrage({
           bankRub: settings.bankRub,
           odds: quote.odds,
@@ -218,6 +261,7 @@ export class OpportunityDetector {
           processedTimestamp: now,
           maxQuoteAgeMs: settings.maxQuoteAgeMs
         });
+        calculatorMs += Date.now() - calculatorStartedAt;
         // Participant identity and independent price corroboration are separate
         // safety properties. Price similarity can never prove which team W1/W2
         // represents; only explicit orientation evidence may lift this block.
@@ -306,6 +350,10 @@ export class OpportunityDetector {
         if (!marketMatched) recordRejectionReason(RejectionReason.NO_MATCHING_MARKET);
         else if (!oppositeOutcomeMatched) recordRejectionReason(RejectionReason.NO_OPPOSITE_OUTCOME);
       }
+    }
+    if (workTiming) {
+      workTiming.matchingMs = matchingMs;
+      workTiming.calculatorMs = calculatorMs;
     }
     return drafts;
   }

@@ -14,7 +14,15 @@ const dimensions = [
   'marketDataMs',
   'draftAndLifecycleMs',
   'detectorToPublishMs',
-  'sourceToPublishMs'
+  'sourceToPublishMs',
+  'coalescingMs',
+  'queueWaitMs',
+  'lookupMs',
+  'matchingMs',
+  'calculatorMs',
+  'persistenceMs',
+  'scanMs',
+  'deltaToPublishMs'
 ];
 
 export function normalizePipelineTiming(sample = {}) {
@@ -27,6 +35,11 @@ export function normalizePipelineTiming(sample = {}) {
   const draftsBuiltAt = finite(sample.draftsBuiltAt);
   const scanFinishedAt = finite(sample.scanFinishedAt);
   const publishedAt = finite(sample.publishedAt);
+  const coalescingEndAt = finite(sample.coalescingEndAt);
+  const queueEnteredAt = finite(sample.queueEnteredAt);
+  const lookupFinishedAt = finite(sample.lookupFinishedAt);
+  const calculatorFinishedAt = finite(sample.calculatorFinishedAt);
+  const criticalPersistenceFinishedAt = finite(sample.criticalPersistenceFinishedAt);
   return {
     source: sample.source ? String(sample.source).slice(0, 40) : 'unknown',
     sourceTimestamp,
@@ -38,6 +51,11 @@ export function normalizePipelineTiming(sample = {}) {
     draftsBuiltAt,
     scanFinishedAt,
     publishedAt,
+    coalescingEndAt,
+    queueEnteredAt,
+    lookupFinishedAt,
+    calculatorFinishedAt,
+    criticalPersistenceFinishedAt,
     sourceToFrameMs: duration(sourceTimestamp, frameReceivedAt),
     frameToCacheMs: duration(frameReceivedAt, cacheMutatedAt),
     cacheToNormalizeMs: duration(cacheMutatedAt, quoteNormalizedAt),
@@ -47,6 +65,14 @@ export function normalizePipelineTiming(sample = {}) {
     draftAndLifecycleMs: duration(marketDataReadyAt, scanFinishedAt),
     detectorToPublishMs: duration(scanFinishedAt, publishedAt),
     sourceToPublishMs: duration(sourceTimestamp, publishedAt),
+    coalescingMs: duration(frameReceivedAt, coalescingEndAt),
+    queueWaitMs: duration(coalescingEndAt ?? queueEnteredAt, scanStartedAt),
+    lookupMs: duration(scanStartedAt, lookupFinishedAt),
+    matchingMs: finite(sample.matchingMs),
+    calculatorMs: finite(sample.calculatorMs),
+    persistenceMs: duration(calculatorFinishedAt, criticalPersistenceFinishedAt),
+    scanMs: duration(scanStartedAt, scanFinishedAt),
+    deltaToPublishMs: duration(frameReceivedAt, publishedAt),
     recordedAt: finite(sample.recordedAt) ?? Date.now()
   };
 }

@@ -144,6 +144,11 @@ export class PolymarketPublicMarketDataConnector {
     finally { this.marketRequest = null; }
   }
 
+  /** Returns the last discovered market index only; never performs network I/O. */
+  getCachedMarkets() {
+    return this.markets.map((market) => ({ ...market }));
+  }
+
   async loadMarkets({ force = false } = {}) {
     const now = Date.now();
     if (now < this.marketRetryAt || (!force && this.marketsLoadedAt && now - this.marketsLoadedAt < this.marketCacheMs)) return this.markets.map((market) => ({ ...market }));
@@ -387,6 +392,7 @@ export class PolymarketPublicMarketDataConnector {
 export class MockPolymarketMarketDataConnector {
   constructor() { this.tick = 0; }
   async getMarkets() { return mockMarkets.map((market) => ({ ...market, source: 'polymarket-mock' })); }
+  getCachedMarkets() { return mockMarkets.map((market) => ({ ...market, source: 'polymarket-mock' })); }
   async getOrderBooks() {
     this.tick += 1;
     const now = Date.now();

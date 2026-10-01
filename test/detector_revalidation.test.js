@@ -65,6 +65,28 @@ test('a Polymarket delta rescan uses cached token evidence and does not disappea
   database.close();
 });
 
+test('a fresh cached Polymarket book satisfies a bookmaker delta without a second book fetch', async () => {
+  const database = openDatabase(':memory:');
+  const repository = new Repository(database);
+  const now = Date.now();
+  const event = { sport: 'esports', discipline: 'cs2', phase: 'live', league: 'CS2', homeTeam: 'Alpha', awayTeam: 'Beta', startsAt: new Date(now + 3_600_000).toISOString(), market: 'winner', timestamp: now, sourceTimestamp: now, receivedTimestamp: now };
+  const quote = { ...event, id: 'quote:a', outcome: 'Alpha', odds: 2.4, bookmakerName: 'PARI', bookmakerSlug: 'pari', sourceName: 'API-Sport', maxStakeRub: 10_000, stakeStepRub: 10, orientationVerified: true };
+  const book = { ...event, id: 'market:a', outcome: 'Beta', tokenId: 'beta', source: 'polymarket-live', asks: [{ price: 0.35, shares: 1_000 }] };
+  let bookFetches = 0;
+  const detector = new OpportunityDetector({ repository, getSettings: () => ({ ...defaults, usdcRubRate: 80 }),
+    bookmakerConnector: { name: 'API-Sport' },
+    polymarketConnector: {
+      getMarkets: async () => [book],
+      getCachedOrderBooks: ({ tokenIds }) => tokenIds.includes('beta') ? [book] : [],
+      getOrderBooks: async () => { bookFetches += 1; return [book]; }
+    }
+  });
+  await detector.refresh({ scopedQuotes: [quote] });
+  assert.equal(bookFetches, 0);
+  assert.equal(detector.getLastRefreshTiming().scope, 'bookmaker-delta');
+  database.close();
+});
+
 test('independent bookmaker verification compares the same outcome across distinct feeds', () => {
   const event = { sport: 'esports', league: 'CS2', homeTeam: 'Alpha', awayTeam: 'Beta', startsAt: '2030-01-01T12:00:00Z', market: 'winner', outcome: 'Alpha' };
   const target = { ...event, sourceName: 'API-Sport', bookmakerName: 'MelBet', odds: 2 };

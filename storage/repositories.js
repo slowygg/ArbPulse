@@ -115,8 +115,9 @@ export class Repository {
       .map((row) => JSON.parse(row.snapshot));
   }
 
-  syncOpportunities(drafts, now, { disappearanceGraceMs = 0, preserveUnseen = false } = {}) {
+  syncOpportunities(drafts, now, { disappearanceGraceMs = 0, preserveUnseen = false, scopedOnly = false } = {}) {
     const seen = new Set();
+    const changed = [];
     const getByKey = this.database.prepare('SELECT * FROM opportunities WHERE match_key = ?');
     const insert = this.database.prepare(`INSERT INTO opportunities
       (id, match_key, event_id, market_id, status, lifecycle_status, first_seen, last_seen, peak_edge, average_edge, update_count, max_executable, executable_lifetime, reason_disappeared, ever_executable, peak_potential_profit, snapshot)
@@ -138,7 +139,8 @@ export class Repository {
         draft.peakRawEdgePct = draft.currentRawEdgePct;
         const snapshot = JSON.stringify(draft);
         insert.run(id, draft.matchKey, draft.eventId, draft.marketId, draft.status, 'NEW', now, now, draft.executableEdge ?? 0, draft.executableEdge ?? 0, 1, maxExecutable, 0, null, everExecutable, peakPotentialProfit, snapshot);
-        return parseOpportunity({ id, first_seen: now, last_seen: now, peak_edge: draft.executableEdge ?? 0, average_edge: draft.executableEdge ?? 0, update_count: 1, max_executable: maxExecutable, executable_lifetime: 0, lifecycle_status: 'NEW', reason_disappeared: null, ever_executable: everExecutable, peak_potential_profit: peakPotentialProfit, status: draft.status, snapshot });
+        changed.push(parseOpportunity({ id, first_seen: now, last_seen: now, peak_edge: draft.executableEdge ?? 0, average_edge: draft.executableEdge ?? 0, update_count: 1, max_executable: maxExecutable, executable_lifetime: 0, lifecycle_status: 'NEW', reason_disappeared: null, ever_executable: everExecutable, peak_potential_profit: peakPotentialProfit, status: draft.status, snapshot }));
+        return;
       }
       const old = parseOpportunity(existing);
       const reappeared = old.lifecycleStatus === 'DISAPPEARED';
@@ -171,10 +173,10 @@ export class Repository {
         ? 'NEW'
         : materialSignature(old) === materialSignature(draft) ? 'ACTIVE' : 'UPDATED';
       update.run(draft.status, lifecycleStatus, now, peakEdge, averageEdge, updateCount, maxExecutableStakeRub, executableLifetimeMs, everExecutable ? 1 : 0, peakPotentialProfitRub, JSON.stringify(draft), old.id);
-      return { ...draft, id: old.id, firstSeen: old.firstSeen, lastSeen: now, peakEdge, averageEdge, updateCount, maxExecutableStakeRub, executableLifetimeMs, everExecutable, peakPotentialProfitRub, lifecycleStatus, reasonDisappeared: null, status: draft.status, lifetimeMs: now - draft.episodeStartedAt, totalObservedLifetimeMs: now - old.firstSeen };
+      changed.push({ ...draft, id: old.id, firstSeen: old.firstSeen, lastSeen: now, peakEdge, averageEdge, updateCount, maxExecutableStakeRub, executableLifetimeMs, everExecutable, peakPotentialProfitRub, lifecycleStatus, reasonDisappeared: null, status: draft.status, lifetimeMs: now - draft.episodeStartedAt, totalObservedLifetimeMs: now - old.firstSeen });
     });
 
-    if (preserveUnseen) return this.listOpportunities({ includeStale: true });
+    if (preserveUnseen) return scopedOnly ? changed : this.listOpportunities({ includeStale: true });
     const active = this.database.prepare("SELECT * FROM opportunities WHERE lifecycle_status != 'DISAPPEARED'").all();
     const deferDisappearance = this.database.prepare("UPDATE opportunities SET status = 'STALE', lifecycle_status = 'ACTIVE', snapshot = ? WHERE id = ?");
     const disappear = this.database.prepare("UPDATE opportunities SET lifecycle_status = 'DISAPPEARED', executable_lifetime = ?, reason_disappeared = ?, snapshot = ? WHERE id = ?");

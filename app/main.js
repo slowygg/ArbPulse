@@ -7,6 +7,7 @@ import { buildHealthServices } from './health.js';
 import { calculatePaperStats, readPaperStatsResetAt, resetPaperStats } from './paper-stats.js';
 import { CbrFxProvider } from '../fx/cbr.js';
 import { createWsOddsRefreshScheduler } from './ws_refresh_scheduler.js';
+import { createRealtimeRefreshState } from './realtime_refresh_state.js';
 import { filterOpportunityFeed } from '../utils/opportunity-feed.js';
 import { MarathonOrientationStore, buildMarathonOrientationCandidates } from '../calibration/marathon_orientation.js';
 import { normalizeBrowserTiming, summarizeBrowserTimings } from '../diagnostics/browser_timing.js';
@@ -182,7 +183,7 @@ let lastRefreshStartedAt = 0;
 let lastSuccessfulRefreshAt = 0;
 let lastRefreshDurationMs = null;
 let lastRefreshError = null;
-let queuedWsOddsRefresh = null;
+let realtimeCoordinator = null;
 let lastWsOddsScanStartedAt = 0;
 let lastWsOddsScanLatencyMs = null;
 let lastWsOddsScanDeltaCount = 0;
@@ -214,19 +215,31 @@ function marathonOrientationCandidates() {
 
 function recordPipelineTiming(trigger, detectorTiming, publishedAt) {
   if (!trigger || !detectorTiming) return;
-  const source = trigger.source ?? (trigger.winnerQuotes ? 'api-sport' : 'unknown');
-  const sourceTimestamp = source === 'api-sport'
-    ? Math.max(...(trigger.winnerQuotes ?? []).map((quote) => Number(quote.sourceTimestamp)).filter(Number.isFinite), Number(trigger.frameSourceTimestamp) || 0) || null
-    : Math.max(...(trigger.changes ?? []).map((change) => Number(change.sourceTimestamp)).filter(Number.isFinite), 0) || null;
+  const apiTrigger = trigger.wsOddsTrigger ?? (trigger.source === 'api-sport' ? trigger : null);
+  const pmTrigger = trigger.polymarketTrigger ?? (trigger.source === 'polymarket' ? trigger : null);
+  const source = apiTrigger && pmTrigger ? 'merged' : apiTrigger ? 'api-sport' : pmTrigger ? 'polymarket' : 'unknown';
+  const sourceTimestamp = Math.max(
+    ...(apiTrigger?.winnerQuotes ?? []).map((quote) => Number(quote.sourceTimestamp)).filter(Number.isFinite),
+    ...(pmTrigger?.changes ?? []).map((change) => Number(change.sourceTimestamp)).filter(Number.isFinite),
+    Number(apiTrigger?.frameSourceTimestamp) || 0,
+    0
+  ) || null;
   const sample = normalizePipelineTiming({
     source,
     sourceTimestamp,
-    frameReceivedAt: trigger.frameReceivedAt ?? trigger.receivedAt,
-    cacheMutatedAt: trigger.cacheMutatedAt ?? trigger.receivedAt,
-    quoteNormalizedAt: trigger.quoteNormalizedAt ?? trigger.receivedAt,
+    frameReceivedAt: trigger.deltaReceivedAt ?? apiTrigger?.frameReceivedAt ?? pmTrigger?.frameReceivedAt ?? trigger.receivedAt,
+    cacheMutatedAt: apiTrigger?.cacheMutatedAt ?? pmTrigger?.receivedAt ?? trigger.deltaReceivedAt,
+    quoteNormalizedAt: apiTrigger?.quoteNormalizedAt ?? trigger.deltaReceivedAt,
+    coalescingEndAt: trigger.coalescingEndAt ?? apiTrigger?.coalescingEndAt ?? pmTrigger?.coalescingEndAt,
+    queueEnteredAt: trigger.queueEnteredAt,
     scanStartedAt: detectorTiming.startedAt,
     marketDataReadyAt: detectorTiming.marketDataReadyAt,
     draftsBuiltAt: detectorTiming.draftsBuiltAt,
+    lookupFinishedAt: detectorTiming.lookupFinishedAt,
+    matchingMs: detectorTiming.matchingMs,
+    calculatorMs: detectorTiming.calculatorMs,
+    calculatorFinishedAt: detectorTiming.calculatorFinishedAt,
+    criticalPersistenceFinishedAt: detectorTiming.criticalPersistenceFinishedAt,
     scanFinishedAt: detectorTiming.scanFinishedAt,
     publishedAt
   });
@@ -234,12 +247,8 @@ function recordPipelineTiming(trigger, detectorTiming, publishedAt) {
   if (pipelineTimingSamples.length > 1_000) pipelineTimingSamples.shift();
 }
 
-async function refreshAndBroadcast({ wsOddsTrigger = null, polymarketTrigger = null } = {}) {
+async function performRefreshAndBroadcast({ wsOddsTrigger = null, polymarketTrigger = null, timing = null } = {}) {
   const realtimeTrigger = wsOddsTrigger ?? polymarketTrigger;
-  if (refreshInFlight) {
-    if (realtimeTrigger) queuedWsOddsRefresh = { wsOddsTrigger, polymarketTrigger };
-    return;
-  }
   refreshInFlight = true;
   lastRefreshStartedAt = Date.now();
   if (wsOddsTrigger) {
@@ -263,10 +272,11 @@ async function refreshAndBroadcast({ wsOddsTrigger = null, polymarketTrigger = n
     });
     void notifier.notifyOpportunities(opportunities, Date.now(), { maxQuoteAgeMs: settings.maxQuoteAgeMs });
     executionEngine.advancePaperExecutions();
-    lastSuccessfulRefreshAt = Date.now();
-    recordPipelineTiming(realtimeTrigger, detector.getLastRefreshTiming(), lastSuccessfulRefreshAt);
     lastRefreshError = null;
-    broadcast({ type: 'opportunities', data: { opportunities: publicOpportunities(opportunities), history: publicOpportunityHistory(), diagnostics: repository.listDiagnostics(50), quality: repository.listOpportunityQuality(100), events: detector.getSourceEvents(), stats: getStats(opportunities), generatedAt: lastSuccessfulRefreshAt } });
+    const generatedAt = Date.now();
+    broadcast({ type: 'opportunities', data: { opportunities: publicOpportunities(opportunities), history: publicOpportunityHistory(), diagnostics: repository.listDiagnostics(50), quality: repository.listOpportunityQuality(100), events: detector.getSourceEvents(), stats: getStats(opportunities), generatedAt } });
+    lastSuccessfulRefreshAt = Date.now();
+    recordPipelineTiming(timing ?? realtimeTrigger, detector.getLastRefreshTiming(), lastSuccessfulRefreshAt);
     broadcast({ type: 'executions', data: repository.listExecutions() });
   } catch (error) {
     lastRefreshError = String(error?.message ?? error).slice(0, 500);
@@ -276,21 +286,44 @@ async function refreshAndBroadcast({ wsOddsTrigger = null, polymarketTrigger = n
   } finally {
     lastRefreshDurationMs = Date.now() - lastRefreshStartedAt;
     refreshInFlight = false;
-    if (queuedWsOddsRefresh) {
-      const queued = queuedWsOddsRefresh;
-      queuedWsOddsRefresh = null;
-      queueMicrotask(() => { void refreshAndBroadcast(queued); });
-    }
   }
 }
 
+function refreshAndBroadcast({ wsOddsTrigger = null, polymarketTrigger = null } = {}) {
+  if (!realtimeCoordinator) return Promise.resolve();
+  if (wsOddsTrigger || polymarketTrigger) {
+    return realtimeCoordinator.requestRealtime({ wsOddsTrigger, polymarketTrigger });
+  } else {
+    return realtimeCoordinator.requestFallback();
+  }
+}
+
+const mergeApiSportDelta = (previous, next) => {
+  const quotes = new Map();
+  for (const quote of previous?.winnerQuotes ?? []) quotes.set(String(quote.quoteEventId ?? quote.id ?? `${quote.providerEventId}|${quote.providerOutcomeKey ?? quote.outcomeId ?? quote.outcome}`), quote);
+  for (const quote of next?.winnerQuotes ?? []) quotes.set(String(quote.quoteEventId ?? quote.id ?? `${quote.providerEventId}|${quote.providerOutcomeKey ?? quote.outcomeId ?? quote.outcome}`), quote);
+  return { ...previous, ...next, winnerQuotes: [...quotes.values()] };
+};
+const mergePolymarketDelta = (previous, next) => {
+  const changes = new Map();
+  for (const change of previous?.changes ?? []) if (change?.tokenId) changes.set(String(change.tokenId), change);
+  for (const change of next?.changes ?? []) if (change?.tokenId) changes.set(String(change.tokenId), change);
+  return { ...previous, ...next, changes: [...changes.values()] };
+};
+
 const wsOddsRefreshScheduler = createWsOddsRefreshScheduler({
   delayMs: 200,
+  merge: mergeApiSportDelta,
   refresh: (wsOddsTrigger) => refreshAndBroadcast({ wsOddsTrigger: { ...wsOddsTrigger, source: 'api-sport', frameReceivedAt: wsOddsTrigger.receivedAt } })
 });
 polymarketRefreshScheduler = createWsOddsRefreshScheduler({
   delayMs: 200,
+  merge: mergePolymarketDelta,
   refresh: (polymarketTrigger) => refreshAndBroadcast({ polymarketTrigger: { ...polymarketTrigger, source: 'polymarket', frameReceivedAt: polymarketTrigger.receivedAt } })
+});
+realtimeCoordinator = createRealtimeRefreshState({
+  runRealtime: async (work) => performRefreshAndBroadcast({ ...work, timing: work }),
+  runFallback: async () => performRefreshAndBroadcast()
 });
 
 function heartbeatPayload() {
@@ -311,7 +344,7 @@ function heartbeatPayload() {
       liveTradingEnabled: settings.liveTradingEnabled === true,
       autoExecution: settings.autoExecution === true
     },
-    refreshInFlight,
+    refreshInFlight: realtimeCoordinator?.active ?? refreshInFlight,
     lastRefreshStartedAt: lastRefreshStartedAt || null,
     lastSuccessfulRefreshAt: lastSuccessfulRefreshAt || null,
     lastRefreshDurationMs,
@@ -319,6 +352,7 @@ function heartbeatPayload() {
     lastWsOddsScanStartedAt: lastWsOddsScanStartedAt || null,
     lastWsOddsScanLatencyMs,
     lastWsOddsScanDeltaCount,
+    realtimeRefresh: realtimeCoordinator?.getMetrics() ?? null,
     services,
     evidenceJournal: evidenceJournal.getStatus()
   };
