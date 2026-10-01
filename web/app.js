@@ -657,10 +657,21 @@ function connectWebSocket() {
       if (message.data.services) { state.health = { ...state.health, services: message.data.services }; const notifications = message.data.services.notifications; if (state.settings && notifications) { state.settings.alertsEnabled = notifications.alertsEnabled; state.settings.alertMinEdge = notifications.minAlertEdge; state.settings.alertVerifiedEnabled = notifications.verifiedAlertsEnabled; state.settings.alertTestCandidatesEnabled = notifications.testCandidateAlertsEnabled; if (Array.isArray(notifications.alertBookmakers)) state.settings.alertBookmakers = notifications.alertBookmakers; if (Array.isArray(notifications.alertDisciplines)) state.settings.alertDisciplines = notifications.alertDisciplines; if (Array.isArray(notifications.alertPhases)) state.settings.alertPhases = notifications.alertPhases; } if (state.settings && message.data.services.fx) state.settings.fx = message.data.services.fx; renderProviders(); renderFx(); renderSettingsActions(); populateSettings(); renderActivity(); }
       renderRealtimeClock();
     }
-    if (message.type === 'opportunities') { const previous = [...state.opportunities]; if (!acceptSnapshot(state, message.data)) return; trackExecutableTransitions(state.opportunities); recordOpportunityActivity(state.opportunities, previous.length === 0 && state.opportunityStates.size === 0); renderStats(); renderCards(); renderDiagnostics(); renderQuality(); renderActivity(); renderRealtimeClock(); scheduleFunnelRefresh(); }
+    if (message.type === 'opportunities') { const browserReceivedAt = Date.now(); const previous = [...state.opportunities]; if (!acceptSnapshot(state, message.data)) return; trackExecutableTransitions(state.opportunities); recordOpportunityActivity(state.opportunities, previous.length === 0 && state.opportunityStates.size === 0); renderStats(); renderCards(); renderDiagnostics(); renderQuality(); renderActivity(); renderRealtimeClock(); scheduleFunnelRefresh(); recordBrowserTiming(message.data, browserReceivedAt, Date.now()); }
     if (message.type === 'executions') { state.executions = message.data; renderHistory(); }
     if (message.type === 'paper-stats') { state.stats = message.data; renderStats(); }
   });
+}
+
+function recordBrowserTiming(snapshot, browserReceivedAt, browserRenderedAt) {
+  const item = Array.isArray(snapshot?.opportunities) ? snapshot.opportunities[0] : null;
+  if (!item) return;
+  const toFinite = (value) => value === null || value === undefined || value === '' ? null : Number(value);
+  const sourceTimestamp = toFinite(item.sourceTimestamps?.bookmaker ?? item.observedTimestamps?.bookmaker);
+  const bookmakerReceivedAt = toFinite(item.receivedTimestamps?.bookmaker);
+  const publicationAt = toFinite(snapshot.generatedAt);
+  if (![sourceTimestamp, bookmakerReceivedAt, publicationAt].every(Number.isFinite)) return;
+  void fetch('/api/diagnostics/browser-timing', { method: 'POST', keepalive: true, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ opportunityId: item.id, sourceTimestamp, bookmakerReceivedAt, publicationAt, browserReceivedAt, browserRenderedAt, recordedAt: browserRenderedAt }) }).catch(() => {});
 }
 
 function scheduleFunnelRefresh() {

@@ -9,6 +9,7 @@ import { CbrFxProvider } from '../fx/cbr.js';
 import { createWsOddsRefreshScheduler } from './ws_refresh_scheduler.js';
 import { filterOpportunityFeed } from '../utils/opportunity-feed.js';
 import { MarathonOrientationStore, buildMarathonOrientationCandidates } from '../calibration/marathon_orientation.js';
+import { normalizeBrowserTiming, summarizeBrowserTimings } from '../diagnostics/browser_timing.js';
 
 loadDotEnv();
 
@@ -179,6 +180,7 @@ let queuedWsOddsRefresh = null;
 let lastWsOddsScanStartedAt = 0;
 let lastWsOddsScanLatencyMs = null;
 let lastWsOddsScanDeltaCount = 0;
+const browserTimingSamples = [];
 
 const isPositiveOpportunity = (item) => item?.status === 'EXECUTABLE'
   ? Number(item?.executableEdge) > 0 && Number(item?.potentialProfitRub) > 0
@@ -260,7 +262,8 @@ function heartbeatPayload() {
     trading: polymarketTrader.getStatus(),
     notifications: notifier.getStatus(),
     fx: fxState,
-    evidenceJournal: evidenceJournal.getStatus()
+    evidenceJournal: evidenceJournal.getStatus(),
+    browserTiming: summarizeBrowserTimings(browserTimingSamples)
   });
   return {
     now: Date.now(),
@@ -353,6 +356,14 @@ async function handleApi(request, response, url) {
     const runtime = heartbeatPayload();
     json(response, 200, { status: 'ok', mode: settings.paperMode ? 'paper' : settings.liveTradingEnabled ? 'live' : 'read-only', services: runtime.services, runtime, now: Date.now() });
     return;
+  }
+  if (request.method === 'GET' && pathname === '/api/diagnostics/browser-timing') return json(response, 200, summarizeBrowserTimings(browserTimingSamples));
+  if (request.method === 'POST' && pathname === '/api/diagnostics/browser-timing') {
+    const payload = await readJson(request);
+    const sample = normalizeBrowserTiming(payload);
+    browserTimingSamples.push(sample);
+    if (browserTimingSamples.length > 1_000) browserTimingSamples.shift();
+    return json(response, 202, { accepted: true, sample });
   }
   if (request.method === 'GET' && pathname === '/api/settings') return json(response, 200, publicSettings(settings, { fx: fxState, paperStatsResetAt }));
   if (request.method === 'PUT' && pathname === '/api/settings') {
