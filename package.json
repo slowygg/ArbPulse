@@ -8,6 +8,7 @@
     "start": "node app/main.js",
     "evidence-store:status": "node scripts/evidence-store-maintenance.mjs",
     "evidence-store:rollover": "node scripts/evidence-store-maintenance.mjs --apply",
+    "evidence-store:compact-copy": "node scripts/evidence-store-compact-copy.mjs",
     "dev": "node --watch app/main.js",
     "autostart:install": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/install-autostart.ps1",
     "autostart:remove": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/uninstall-autostart.ps1",
