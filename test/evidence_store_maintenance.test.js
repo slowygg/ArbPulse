@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -94,5 +94,22 @@ test('planning and retention are external maintenance work, never an implicit re
     assert.equal(db.prepare('SELECT count(*) AS n FROM quotes').get().n, 5, 'planning is read-only');
     assert.equal(maintenance.status().retentionStatus, 'OPT_IN_REQUIRED');
     assert.equal(db.prepare('SELECT count(*) AS n FROM orderbooks').get().n, 5);
+  } finally { db.close(); rmSync(directory, { recursive: true, force: true }); }
+});
+
+test('only completed diagnostic archives expire; hot protected evidence remains untouched', () => {
+  const { directory, file, db } = fixture();
+  try {
+    const archiveDirectory = join(directory, 'archive');
+    const maintenance = new EvidenceStoreMaintenance({ database: db, databaseFile: file, directory: archiveDirectory, limits: { maxQuoteRows: 2, maxOrderbookRows: 2, batchSize: 2, archiveRetentionDays: 1 } });
+    const completed = runToCompletion(maintenance);
+    const manifestFile = join(archiveDirectory, `${completed.rolloverId}.json`);
+    const manifest = JSON.parse(readFileSync(manifestFile, 'utf8'));
+    writeFileSync(manifestFile, JSON.stringify({ ...manifest, completedAt: 1 }), 'utf8');
+    const next = maintenance.runSlice({ now: 3 * 24 * 60 * 60_000 });
+    assert.deepEqual(next.pruned, [completed.rolloverId]);
+    assert.equal(existsSync(join(archiveDirectory, `${completed.rolloverId}.sqlite`)), false);
+    assert.equal(db.prepare('SELECT count(*) AS n FROM opportunities').get().n, 1);
+    assert.equal(db.prepare('SELECT count(*) AS n FROM app_preferences').get().n, 1);
   } finally { db.close(); rmSync(directory, { recursive: true, force: true }); }
 });

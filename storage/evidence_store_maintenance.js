@@ -161,7 +161,7 @@ export class EvidenceStoreMaintenance {
     let state = readJson(path);
     if (!state) {
       const plan = this.plan();
-      if (!plan.needsRollover) return { status: 'NOT_DUE', plan };
+      if (!plan.needsRollover) return { status: 'NOT_DUE', plan, ...this.pruneExpiredArchives({ now }) };
       const rolloverId = `diagnostic-${new Date(now).toISOString().replace(/[-:.TZ]/g, '').slice(0, 14)}`;
       state = { schemaVersion: 1, rolloverId, createdAt: now, status: 'COPYING', limits: plan.limits, tables: Object.fromEntries(plan.tables.filter((table) => table.eligible > 0).map((table) => [table.table, { cutoffId: table.cutoffId, nextId: 0, copied: 0, deleted: 0, completeCopy: false, completeDelete: false }])) };
       const manifest = { schemaVersion: 1, rolloverId, status: 'COPYING', createdAt: now, sourceDatabase: this.databaseFile, tables: state.tables };

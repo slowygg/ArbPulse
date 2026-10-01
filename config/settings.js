@@ -80,10 +80,10 @@ export const settings = {
   evidenceJournalDepthLevels: numberSetting('ARBPULSE_EVIDENCE_JOURNAL_DEPTH_LEVELS', 5),
   evidenceJournalQueueMax: numberSetting('ARBPULSE_EVIDENCE_JOURNAL_QUEUE_MAX', 2_000),
   evidenceStoreMaintenanceEnabled: booleanSetting('ARBPULSE_EVIDENCE_STORE_MAINTENANCE_ENABLED', false),
-  evidenceStoreMaintenanceIntervalMs: numberSetting('ARBPULSE_EVIDENCE_STORE_MAINTENANCE_INTERVAL_MS', 5 * 60_000),
+  evidenceStoreMaintenanceIntervalMs: numberSetting('ARBPULSE_EVIDENCE_STORE_MAINTENANCE_INTERVAL_MS', 60_000),
   evidenceStoreMaxQuoteRows: numberSetting('ARBPULSE_EVIDENCE_STORE_MAX_QUOTE_ROWS', 250_000),
   evidenceStoreMaxOrderbookRows: numberSetting('ARBPULSE_EVIDENCE_STORE_MAX_ORDERBOOK_ROWS', 250_000),
-  evidenceStoreMaintenanceBatchSize: numberSetting('ARBPULSE_EVIDENCE_STORE_MAINTENANCE_BATCH_SIZE', 100),
+  evidenceStoreMaintenanceBatchSize: numberSetting('ARBPULSE_EVIDENCE_STORE_MAINTENANCE_BATCH_SIZE', 500),
   evidenceStoreArchiveRetentionDays: numberSetting('ARBPULSE_EVIDENCE_STORE_ARCHIVE_RETENTION_DAYS', 30)
 };
 
