@@ -1,9 +1,12 @@
 import { join, resolve } from 'node:path';
 import { EvidenceJournalWriter } from './writer.js';
 
-const finite = (value) => Number.isFinite(Number(value)) ? Number(value) : null;
+// null/undefined/'' mean "no value", not zero, so timestamps and prices are
+// never silently coerced into 0 (which would fabricate a receipt time).
+const finite = (value) => (value === null || value === undefined || value === '' || !Number.isFinite(Number(value))) ? null : Number(value);
 const compact = (value) => JSON.stringify(value, (_, item) => typeof item === 'number' && !Number.isFinite(item) ? null : item);
 const safeArray = (value, max) => Array.isArray(value) ? value.slice(0, max) : [];
+const sameNumber = (left, right) => finite(left) === finite(right);
 
 function candidateKey(candidate) {
   return String(candidate?.id ?? candidate?.candidateId ?? candidate?.matchKey ?? 'unknown');
@@ -27,12 +30,17 @@ function quoteKey(eventId, bookmakerSlug, outcomeKey) {
 function opportunitySnapshot(candidate, now, depthLevels) {
   const bookmakerTimestamp = finite(candidate?.sourceTimestamps?.bookmaker ?? candidate?.bookmakerTimestamp);
   const polymarketTimestamp = finite(candidate?.sourceTimestamps?.polymarket ?? candidate?.polymarketTimestamp);
+  const bookmakerReceived = finite(candidate?.receivedTimestamps?.bookmaker);
+  const polymarketReceived = finite(candidate?.receivedTimestamps?.polymarket);
   const bookmakerAgeMs = finite(candidate?.bookmakerQuoteAgeMs) ?? sourceAge(bookmakerTimestamp, now);
   const polymarketAgeMs = finite(candidate?.polymarketBookAgeMs) ?? sourceAge(polymarketTimestamp, now);
   const freshBoth = bookmakerAgeMs !== null && polymarketAgeMs !== null && bookmakerAgeMs <= 15_000 && polymarketAgeMs <= 15_000;
-  const asks = safeArray(candidate?.polymarket?.asks, depthLevels).map((ask) => ({ price: finite(ask?.price), size: finite(ask?.size) }));
+  const asks = safeArray(candidate?.polymarket?.asks, depthLevels).map((ask) => ({ price: finite(ask?.price), size: finite(ask?.size ?? ask?.shares) }));
+  const bestAsk = finite(candidate?.bestAsk) ?? asks.reduce((best, ask) => best === null || (ask.price !== null && ask.price < best) ? ask.price : best, null);
   return {
     candidateId: candidateKey(candidate), eventId: candidate?.providerEventId ?? candidate?.eventId ?? null, candidateEventId: candidate?.eventId ?? null, marketId: candidate?.marketId ?? null,
+    bookmakerQuoteEventId: candidate?.bookmakerQuoteEventId ?? candidate?.bookmaker?.quoteEventId ?? null,
+    polymarketBookEventId: candidate?.polymarketBookEventId ?? candidate?.polymarket?.bookEventId ?? null,
     sport: candidate?.sport ?? null, discipline: candidate?.discipline ?? null, phase: phaseOf(candidate),
     teams: { home: candidate?.homeTeam ?? null, away: candidate?.awayTeam ?? null },
     marketType: candidate?.marketType ?? null, status: candidate?.status ?? null, lifecycleStatus: candidate?.lifecycleStatus ?? null,
@@ -42,11 +50,11 @@ function opportunitySnapshot(candidate, now, depthLevels) {
     bookmaker: {
       name: candidate?.bookmaker?.name ?? null, slug: candidate?.bookmaker?.slug ?? null,
       outcome: candidate?.bookmaker?.outcome ?? null, outcomeKey: candidate?.bookmakerOutcomeKey ?? candidate?.bookmaker?.outcomeKey ?? candidate?.bookmaker?.outcomeId ?? null, odds: finite(candidate?.bookmaker?.odds),
-      sourceTimestamp: bookmakerTimestamp, observedAt: finite(candidate?.observedTimestamps?.bookmaker), ageMs: bookmakerAgeMs
+      sourceTimestamp: bookmakerTimestamp, observedAt: bookmakerReceived, ageMs: bookmakerAgeMs
     },
     polymarket: {
-      tokenId: candidate?.polymarket?.tokenId ?? null, outcome: candidate?.polymarket?.outcome ?? null,
-      sourceTimestamp: polymarketTimestamp, observedAt: finite(candidate?.observedTimestamps?.polymarket), ageMs: polymarketAgeMs,
+      tokenId: candidate?.polymarket?.tokenId ?? null, outcome: candidate?.polymarket?.outcome ?? null, bestAsk,
+      sourceTimestamp: polymarketTimestamp, observedAt: polymarketReceived, ageMs: polymarketAgeMs,
       asks, depthLevelsCaptured: asks.length, depthCaptureLimit: depthLevels,
       depthAvailability: asks.length ? 'AVAILABLE' : 'UNAVAILABLE'
     },
@@ -73,7 +81,9 @@ export class LiveEvidenceJournal {
     this.started = false;
     this.closed = false;
     this.lastByKey = new Map();
-    this.quoteEventIds = new Map();
+    this.eventByKey = new Map();
+    this.quoteIndex = new Map();
+    this.polymarketIndex = new Map();
     this.candidates = new Map();
     this.failures = 0;
     this.lastFailure = null;
@@ -83,9 +93,9 @@ export class LiveEvidenceJournal {
     if (!this.enabled || this.closed) return false;
     try {
       const signature = compact(payload);
-      if (key && this.lastByKey.get(key) === signature) return false;
+      if (key && this.lastByKey.get(key) === signature) return this.eventByKey.get(key) ?? false;
       const event = this.writer.append({ eventType, sessionId: this.sessionId, recordedAt, source, payload });
-      if (event && key) this.lastByKey.set(key, signature);
+      if (event && key) { this.lastByKey.set(key, signature); this.eventByKey.set(key, event); }
       return event || false;
     } catch (error) {
       this.failures += 1;
@@ -96,31 +106,159 @@ export class LiveEvidenceJournal {
 
   record(eventType, payload, options = {}) { return Boolean(this.recordEvent(eventType, payload, options)); }
 
-  ensureBookmakerQuoteEvent(snapshot, now = this.now()) {
-    const key = quoteKey(snapshot.eventId, snapshot.bookmaker?.slug ?? snapshot.bookmaker?.name, snapshot.bookmaker?.outcomeKey);
-    if (!key) return null;
-    const existing = this.quoteEventIds.get(key);
-    if (existing) return existing;
+  rememberQuote(identity, event, payload) {
+    if (!identity || !event?.eventId) return;
+    const list = this.quoteIndex.get(identity) ?? [];
+    if (!list.some((item) => item.eventId === event.eventId)) {
+      list.push({
+        eventId: event.eventId, odds: finite(payload.odds),
+        sourceTimestamp: finite(payload.providerSourceTimestamp ?? payload.sourceTimestamp),
+        receivedTimestamp: finite(payload.receivedTimestamp ?? payload.localObservedTimestamp)
+      });
+      this.quoteIndex.set(identity, list);
+    }
+  }
+
+  // Resolves an already-recorded immutable quote version by its exact evidence
+  // eventId. Never infers a version from event/outcome alone, because the same
+  // event and outcome may have several quote versions over time.
+  findQuoteVersion(eventId) {
+    const wanted = String(eventId ?? '');
+    if (!wanted) return null;
+    for (const [identity, list] of this.quoteIndex.entries()) {
+      const found = list.find((item) => item.eventId === wanted);
+      if (found) return { identity, ...found };
+    }
+    return null;
+  }
+
+  findPolymarketVersion(eventId) {
+    const wanted = String(eventId ?? '');
+    if (!wanted) return null;
+    for (const [tokenId, list] of this.polymarketIndex.entries()) {
+      const found = list.find((item) => item.eventId === wanted);
+      if (found) return { tokenId, ...found };
+    }
+    return null;
+  }
+
+  rememberPolymarket(tokenId, event, payload) {
+    if (!tokenId || !event?.eventId) return;
+    const list = this.polymarketIndex.get(tokenId) ?? [];
+    if (!list.some((item) => item.eventId === event.eventId)) {
+      list.push({
+        eventId: event.eventId, bestAsk: finite(payload.bestAsk),
+        sourceTimestamp: finite(payload.sourceTimestamp),
+        receivedTimestamp: finite(payload.observedAt ?? payload.receivedTimestamp)
+      });
+      this.polymarketIndex.set(tokenId, list);
+    }
+  }
+
+  resolveQuoteLinkage(snapshot) {
+    const identity = quoteKey(snapshot.eventId, snapshot.bookmaker?.slug ?? snapshot.bookmaker?.name, snapshot.bookmaker?.outcomeKey);
+    if (!identity) return { eventId: null, linkage: 'MISSING' };
+    const candidateObservedAt = finite(snapshot.bookmaker?.observedAt);
+    const matches = (this.quoteIndex.get(identity) ?? []).filter((item) => sameNumber(item.odds, snapshot.bookmaker?.odds) && sameNumber(item.sourceTimestamp, snapshot.bookmaker?.sourceTimestamp)
+      && (candidateObservedAt === null || sameNumber(item.receivedTimestamp, candidateObservedAt)));
+    const ids = [...new Set(matches.map((item) => item.eventId))];
+    if (ids.length === 1) return { eventId: ids[0], linkage: 'EXACT' };
+    if (ids.length > 1) return { eventId: null, linkage: 'AMBIGUOUS' };
+    return { eventId: null, linkage: 'MISSING' };
+  }
+
+  resolvePolymarketLinkage(snapshot) {
+    const tokenId = snapshot.polymarket?.tokenId;
+    if (!tokenId) return { eventId: null, linkage: 'MISSING' };
+    const candidateObservedAt = finite(snapshot.polymarket?.observedAt);
+    const matches = (this.polymarketIndex.get(tokenId) ?? []).filter((item) => sameNumber(item.sourceTimestamp, snapshot.polymarket?.sourceTimestamp)
+      && (snapshot.polymarket?.bestAsk === null || sameNumber(item.bestAsk, snapshot.polymarket.bestAsk))
+      && (candidateObservedAt === null || sameNumber(item.receivedTimestamp, candidateObservedAt)));
+    const ids = [...new Set(matches.map((item) => item.eventId))];
+    if (ids.length === 1) return { eventId: ids[0], linkage: 'EXACT' };
+    if (ids.length > 1) return { eventId: null, linkage: 'AMBIGUOUS' };
+    return { eventId: null, linkage: 'MISSING' };
+  }
+
+  pinBookmakerQuote(snapshot, now = this.now()) {
+    const identity = quoteKey(snapshot.eventId, snapshot.bookmaker?.slug ?? snapshot.bookmaker?.name, snapshot.bookmaker?.outcomeKey);
+    // An explicit immutable quote-version eventId is authoritative: it names the
+    // exact quote version that produced this candidate. Verify it is a recorded
+    // version with the same event/bookmaker/outcome identity, then link to it
+    // directly instead of inferring one from numeric values.
+    const explicitEventId = snapshot?.bookmakerQuoteEventId ?? snapshot?.bookmaker?.quoteEventId ?? null;
+    if (explicitEventId) {
+      const version = this.findQuoteVersion(explicitEventId);
+      if (!version) return { eventId: null, linkage: 'MISSING' };
+      if (identity && version.identity !== identity) return { eventId: null, linkage: 'IDENTITY_MISMATCH' };
+      return { eventId: version.eventId, linkage: 'EXACT' };
+    }
+    const existing = this.resolveQuoteLinkage(snapshot);
+    if (existing.linkage !== 'MISSING') return existing;
+    // A quote history for this identity exists, but none of its immutable
+    // versions matches the candidate. Do not manufacture a replacement: that
+    // would turn an unproven fallback into a synthetic exact linkage.
+    if ((this.quoteIndex.get(identity) ?? []).length) return { eventId: null, linkage: 'MISSING' };
+    if (!identity) return { eventId: null, linkage: 'MISSING' };
     const observedAt = finite(snapshot.bookmaker?.observedAt) ?? now;
-    const event = this.recordEvent('BOOKMAKER_QUOTE_VERSION', {
+    const payload = {
       provider: 'opportunity-detector', eventId: snapshot.eventId, bookmaker: snapshot.bookmaker?.name ?? null,
       bookmakerSlug: snapshot.bookmaker?.slug ?? null, selection: snapshot.bookmaker?.outcome ?? null,
       outcomeKey: snapshot.bookmaker?.outcomeKey ?? null, market: snapshot.marketType ?? null, odds: snapshot.bookmaker?.odds ?? null,
       sourceTimestamp: snapshot.bookmaker?.sourceTimestamp ?? null, providerSourceTimestamp: snapshot.bookmaker?.sourceTimestamp ?? null, receivedTimestamp: observedAt, localObservedTimestamp: observedAt,
       frameReceivedAt: null, quoteCacheUpdatedAt: observedAt, isBettingActive: null, phase: snapshot.phase ?? 'UNKNOWN',
       sourceTimestampChanged: null, oddsChanged: null
-    }, { source: 'opportunity-detector', key: `quote:${key}` });
-    if (event?.eventId) this.quoteEventIds.set(key, event.eventId);
-    return event?.eventId ?? null;
+    };
+    const versionKey = `quote:${identity}:${payload.odds}:${payload.sourceTimestamp}:${observedAt}`;
+    const event = this.recordEvent('BOOKMAKER_QUOTE_VERSION', payload, { source: 'opportunity-detector', key: versionKey });
+    if (event?.eventId) this.rememberQuote(identity, event, payload);
+    return event?.eventId ? { eventId: event.eventId, linkage: 'EXACT' } : { eventId: null, linkage: 'MISSING' };
+  }
+
+  pinPolymarketBook(snapshot, now = this.now(), bookmakerQuoteEventId = null) {
+    const tokenId = snapshot.polymarket?.tokenId;
+    const explicitEventId = snapshot?.polymarketBookEventId ?? snapshot?.polymarket?.bookEventId ?? null;
+    if (explicitEventId) {
+      const version = this.findPolymarketVersion(explicitEventId);
+      if (!version) return { eventId: null, linkage: 'MISSING' };
+      if (tokenId && version.tokenId !== tokenId) return { eventId: null, linkage: 'IDENTITY_MISMATCH' };
+      return { eventId: version.eventId, linkage: 'EXACT' };
+    }
+    const existing = this.resolvePolymarketLinkage(snapshot);
+    if (existing.linkage !== 'MISSING') return existing;
+    if (!tokenId) return { eventId: null, linkage: 'MISSING' };
+    const payload = {
+      candidateId: snapshot.candidateId, eventId: snapshot.eventId, tokenId, phase: snapshot.phase,
+      bookmakerQuoteEventId: bookmakerQuoteEventId ?? snapshot.bookmakerQuoteEventId ?? null,
+      ...snapshot.polymarket
+    };
+    // A source timestamp and price can legitimately repeat. The local receipt
+    // time is part of the immutable version identity so a later observation
+    // cannot be collapsed into an earlier book or linked ambiguously.
+    const versionKey = `pm:${tokenId}:${payload.sourceTimestamp}:${payload.bestAsk}:${payload.observedAt}`;
+    const event = this.recordEvent('POLYMARKET_BOOK_VERSION', payload, { source: 'polymarket-cache', key: versionKey });
+    if (event?.eventId) this.rememberPolymarket(tokenId, event, payload);
+    return event?.eventId ? { eventId: event.eventId, linkage: 'EXACT' } : { eventId: null, linkage: 'MISSING' };
+  }
+
+  ensureBookmakerQuoteEvent(snapshot, now = this.now()) {
+    return this.pinBookmakerQuote(snapshot, now).eventId ?? null;
   }
 
   captureSignalReference(candidate, now = this.now()) {
     const snapshot = opportunitySnapshot(candidate, now, this.depthLevels);
-    const bookmakerQuoteEventId = this.ensureBookmakerQuoteEvent(snapshot, now);
+    const bookmaker = this.pinBookmakerQuote(snapshot, now);
+    const polymarket = this.pinPolymarketBook({ ...snapshot, bookmakerQuoteEventId: bookmaker.eventId }, now, bookmaker.eventId);
     return {
       providerEventId: snapshot.eventId, bookmakerOutcomeKey: snapshot.bookmaker?.outcomeKey ?? null,
-      bookmakerQuoteEventId, bookmakerProviderTimestamp: snapshot.bookmaker?.sourceTimestamp ?? null,
-      bookmakerReceivedAt: snapshot.bookmaker?.observedAt ?? null
+      bookmakerQuoteEventId: bookmaker.eventId, bookmakerQuoteLinkage: bookmaker.linkage,
+      bookmakerProviderTimestamp: snapshot.bookmaker?.sourceTimestamp ?? null,
+      bookmakerReceivedAt: snapshot.bookmaker?.observedAt ?? null,
+      polymarketBookEventId: polymarket.eventId, polymarketBookLinkage: polymarket.linkage,
+      polymarketBookTimestamp: snapshot.polymarket?.sourceTimestamp ?? null,
+      polymarketReceivedAt: snapshot.polymarket?.observedAt ?? null,
+      orientationVerified: snapshot.orientationVerified, orientationEvidence: snapshot.orientationEvidence,
+      rawArbRoiPct: snapshot.rawArbRoiPct, bestAsk: snapshot.polymarket?.bestAsk ?? null
     };
   }
 
@@ -142,19 +280,31 @@ export class LiveEvidenceJournal {
     let observed = 0;
     for (const quote of quotes) {
       const outcomeKey = quote?.outcomeId ?? quote?.providerOutcomeKey ?? null;
+      // An explicit null receipt time is evidence of an unknown receipt time;
+      // only an absent field may inherit the enclosing frame receipt time.
+      const receivedValue = quote?.receivedTimestamp === undefined ? context.frameReceivedAt : quote.receivedTimestamp;
       const payload = {
         provider: 'api-sport', eventId: quote?.providerEventId ?? quote?.eventId ?? context.matchId ?? null,
         bookmaker: quote?.bookmakerName ?? quote?.bookmakerSlug ?? null, bookmakerSlug: quote?.bookmakerSlug ?? null,
         selection: quote?.outcome ?? outcomeKey, outcomeKey, market: quote?.market ?? 'Match Winner', odds: finite(quote?.odds),
-        sourceTimestamp: finite(quote?.sourceTimestamp), providerSourceTimestamp: finite(quote?.sourceTimestamp), receivedTimestamp: finite(quote?.receivedTimestamp ?? context.frameReceivedAt), localObservedTimestamp: finite(quote?.receivedTimestamp ?? context.frameReceivedAt),
+        sourceTimestamp: finite(quote?.sourceTimestamp), providerSourceTimestamp: finite(quote?.sourceTimestamp), receivedTimestamp: finite(receivedValue), localObservedTimestamp: finite(receivedValue),
         frameReceivedAt: finite(context.frameReceivedAt), quoteCacheUpdatedAt: finite(context.quoteCacheUpdatedAt),
         isBettingActive: quote?.isBettingActive ?? null, phase: quote?.phase ?? 'UNKNOWN',
         orientationVerified: quote?.orientationVerified === true, sourceTimestampChanged: quote?.sourceTimestampChanged ?? null,
         oddsChanged: quote?.oddsChanged ?? null
       };
       const identity = quoteKey(payload.eventId, payload.bookmakerSlug ?? payload.bookmaker, payload.outcomeKey);
-      const event = this.recordEvent('BOOKMAKER_QUOTE_VERSION', payload, { source: 'api-sport-ws', key: `quote:${identity}` });
-      if (event?.eventId) { if (identity) this.quoteEventIds.set(identity, event.eventId); observed += 1; }
+      const versionKey = identity ? `quote:${identity}:${payload.odds}:${payload.sourceTimestamp}:${payload.receivedTimestamp}` : `quote:unknown:${compact(payload)}`;
+      const event = this.recordEvent('BOOKMAKER_QUOTE_VERSION', payload, { source: 'api-sport-ws', key: versionKey });
+      if (event?.eventId) {
+        this.rememberQuote(identity, event, payload);
+        // Carry the immutable evidence id on the quote itself so the candidate
+        // that consumes this quote can link to exactly this version later.
+        if (quote && typeof quote === 'object' && quote.quoteEventId !== event.eventId) {
+          try { quote.quoteEventId = event.eventId; } catch { /* frozen quote */ }
+        }
+        observed += 1;
+      }
     }
     return observed;
   }
@@ -164,7 +314,12 @@ export class LiveEvidenceJournal {
     const visible = new Set();
     for (const candidate of opportunities) {
       const snapshot = opportunitySnapshot(candidate, now, this.depthLevels);
-      snapshot.bookmakerQuoteEventId = this.ensureBookmakerQuoteEvent(snapshot, now);
+      const bookmakerPin = this.pinBookmakerQuote(snapshot, now);
+      const polymarketPin = this.pinPolymarketBook({ ...snapshot, bookmakerQuoteEventId: bookmakerPin.eventId }, now, bookmakerPin.eventId);
+      snapshot.bookmakerQuoteEventId = bookmakerPin.eventId;
+      snapshot.bookmakerQuoteLinkage = bookmakerPin.linkage;
+      snapshot.polymarketBookEventId = polymarketPin.eventId;
+      snapshot.polymarketBookLinkage = polymarketPin.linkage;
       const id = snapshot.candidateId;
       visible.add(id);
       const previous = this.candidates.get(id);
@@ -187,7 +342,6 @@ export class LiveEvidenceJournal {
       if (!positive && wasPositive) this.record('RAW_ARB_EXITED', snapshot, { source: 'arbitrage' });
       if (snapshot.status === 'UNVERIFIED_MAPPING') this.record('CANDIDATE_BLOCKED', snapshot, { source: 'safety', key: `blocked:${id}` });
       if (first || previous.snapshot.orientationVerified !== snapshot.orientationVerified || previous.snapshot.orientationEvidence !== snapshot.orientationEvidence) this.record('ORIENTATION_EVIDENCE_CHANGED', { candidateId: id, orientationVerified: snapshot.orientationVerified, orientationEvidence: snapshot.orientationEvidence, phase: snapshot.phase }, { source: 'orientation', key: `orientation:${id}` });
-      if ((first || changed) && (snapshot.freshBoth || positive)) this.record('POLYMARKET_BOOK_VERSION', { candidateId: id, eventId: snapshot.eventId, bookmakerQuoteEventId: snapshot.bookmakerQuoteEventId, phase: snapshot.phase, ...snapshot.polymarket }, { source: 'polymarket-cache', key: `pm:${id}` });
       this.candidates.set(id, { snapshot, positive });
     }
     for (const [id, previous] of this.candidates) {

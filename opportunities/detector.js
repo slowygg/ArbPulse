@@ -17,6 +17,12 @@ function sourceTime(record) {
   return Object.hasOwn(record ?? {}, 'sourceTimestamp') ? record.sourceTimestamp : record?.timestamp;
 }
 
+function finiteTimestamp(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const timestamp = Number(value);
+  return Number.isFinite(timestamp) ? timestamp : null;
+}
+
 function isFreshSourceRecord(record, now, maxQuoteAgeMs) {
   const timestamp = Number(sourceTime(record));
   return Number.isFinite(timestamp) && timestamp > 0 && timestamp <= now && now - timestamp <= maxQuoteAgeMs;
@@ -189,6 +195,9 @@ export class OpportunityDetector {
           eventId: quote.id,
           providerEventId: quote.providerEventId ?? null,
           bookmakerOutcomeKey: quote.outcomeId ?? quote.providerOutcomeKey ?? null,
+          // Immutable evidence id of the exact bookmaker quote version that
+          // produced this candidate, when the runtime already recorded one.
+          bookmakerQuoteEventId: quote.quoteEventId ?? null,
           marketId: orderbook.id,
           sport: quote.sport,
           sportId: quote.sportId ?? null,
@@ -221,6 +230,7 @@ export class OpportunityDetector {
           polymarket: { outcome: orderbook.outcome, tokenId: orderbook.tokenId, asks: orderbook.asks },
           sourceTimestamps: { bookmaker: sourceTime(quote), polymarket: sourceTime(orderbook) },
           observedTimestamps: { bookmaker: sourceTime(quote), polymarket: sourceTime(orderbook) },
+          receivedTimestamps: { bookmaker: finiteTimestamp(quote.receivedTimestamp), polymarket: finiteTimestamp(orderbook.receivedTimestamp) },
           ...calculation,
           status,
           reason

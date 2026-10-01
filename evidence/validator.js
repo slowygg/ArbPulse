@@ -2,9 +2,10 @@ import { readJournal } from './reader.js'; import { validateEvent } from './sche
 const same = (left, right) => left === null || left === undefined || right === null || right === undefined || String(left).toLowerCase() === String(right).toLowerCase();
 
 export function validateReferentialIntegrity(events = []) {
-  const reasons = []; const quotes = new Map(); const attempts = new Map();
+  const reasons = []; const quotes = new Map(); const polymarketBooks = new Map(); const attempts = new Map();
   for (const event of events) {
     if (event.eventType === 'BOOKMAKER_QUOTE_VERSION') quotes.set(event.eventId, event);
+    if (event.eventType === 'POLYMARKET_BOOK_VERSION') polymarketBooks.set(event.eventId, event);
     if (event.eventType === 'TELEGRAM_ALERT_ATTEMPT' && event.payload?.signalId) attempts.set(event.eventId, event);
   }
   for (const event of events) {
@@ -16,6 +17,14 @@ export function validateReferentialIntegrity(events = []) {
         for (const field of ['eventId', 'bookmaker', 'outcomeKey']) {
           if (!same(payload[field], quote.payload?.[field])) reasons.push({ eventId: event.eventId, reasons: [`bookmaker quote ${field} mismatch`] });
         }
+      }
+    }
+    if (payload.polymarketBookEventId) {
+      const book = polymarketBooks.get(payload.polymarketBookEventId);
+      if (!book) reasons.push({ eventId: event.eventId, reasons: ['missing polymarketBookEventId reference'] });
+      else {
+        const expected = payload.polymarketTokenId ?? payload.tokenId;
+        if (expected !== undefined && !same(expected, book.payload?.tokenId)) reasons.push({ eventId: event.eventId, reasons: ['polymarket book tokenId mismatch'] });
       }
     }
     if (payload.telegramAlertAttemptEventId) {

@@ -60,13 +60,22 @@ test('journal exposes one immutable quote-event reference for a future signal', 
   const directory = await mkdtemp(join(tmpdir(), 'evidence-live-'));
   const journal = new LiveEvidenceJournal({ enabled: true, sessionId: 'linked', directory, now: () => 10_000 });
   const item = candidate({ providerEventId: 'EVT1', bookmakerOutcomeKey: 'w2' });
-  journal.observeQuoteVersions([{ providerEventId: 'EVT1', bookmakerName: 'PARI', bookmakerSlug: 'pari', outcome: 'Alpha', outcomeId: 'w2', odds: 2.65, sourceTimestamp: 9_900, receivedTimestamp: 10_000 }], { frameReceivedAt: 10_000, quoteCacheUpdatedAt: 10_000 });
-  const reference = journal.captureSignalReference(item, 10_000);
+  const quotes = [{ providerEventId: 'EVT1', bookmakerName: 'PARI', bookmakerSlug: 'pari', outcome: 'Alpha', outcomeId: 'w2', odds: 2.65, sourceTimestamp: 9_900, receivedTimestamp: 10_000 }];
+  journal.observeQuoteVersions(quotes, { frameReceivedAt: 10_000, quoteCacheUpdatedAt: 10_000 });
+  // The runtime records the immutable quote evidence id on the quote itself.
+  const pinnedQuoteEventId = quotes[0].quoteEventId;
+  assert.ok(pinnedQuoteEventId);
+  // The candidate carries a stale/different price but the exact recorded version.
+  const staleItem = { ...item, bookmakerQuoteEventId: pinnedQuoteEventId, bookmaker: { ...item.bookmaker, odds: 2.1 } };
+  const reference = journal.captureSignalReference(staleItem, 10_000);
   assert.equal(reference.providerEventId, 'EVT1');
   assert.equal(reference.bookmakerOutcomeKey, 'w2');
-  assert.ok(reference.bookmakerQuoteEventId);
+  assert.equal(reference.bookmakerQuoteEventId, pinnedQuoteEventId);
+  assert.equal(reference.bookmakerQuoteLinkage, 'EXACT');
   await journal.close();
   const loaded = await readJournal(join(directory, 'linked.jsonl'));
+  // No synthetic duplicate was created for the stale candidate price.
+  assert.equal(loaded.events.filter((event) => event.eventType === 'BOOKMAKER_QUOTE_VERSION').length, 1);
   const quote = loaded.events.find((entry) => entry.eventId === reference.bookmakerQuoteEventId);
   assert.equal(quote.payload.eventId, 'EVT1');
   assert.equal(quote.payload.bookmaker, 'PARI');
@@ -74,6 +83,94 @@ test('journal exposes one immutable quote-event reference for a future signal', 
   assert.equal(quote.payload.odds, 2.65);
   assert.equal(quote.payload.providerSourceTimestamp, 9_900);
   assert.equal(quote.payload.localObservedTimestamp, 10_000);
+});
+
+test('ambiguous quote versions without an explicit quote event id never resolve to EXACT', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'evidence-live-'));
+  const journal = new LiveEvidenceJournal({ enabled: true, sessionId: 'ambiguous', directory, now: () => 10_000 });
+  const item = candidate({ providerEventId: 'EVT2', bookmakerOutcomeKey: 'w2' });
+  // Two recorded versions of the same event/outcome carry the same price and
+  // provider timestamp but were received at different local times, so a
+  // candidate without local receipt evidence cannot pick one of them.
+  journal.observeQuoteVersions([{ providerEventId: 'EVT2', bookmakerName: 'PARI', bookmakerSlug: 'pari', outcome: 'Alpha', outcomeId: 'w2', odds: 2.4, sourceTimestamp: 9_900, receivedTimestamp: 9_950 }], { frameReceivedAt: 9_950, quoteCacheUpdatedAt: 9_950 });
+  journal.observeQuoteVersions([{ providerEventId: 'EVT2', bookmakerName: 'PARI', bookmakerSlug: 'pari', outcome: 'Alpha', outcomeId: 'w2', odds: 2.4, sourceTimestamp: 9_900, receivedTimestamp: 10_000 }], { frameReceivedAt: 10_000, quoteCacheUpdatedAt: 10_000 });
+  const noExplicitId = { ...item, bookmakerQuoteEventId: null, bookmaker: { ...item.bookmaker, odds: 2.4 }, sourceTimestamps: { bookmaker: 9_900, polymarket: 9_996 }, receivedTimestamps: { bookmaker: null, polymarket: null } };
+  const reference = journal.captureSignalReference(noExplicitId, 10_000);
+  assert.equal(reference.bookmakerQuoteLinkage, 'AMBIGUOUS');
+  assert.notEqual(reference.bookmakerQuoteLinkage, 'EXACT');
+  assert.equal(reference.bookmakerQuoteEventId, null);
+  // An explicit id that was never recorded must fail closed.
+  const forged = { ...item, bookmakerQuoteEventId: 'not-a-real-event' };
+  const forgedReference = journal.captureSignalReference(forged, 10_000);
+  assert.equal(forgedReference.bookmakerQuoteEventId, null);
+  assert.notEqual(forgedReference.bookmakerQuoteLinkage, 'EXACT');
+  await journal.close();
+});
+
+test('an explicit quote event id from a different event identity is rejected', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'evidence-live-'));
+  const journal = new LiveEvidenceJournal({ enabled: true, sessionId: 'mismatch', directory, now: () => 10_000 });
+  const quotes = [{ providerEventId: 'EVT3', bookmakerName: 'PARI', bookmakerSlug: 'pari', outcome: 'Alpha', outcomeId: 'w2', odds: 2.5, sourceTimestamp: 9_900, receivedTimestamp: 10_000 }];
+  journal.observeQuoteVersions(quotes, { frameReceivedAt: 10_000, quoteCacheUpdatedAt: 10_000 });
+  const otherEvent = candidate({ providerEventId: 'EVT-OTHER', bookmakerOutcomeKey: 'w2', bookmakerQuoteEventId: quotes[0].quoteEventId });
+  const reference = journal.captureSignalReference(otherEvent, 10_000);
+  assert.equal(reference.bookmakerQuoteEventId, null);
+  assert.equal(reference.bookmakerQuoteLinkage, 'IDENTITY_MISMATCH');
+  await journal.close();
+});
+
+test('resolveQuoteLinkage fails closed when recorded quote has no received time but candidate does', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'evidence-live-'));
+  const journal = new LiveEvidenceJournal({ enabled: true, sessionId: 'rcv-null', directory, now: () => 10_000 });
+  const item = candidate({ providerEventId: 'EVT-R', bookmakerOutcomeKey: 'w2' });
+  // Recorded version with a real odds/timestamp but a NULL receivedTimestamp.
+  journal.observeQuoteVersions([{ providerEventId: 'EVT-R', bookmakerName: 'PARI', bookmakerSlug: 'pari', outcome: 'Alpha', outcomeId: 'w2', odds: 2.7, sourceTimestamp: 9_900, receivedTimestamp: null }], { frameReceivedAt: null, quoteCacheUpdatedAt: 10_000 });
+  // Candidate carries a concrete observedAt (received 10_000) -> cannot link to a version with no receipt.
+  const withObservedAt = { ...item, bookmakerQuoteEventId: null, bookmaker: { ...item.bookmaker, odds: 2.7 }, sourceTimestamps: { bookmaker: 9_900, polymarket: 9_996 }, receivedTimestamps: { bookmaker: 10_000, polymarket: 10_000 } };
+  const reference = journal.captureSignalReference(withObservedAt, 10_000);
+  assert.equal(reference.bookmakerQuoteLinkage, 'MISSING');
+  assert.equal(reference.bookmakerQuoteEventId, null);
+  await journal.close();
+});
+
+test('resolvePolymarketLinkage disambiguates by observedAt and fails closed when receipt evidence is ambiguous', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'evidence-live-'));
+  const journal = new LiveEvidenceJournal({ enabled: true, sessionId: 'pm-link', directory, now: () => 10_000 });
+  const item = candidate({ providerEventId: 'EVT-P', bookmakerOutcomeKey: 'w2' });
+  // Two polymarket book versions: same token/sourceTimestamp/bestAsk, different receipt times.
+  journal.observeQuoteVersions([{ providerEventId: 'EVT-P', bookmakerName: 'PARI', bookmakerSlug: 'pari', outcome: 'Alpha', outcomeId: 'w2', odds: 2.7, sourceTimestamp: 9_900, receivedTimestamp: 10_000 }], { frameReceivedAt: 10_000, quoteCacheUpdatedAt: 10_000 });
+  // Force two polymarket books via two distinct candidates carrying observedAt.
+  const snapA = { ...item, bookmakerQuoteEventId: null, polymarket: { tokenId: 'tok-p', outcome: 'Bravo', asks: [{ price: 0.44, size: 20 }] }, sourceTimestamps: { bookmaker: 9_900, polymarket: 9_900 }, receivedTimestamps: { bookmaker: 10_000, polymarket: 9_950 } };
+  const snapB = { ...item, bookmakerQuoteEventId: null, polymarket: { tokenId: 'tok-p', outcome: 'Bravo', asks: [{ price: 0.44, size: 20 }] }, sourceTimestamps: { bookmaker: 9_900, polymarket: 9_900 }, receivedTimestamps: { bookmaker: 10_000, polymarket: 10_000 } };
+  const signalA = journal.captureSignalReference(snapA, 10_000);
+  const signalB = journal.captureSignalReference(snapB, 10_000);
+  assert.notEqual(signalA.polymarketBookEventId, signalB.polymarketBookEventId);
+  // A new candidate with the earlier receipt time should resolve EXACT to A, not AMBIGUOUS, not B.
+  const refA = journal.captureSignalReference({ ...snapA, bookmakerQuoteEventId: null }, 10_000);
+  assert.equal(refA.polymarketBookLinkage, 'EXACT');
+  assert.ok(refA.polymarketBookEventId);
+  assert.equal(refA.polymarketBookEventId, signalA.polymarketBookEventId);
+  // No observed receipt time cannot choose between the two otherwise-identical
+  // book versions, so the conservative fallback remains ambiguous.
+  const refAmbiguous = journal.captureSignalReference({ ...snapA, receivedTimestamps: { bookmaker: 10_000, polymarket: null } }, 10_000);
+  assert.equal(refAmbiguous.polymarketBookLinkage, 'AMBIGUOUS');
+  assert.equal(refAmbiguous.polymarketBookEventId, null);
+  await journal.close();
+});
+
+test('explicit polymarket book ids link exactly and fail closed on unknown or wrong token', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'evidence-live-'));
+  const journal = new LiveEvidenceJournal({ enabled: true, sessionId: 'pm-explicit', directory, now: () => 10_000 });
+  const item = candidate({ providerEventId: 'EVT-PX', bookmakerOutcomeKey: 'w2', sourceTimestamps: { bookmaker: 9_900, polymarket: 9_900 }, receivedTimestamps: { bookmaker: 10_000, polymarket: 10_000 } });
+  const recorded = journal.captureSignalReference(item, 10_000);
+  const exact = journal.captureSignalReference({ ...item, polymarketBookEventId: recorded.polymarketBookEventId }, 10_000);
+  assert.equal(exact.polymarketBookLinkage, 'EXACT');
+  assert.equal(exact.polymarketBookEventId, recorded.polymarketBookEventId);
+  const missing = journal.captureSignalReference({ ...item, polymarketBookEventId: 'not-a-real-pm-event' }, 10_000);
+  assert.equal(missing.polymarketBookLinkage, 'MISSING');
+  const mismatch = journal.captureSignalReference({ ...item, polymarketBookEventId: recorded.polymarketBookEventId, polymarket: { ...item.polymarket, tokenId: 'different-token' } }, 10_000);
+  assert.equal(mismatch.polymarketBookLinkage, 'IDENTITY_MISMATCH');
+  await journal.close();
 });
 
 test('v2 coverage and latency are derived only from journal rows', () => {

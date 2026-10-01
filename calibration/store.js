@@ -3,13 +3,13 @@ import { dirname } from 'node:path';
 import { createHash } from 'node:crypto';
 
 const MAX_AGE_MS = 15_000;
-const finite = (v) => Number.isFinite(Number(v)) ? Number(v) : null;
+const finite = (v) => (v === null || v === undefined || v === '' || !Number.isFinite(Number(v))) ? null : Number(v);
 const rawRoi = (bookOdds, polyPrice) => {
   const a = finite(bookOdds); const p = finite(polyPrice);
   if (!(a > 1) || !(p > 0 && p < 1)) return null;
   return (1 / (1 / a + p) - 1) * 100;
 };
-const safe = (v) => v == null ? null : String(v).slice(0, 300);
+const safe = (v) => v == null || v === '' ? null : String(v).slice(0, 300);
 
 export class CalibrationStore {
   constructor({ file = 'data/calibration/signals.json', now = () => Date.now() } = {}) {
@@ -31,12 +31,16 @@ export class CalibrationStore {
       homeTeam: safe(item.homeTeam), awayTeam: safe(item.awayTeam), marketType: safe(item.marketType),
       bookmakerSelection: safe(item.bookmaker?.outcome), bookmakerOdds: finite(item.bookmaker?.odds),
       bookmakerUrl: safe(item.bookmaker?.url),
-      bookmakerProviderTimestamp: finite(item.sourceTimestamps?.bookmaker ?? item.observedTimestamps?.bookmaker),
-      bookmakerReceivedAt: finite(item.receivedTimestamps?.bookmaker),
+      bookmakerQuoteLinkage: safe(item.bookmakerQuoteLinkage) ?? (item.bookmakerQuoteEventId ? 'EXACT' : 'MISSING'),
+      polymarketBookEventId: safe(item.polymarketBookEventId), polymarketBookLinkage: safe(item.polymarketBookLinkage) ?? (item.polymarketBookEventId ? 'EXACT' : 'MISSING'),
+      bookmakerProviderTimestamp: finite(item.bookmakerProviderTimestamp ?? item.sourceTimestamps?.bookmaker),
+      bookmakerReceivedAt: finite(item.bookmakerReceivedAt ?? item.receivedTimestamps?.bookmaker),
       polymarketSelection: safe(item.polymarket?.outcome), polymarketTokenId: safe(item.polymarket?.tokenId ?? item.polymarketTokenId),
-      polymarketPrice: finite(item.bestAsk ?? item.vwap), polymarketBookTimestamp: finite(item.sourceTimestamps?.polymarket ?? item.observedTimestamps?.polymarket),
+      polymarketPrice: finite(item.bestAsk ?? item.vwap), polymarketBookTimestamp: finite(item.polymarketBookTimestamp ?? item.sourceTimestamps?.polymarket),
+      polymarketReceivedAt: finite(item.polymarketReceivedAt ?? item.receivedTimestamps?.polymarket),
+      orientationEvidence: safe(item.orientationEvidence ?? item.bookmaker?.orientationEvidence) ?? 'NONE',
       polymarketLiquidityUsdc: finite(item.availableLiquidityUsdc), rawRoiPct: finite(item.rawArbRoiPct),
-      blockReason: safe(item.blockReason ?? item.reason), status: safe(item.status), orientationVerified: item.orientationVerified === true,
+      blockReason: safe(item.blockReason ?? item.reason), status: safe(item.status), orientationVerified: item.orientationVerified === true || item.bookmaker?.orientationVerified === true,
       currentLifetimeMs: finite(item.currentLifetimeMs), verifications: []
     };
     this.state.signals[signalId] = snapshot; this.persist(); return snapshot;

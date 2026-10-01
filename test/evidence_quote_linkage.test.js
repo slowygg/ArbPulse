@@ -44,3 +44,14 @@ test('V2 validator rejects a manual result bound to a different quote or signal'
   assert.ok(reasons.includes('bookmaker quote eventId mismatch'));
   assert.ok(reasons.includes('signalId mismatch with Telegram attempt'));
 });
+
+test('V2 validator preserves an exact Polymarket book reference and rejects a token collision', () => {
+  const events = [
+    event('pm-1', 1, 'POLYMARKET_BOOK_VERSION', 1_000, { tokenId: 'TOKEN-A', bestAsk: 0.4, sourceTimestamp: 900, observedAt: 1_000 }),
+    event('attempt-1', 2, 'TELEGRAM_ALERT_ATTEMPT', 1_100, { signalId: 'SIG1', polymarketBookEventId: 'pm-1', polymarketTokenId: 'TOKEN-A' }),
+    event('bad-attempt', 3, 'TELEGRAM_ALERT_ATTEMPT', 1_200, { signalId: 'SIG2', polymarketBookEventId: 'pm-1', polymarketTokenId: 'TOKEN-B' })
+  ];
+  const reasons = validateReferentialIntegrity(events).find((item) => item.eventId === 'bad-attempt')?.reasons ?? [];
+  assert.ok(reasons.includes('polymarket book tokenId mismatch'));
+  assert.equal(validateReferentialIntegrity(events).some((item) => item.eventId === 'attempt-1'), false);
+});

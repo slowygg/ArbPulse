@@ -91,7 +91,9 @@ const signalEvidenceFields = (signal) => ({
   bookmaker: signal?.bookmaker ?? null, outcomeKey: signal?.outcomeKey ?? null, signalBookmakerOdds: signal?.bookmakerOdds ?? null,
   bookmakerQuoteEventId: signal?.bookmakerQuoteEventId ?? null, telegramAlertAttemptEventId: signal?.telegramAlertAttemptEventId ?? null,
   telegramAlertSentEventId: signal?.telegramAlertSentEventId ?? null, phase: signal?.phase ?? 'UNKNOWN', discipline: signal?.discipline ?? null,
-  providerSourceTimestamp: signal?.bookmakerProviderTimestamp ?? null, localObservedTimestamp: signal?.bookmakerReceivedAt ?? null
+  providerSourceTimestamp: signal?.bookmakerProviderTimestamp ?? null, localObservedTimestamp: signal?.bookmakerReceivedAt ?? null,
+  polymarketBookEventId: signal?.polymarketBookEventId ?? null, polymarketTokenId: signal?.polymarketTokenId ?? null,
+  polymarketBookTimestamp: signal?.polymarketBookTimestamp ?? null, polymarketReceivedAt: signal?.polymarketReceivedAt ?? null
 });
 const notifier = new TelegramNotifier({
   token: settings.telegramBotToken,
