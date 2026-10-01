@@ -198,6 +198,60 @@ test('API-Sport never guesses a winner outcome from array position', () => {
   );
 });
 
+test('API-Sport preserves Marathon object-keyed W1/W2 quotes when the stake array is reversed', () => {
+  const marathon = structuredClone(match);
+  marathon.oddsBk = {
+    marathon: {
+      updatedAt: 1_500,
+      isBettingActive: true,
+      markets: {
+        result: {
+          name: { en: 'Result (2 way)' }, hasArgument: false, stakeKeys: ['w1', 'w2'],
+          stakes: {
+            w2: { name: { en: 'Win2' }, factor: 6.6 },
+            w1: { name: { en: 'Win1' }, factor: 1.078 }
+          }
+        }
+      }
+    }
+  };
+  const quotes = mapApiSportWinnerQuotes(marathon, { bookmakers: ['marathon'], observedAt: 2_000 });
+  assert.deepEqual(quotes.map((quote) => [quote.providerOutcomeKey, quote.outcomeId, quote.odds]), [
+    ['w2', 'w2', 6.6], ['w1', 'w1', 1.078]
+  ]);
+  // The raw provider key is known; the participant represented by that key is not.
+  assert.ok(quotes.every((quote) => quote.outcome === null));
+  assert.ok(quotes.every((quote) => quote.orientationVerified === false && quote.orientationEvidence === OrientationEvidence.NONE));
+  assert.ok(quotes.every((quote) => quote.requiresIndependentOrientation === true));
+});
+
+test('API-Sport rejects an explicit source key that contradicts its own label', () => {
+  const contradictory = structuredClone(match);
+  contradictory.oddsBk = {
+    marathon: {
+      isBettingActive: true,
+      markets: {
+        result: {
+          name: { en: 'Result (2 way)' }, hasArgument: false, stakeKeys: ['w1', 'w2'],
+          stakes: {
+            w1: { name: { en: 'Win2' }, factor: 2.1 },
+            w2: { name: { en: 'Win1' }, factor: 1.8 }
+          }
+        }
+      }
+    }
+  };
+  assert.deepEqual(mapApiSportWinnerQuotes(contradictory, { bookmakers: ['marathon'] }), []);
+});
+
+test('API-Sport retains the conservative positional fallback when no explicit source key exists', () => {
+  const fallback = structuredClone(match);
+  const quotes = mapApiSportWinnerQuotes(fallback, { bookmakers: ['melbet'] });
+  assert.deepEqual(quotes.map((quote) => quote.providerOutcomeKey), ['w1', 'w2']);
+  assert.deepEqual(quotes.map((quote) => quote.outcome), ['BESTIA Academy', 'Rush']);
+  assert.ok(quotes.every((quote) => quote.orientationVerified === false));
+});
+
 test('API-Sport never falls back from map/period markets to Match Winner', () => {
   const variants = [
     { name: { en: 'Map 1 Winner' }, oddsStage: 'map1' },

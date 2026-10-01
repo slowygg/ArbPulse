@@ -26,6 +26,9 @@ export const OrientationEvidence = Object.freeze({
 });
 
 const asArray = (value) => Array.isArray(value) ? value : Object.values(value ?? {});
+const keyedEntries = (value) => Array.isArray(value)
+  ? value.map((item, index) => ({ item, sourceKey: item?.sourceKey ?? null, index }))
+  : Object.entries(value ?? {}).map(([sourceKey, item], index) => ({ item, sourceKey, index }));
 const numeric = (value) => {
   const parsed = Number(value);
   return Number.isFinite(parsed) ? parsed : null;
@@ -174,6 +177,32 @@ function winnerIndex(stake, market, index) {
     return [];
   }));
   return meanings.size === 1 ? [...meanings][0] : -1;
+}
+
+function providerOutcomeKey(value) {
+  const token = compactToken(value);
+  if (['w1', 'win1', 'п1'].includes(token)) return 'w1';
+  if (['w2', 'win2', 'п2'].includes(token)) return 'w2';
+  return null;
+}
+
+/**
+ * Resolve the provider's opaque W1/W2 outcome identifier separately from any
+ * claim about home/away orientation. Object keys are part of the provider
+ * payload, while market.stakeKeys[index] is only positional fallback data.
+ */
+function resolveProviderOutcomeKey(stake, market, index, sourceKey) {
+  const explicitSourceKey = providerOutcomeKey(sourceKey ?? stake?.sourceKey);
+  const directKeys = [stake?.key, stake?.stakeKey, stake?.code, localized(stake?.name)]
+    .map(providerOutcomeKey).filter(Boolean);
+  if (explicitSourceKey) {
+    // A real object key wins over array ordering, but it may not contradict
+    // another identity declared by the same stake.
+    return directKeys.every((key) => key === explicitSourceKey) ? explicitSourceKey : null;
+  }
+  const positionalKey = providerOutcomeKey(asArray(market?.stakeKeys)[index]);
+  const candidates = [...directKeys, positionalKey].filter(Boolean);
+  return new Set(candidates).size === 1 ? candidates[0] ?? null : null;
 }
 
 function explicitParticipantIds(stake) {
@@ -339,26 +368,34 @@ export function mapApiSportWinnerQuotes(match, {
     const market = asArray(board.markets).find(wholeMatchMarket);
     if (!market) continue;
     const teams = [event.homeTeam, event.awayTeam];
-    asArray(market.stakes).forEach((stake, index) => {
+    keyedEntries(market.stakes).forEach(({ item: stake, sourceKey, index }) => {
+      const outcomeKey = resolveProviderOutcomeKey(stake, market, index, sourceKey);
+      // Missing or self-contradictory provider outcome identity is not safe
+      // enough to normalize, regardless of how the stake array is ordered.
+      if (!outcomeKey) return;
       const orientation = resolveApiSportOrientation(match, stake, market, index);
       const teamIndex = orientation.teamIndex;
       const line = asArray(stake?.lines).find((candidate) => candidate?.argument === undefined || candidate?.argument === null || candidate?.argument === '')
         ?? (asArray(stake?.lines).length === 1 ? asArray(stake?.lines)[0] : null);
       const odds = numeric(stake?.factor) ?? numeric(line?.factor);
-      if (teamIndex < 0 || !teams[teamIndex] || odds === null || odds <= 1) return;
+      if (odds === null || odds <= 1) return;
+      // W1/W2 is an opaque provider outcome identity, not proof of the team.
+      // Retain a quote even when orientation is unknown, but never fabricate a
+      // participant name. It cannot match a Polymarket outcome or become a
+      // candidate until independent orientation evidence exists.
+      const outcome = teamIndex >= 0 && teams[teamIndex] ? teams[teamIndex] : null;
       const bookmakerUpdatedAt = optionalSourceTime(board.updatedAt ?? board.changedAt, observedAt);
       const lineUpdatedAt = optionalSourceTime(line?.dateUpdateMs ?? line?.changedAt ?? stake?.dateUpdateMs ?? stake?.changedAt, observedAt);
       // Receipt time is not source freshness. Missing provider timestamps stay
       // unknown so the detector can fail closed instead of rejuvenating a line.
       const sourceTimestamp = lineUpdatedAt ?? bookmakerUpdatedAt ?? null;
-      const outcomeKey = teamIndex === 0 ? 'w1' : 'w2';
       quotes.push({
         ...event,
         id: `${event.id}:match-winner:${bookmakerSlug}:${outcomeKey}`,
         market: 'match winner',
         marketId: market.id ?? market.marketId ?? market.key ?? null,
         oddsStage: market.oddsStage ?? market.stage ?? market.period ?? null,
-        outcome: teams[teamIndex],
+        outcome,
         outcomeId: outcomeKey,
         odds,
         maxStakeRub,
