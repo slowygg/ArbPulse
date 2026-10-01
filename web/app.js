@@ -151,7 +151,8 @@ function cardTemplate(item) {
   const profit = guaranteedProfit(item);
   const capital = Number(item.totalCapitalRequired ?? item.deployedRub);
   const bookmakerStake = Number(item.bookmakerStakeRub);
-  const polymarketStake = Number(item.polymarketCostUsdc);
+  const polymarketStake = Number(item.polymarketCostUsd ?? item.polymarketCostUsdc);
+  const polymarketShares = Number(item.polymarketShares);
   const bestAsk = Number(item.bestAsk);
   const confirmed = stateName === 'CONFIRMED';
   const extreme = item.extremeArb === true || (confirmed ? roi : raw) >= 20;
@@ -161,12 +162,34 @@ function cardTemplate(item) {
     <div class="card-head"><div class="card-badges"><span class="discipline-badge">${escapeHtml(disciplineLabel(discipline))}</span><span class="phase-badge ${phase}">${escapeHtml(phase.toUpperCase())}</span><span class="state-badge ${stateName.toLowerCase()}">${escapeHtml(stateName)}</span>${extreme ? '<span class="extreme-badge">EXTREME</span>' : ''}</div><span class="card-source">${escapeHtml(item.bookmaker?.sourceName ?? 'source')}</span></div>
     <div class="match-title"><h3>${escapeHtml(item.homeTeam)} <span>vs</span> ${escapeHtml(item.awayTeam)}</h3><span>${formatStart(item.startsAt)}</span></div><p class="tournament">${escapeHtml(item.league ?? 'Tournament')} · ${escapeHtml(item.marketType ?? 'winner')}</p>
     <div class="legs"><div class="leg"><div><small>${escapeHtml(item.bookmaker?.name ?? 'Bookmaker')}</small><b>${escapeHtml(item.bookmaker?.outcome ?? '—')}</b><em>Stake ${moneyOrDash(bookmakerStake)}</em></div><div class="leg-price"><strong>${numberOrDash(item.bookmaker?.odds)}</strong><span>decimal odds</span></div></div>
-    <div class="leg"><div><small>Polymarket</small><b>${escapeHtml(item.polymarket?.outcome ?? '—')}</b><em>Stake ${Number.isFinite(polymarketStake) ? `${decimal.format(polymarketStake)} USDC` : '—'}</em></div><div class="leg-price"><strong>${Number.isFinite(bestAsk) ? decimal.format(bestAsk) : '—'}</strong><span>${bestAsk > 0 ? `≈ ${decimal.format(1 / bestAsk)} odds` : 'market price'}</span></div></div></div>
+    <div class="leg"><div><small>Polymarket</small><b>${escapeHtml(item.polymarket?.outcome ?? '—')}</b><em>${Number.isFinite(polymarketStake) ? `${decimal.format(polymarketStake)} USD · ${Number.isFinite(polymarketShares) ? decimal.format(polymarketShares) : '—'} shares` : '—'}</em></div><div class="leg-price"><strong>${Number.isFinite(bestAsk) ? decimal.format(bestAsk) : '—'}</strong><span>${bestAsk > 0 ? `≈ ${decimal.format(1 / bestAsk)} odds` : 'market price'}</span></div></div></div>
     <div class="roi-grid"><div class="roi-metric primary"><small>Guaranteed ROI</small><strong>${confirmed ? pct(roi) : 'UNVERIFIED'}</strong></div><div class="roi-metric"><small>Guaranteed profit</small><strong class="${confirmed && profit >= 0 ? 'pnl' : ''}">${confirmed && Number.isFinite(profit) ? signedRub(profit) : 'N/A'}</strong></div><div class="roi-metric neutral"><small>Raw arb ROI</small><strong>${pct(raw)}</strong><small>${confirmed ? `Capital ${Number.isFinite(capital) ? rub.format(capital) : '—'}` : 'ACTIONABLE: NO'}</small></div></div>
+    ${sizingPreviewTemplate(item)}
     <div class="card-meta"><div><small>Quote age</small><b>${formatAge(item.quoteAgeMs)}</b></div><div><small>Liquidity</small><b>${liquidityLabel(item)}</b></div><div><small>Verification</small><b class="verification ${verified ? 'verified' : 'required'}">${verified ? 'VERIFIED' : 'REQUIRED'}</b></div><div><small>Last seen</small><b>${formatClock(item.lastSeen)}</b></div></div>
     ${item.reason && !confirmed ? `<div class="card-reason">${escapeHtml(item.reason)}</div>` : ''}
     <div class="card-actions"><button class="action-button" data-action="copy" data-id="${escapeHtml(item.id)}">COPY</button><button class="action-button" data-action="bookmaker" data-id="${escapeHtml(item.id)}" ${item.bookmaker?.url ? '' : 'disabled'}>BOOKMAKER</button><button class="action-button" data-action="polymarket" data-id="${escapeHtml(item.id)}" ${polymarketUrl ? '' : 'disabled'}>POLYMARKET</button><button class="primary-button" data-action="inspect" data-id="${escapeHtml(item.id)}" ${confirmed ? '' : 'disabled'}>INSPECT</button></div>
   </article>`;
+}
+
+function sizingPreviewTemplate(item) {
+  const available = item.sizingPreviewAvailable === true
+    || [item.workingCapitalRub, item.bookmakerStakeRub, item.polymarketShares, item.polymarketCostUsd ?? item.polymarketCostUsdc, item.polymarketCostRub, item.totalCapitalRub ?? item.totalCapitalRequired, item.guaranteedProfitRub ?? item.executableGuaranteedProfit, item.previewRoiPct ?? item.executableGuaranteedRoiPct].every((value) => Number.isFinite(Number(value)));
+  if (!available) {
+    const reason = item.sizingPreviewUnavailableReason ?? item.reason ?? 'Required FX, liquidity, or quote data is unavailable.';
+    return `<div class="card-reason sizing-preview"><b>SIZING PREVIEW UNAVAILABLE</b><br>${escapeHtml(reason)}</div>`;
+  }
+  const bank = Number(item.workingCapitalRub);
+  const bookmakerStake = Number(item.bookmakerStakeRub);
+  const pmPrice = Number(item.polymarketPrice ?? item.bestAsk);
+  const shares = Number(item.polymarketShares);
+  const costUsd = Number(item.polymarketCostUsd ?? item.polymarketCostUsdc);
+  const costRub = Number(item.polymarketCostRub);
+  const total = Number(item.totalCapitalRub ?? item.totalCapitalRequired);
+  const bookmakerProfit = Number(item.profitIfBookmakerWinsRub ?? item.profitByOutcome?.bookmaker);
+  const polymarketProfit = Number(item.profitIfPolymarketWinsRub ?? item.profitByOutcome?.polymarket);
+  const guaranteed = Number(item.guaranteedProfitRub ?? item.executableGuaranteedProfit);
+  const previewRoi = Number(item.previewRoiPct ?? item.executableGuaranteedRoiPct);
+  return `<div class="sizing-preview card-reason"><b>PAPER SIZING PREVIEW · NOT EXECUTABLE PROOF</b><div class="sizing-grid"><span>Bank <strong>${moneyOrDash(bank)}</strong></span><span>Bookmaker <strong>${moneyOrDash(bookmakerStake)} @ ${numberOrDash(item.bookmaker?.odds)}</strong></span><span>Polymarket <strong>${Number.isFinite(costUsd) ? `${decimal.format(costUsd)} USD / ${numberOrDash(shares)} shares` : '—'}</strong></span><span>PM price <strong>${numberOrDash(pmPrice)}</strong></span><span>Total capital <strong>${moneyOrDash(total)}${Number.isFinite(costRub) ? ` (${moneyOrDash(costRub)} PM)` : ''}</strong></span><span>Profit by outcome <strong>${Number.isFinite(bookmakerProfit) ? signedRub(bookmakerProfit) : '—'} / ${Number.isFinite(polymarketProfit) ? signedRub(polymarketProfit) : '—'}</strong></span><span>Guaranteed preview profit <strong>${Number.isFinite(guaranteed) ? signedRub(guaranteed) : '—'}</strong></span><span>Preview ROI <strong>${Number.isFinite(previewRoi) ? pct(previewRoi) : '—'}</strong></span></div></div>`;
 }
 
 function emptyStateTemplate() {
@@ -200,12 +223,10 @@ function providerModels() {
 
   // Expand API-Sport bookmakers into individual provider cards if they have availability info
   if (bookmaker.availability && bookmaker.bookmakers) {
-    const availability = bookmaker.availability;
-    const bookmakers = Array.isArray(bookmaker.bookmakers) ? bookmaker.bookmakers : [];
-    const baseSource = { ...bookmaker };
     // Remove fields that are per-bookmaker
-    const { availability, bookmakers, ...baseSource } = bookmaker;
-    for (const bmName of bookmakers) {
+    const { availability, bookmakers: bookmakerNames, ...baseSource } = bookmaker;
+    const names = Array.isArray(bookmakerNames) ? bookmakerNames : [];
+    for (const bmName of names) {
       const bmSource = {
         ...baseSource,
         bookmaker: bmName,
