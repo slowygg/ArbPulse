@@ -37,3 +37,8 @@ test('bookmaker health is an explicit allow-list', () => {
   const result = serializeBookmakerHealth({ status: 'ONLINE', connected: true, arbitraryInternalState: 'hidden', pending: 99 });
   assert.deepEqual(result, { status: 'ONLINE', connected: true });
 });
+
+test('bookmaker health exposes bounded raw-market diagnostic summary', () => {
+  const result = serializeBookmakerHealth({ rawMarketDiagnostics: { enabled: true, captured: ['betboom'], failed: 0, directory: 'local-only' } });
+  assert.deepEqual(result.rawMarketDiagnostics, { enabled: true, captured: ['betboom'], failed: 0, directory: 'local-only' });
+});

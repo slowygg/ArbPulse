@@ -11,11 +11,12 @@ import { filterOpportunityFeed } from '../utils/opportunity-feed.js';
 
 loadDotEnv();
 
-const [{ settings, publicSettings }, { openDatabase }, { Repository }, { ApiSportBookmakerConnector }, { PolymarketPublicMarketDataConnector, MockPolymarketMarketDataConnector }, { OpportunityDetector }, { ExecutionEngine }, { PolymarketTrader }, { TelegramNotifier }, { CalibrationStore }, { BookmakerObserver }, { LiveEvidenceJournal }] = await Promise.all([
+const [{ settings, publicSettings }, { openDatabase }, { Repository }, { ApiSportBookmakerConnector }, { ApiSportRawMarketCapture }, { PolymarketPublicMarketDataConnector, MockPolymarketMarketDataConnector }, { OpportunityDetector }, { ExecutionEngine }, { PolymarketTrader }, { TelegramNotifier }, { CalibrationStore }, { BookmakerObserver }, { LiveEvidenceJournal }] = await Promise.all([
   import('../config/settings.js'),
   import('../storage/database.js'),
   import('../storage/repositories.js'),
   import('../connectors/bookmakers/api_sport.js'),
+  import('../diagnostics/api_sport_raw_markets.js'),
   import('../connectors/polymarket/market_data.js'),
   import('../opportunities/detector.js'),
   import('../execution/engine.js'),
@@ -67,6 +68,12 @@ const apiSportConnector = new ApiSportBookmakerConnector({
   maxStakeRub: settings.apiSportMaxStakeRub,
   freshnessMs: settings.maxQuoteAgeMs,
   webSocketFactory: (url) => new WebSocket(url),
+  rawMarketDiagnostics: new ApiSportRawMarketCapture({
+    enabled: settings.paperMode === true && settings.liveTradingEnabled !== true && settings.autoExecution !== true,
+    paperMode: settings.paperMode,
+    liveTradingEnabled: settings.liveTradingEnabled,
+    autoExecution: settings.autoExecution
+  }),
   onOddsDelta: (timing) => {
     // Observe the already-applied delta without altering its freshness or scan.
     evidenceJournal.observeQuoteVersions(timing.winnerQuotes, timing);

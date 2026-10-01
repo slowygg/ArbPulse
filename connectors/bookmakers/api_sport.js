@@ -401,7 +401,8 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
     freshnessMs = 15_000,
     webSocketFactory = null,
     webSocketUrl = 'wss://ws.api.api-sport.ru/',
-    onOddsDelta = null
+    onOddsDelta = null,
+    rawMarketDiagnostics = null
   } = {}) {
     super(bookmakers.map((slug) => BOOKMAKER_NAMES.get(slug) ?? slug).join(' + '));
     this.apiKey = apiKey;
@@ -415,6 +416,7 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
     this.webSocketFactory = webSocketFactory;
     this.webSocketUrl = webSocketUrl;
     this.onOddsDelta = typeof onOddsDelta === 'function' ? onOddsDelta : null;
+    this.rawMarketDiagnostics = rawMarketDiagnostics?.captureMatch ? rawMarketDiagnostics : null;
     this.batches = new Map();
     this.streamMatches = new Map();
     this.streamTargets = new Map();
@@ -480,6 +482,9 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
         const payload = await this.requestGate.run(() => this.fetchJson(this.buildUrl(date), this.apiKey));
         const fetchedAt = Date.now();
         const matches = asArray(payload?.matches ?? payload?.data ?? payload).filter((match) => mapApiSportEvent(match)).map((match) => ({ ...match, receivedTimestamp: fetchedAt }));
+        for (const match of matches) {
+          try { await this.rawMarketDiagnostics?.captureMatch(match, { event: mapApiSportEvent(match), capturedAt: fetchedAt }); } catch { /* Diagnostics must never affect ingestion. */ }
+        }
         this.batches.set(date, { fetchedAt, matches });
         this.lastSuccessAt = fetchedAt;
         this.lastRestSnapshotAt = fetchedAt;
@@ -599,6 +604,10 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
           const outOfOrder = message.type === 'match_delta' && incomingTimestamp !== null
             && Number.isFinite(previous?.streamTimestamp) && incomingTimestamp < previous.streamTimestamp;
           const applied = applyApiSportStreamMessage(this.streamMatches, message, receivedAt);
+          if (applied) {
+            const updated = this.streamMatches.get(matchId);
+            try { Promise.resolve(this.rawMarketDiagnostics?.captureMatch(updated, { event: mapApiSportEvent(updated), capturedAt: receivedAt })).catch(() => {}); } catch { /* Diagnostics are failure-isolated. */ }
+          }
           if (outOfOrder && !applied) this.freshnessDiagnostics.outOfOrderDeltas += 1;
           if (applied) this.lastWsUpdateAt = this.lastStreamMessageAt;
           if (applied && message.type === 'match_delta' && hasOddsDelta(message)) {
@@ -846,7 +855,8 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
         ...this.freshnessDiagnostics,
         sourceAgeDistribution: { ...this.freshnessDiagnostics.sourceAgeDistribution }
       },
-      recentWinnerQuoteObservations: this.recentWinnerQuoteObservations.map((observation) => ({ ...observation }))
+      recentWinnerQuoteObservations: this.recentWinnerQuoteObservations.map((observation) => ({ ...observation })),
+      rawMarketDiagnostics: this.rawMarketDiagnostics?.status() ?? { enabled: false, captured: [], pending: [], failed: 0, lastError: null }
     };
   }
 }
