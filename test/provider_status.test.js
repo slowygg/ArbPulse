@@ -86,6 +86,16 @@ test('provider UI separates transport state from data freshness', () => {
   assert.match(model.detail, /EMPTY/);
 });
 
+test('bookmaker cards use bookmaker names while aggregate keeps API-Sport identity', () => {
+  const aggregate = bookmakerProviderModel({ source: 'api-sport-websocket', status: 'ONLINE', connected: true, realtime: true, fixtureCount: 4, quoteCount: 8 });
+  const pari = bookmakerProviderModel({ source: 'api-sport-websocket', bookmaker: 'PARI', status: 'ONLINE', connected: true, realtime: true, fixtureCount: 2, actionableQuoteCount: 3, freshQuoteCount: 2 });
+  assert.equal(aggregate.name, 'API-Sport');
+  assert.match(aggregate.detail, /aggregate provider/);
+  assert.equal(pari.name, 'PARI');
+  assert.match(pari.detail, /3 quotes/);
+  assert.match(pari.detail, /2 fresh/);
+});
+
 test('activity transitions ignore stable duplicate states', () => {
   assert.equal(meaningfulProviderTransition(undefined, 'PAUSED'), null);
   assert.equal(meaningfulProviderTransition('PAUSED', 'PAUSED'), null);

@@ -39,6 +39,7 @@ async function load() {
     ]);
     acceptSnapshot(state, { ...opportunities, diagnostics, quality, events });
     state.settings = settings;
+    syncRawEdgeSetting(settings.minOpportunityEdge);
     state.executions = history;
     state.health = health;
     state.funnel = funnel;
@@ -125,6 +126,20 @@ function renderStats() {
   $('#top-confirmed-count').textContent = confirmed.length;
   $('#paper-pnl').textContent = signedRub(state.stats?.paperPnlRub ?? 0);
   $('#mode-label').textContent = state.settings?.paperMode === false ? 'READ ONLY' : 'PAPER MODE';
+}
+
+function syncRawEdgeSetting(value) {
+  const edge = Number(value);
+  if (!Number.isFinite(edge) || edge < 0) return;
+  state.filters.minRoi = edge * 100;
+  storeFilters();
+  const input = $('#filter-min-roi');
+  if (input && document.activeElement !== input) input.value = state.filters.minRoi;
+}
+
+function rawEdgeLabel() {
+  const edge = Number(state.settings?.minOpportunityEdge ?? DEFAULT_MIN_OPPORTUNITY_EDGE) * 100;
+  return Number.isFinite(edge) ? `${edge.toFixed(1).replace(/\.0$/, '')}%` : 'configured raw-edge';
 }
 
 function renderCards() {
@@ -279,7 +294,7 @@ function emptyStateTemplate() {
   const bookmaker = state.health?.services?.bookmaker ?? {};
   const polymarket = state.health?.services?.polymarket ?? {};
   const rejected = Object.values(state.funnel?.current?.rejectionReasons ?? {}).reduce((sum, value) => sum + Number(value || 0), 0);
-  return `<div class="empty-cards"><h3>No confirmed opportunities right now</h3><p>Scanner is watching supported CS2 and Dota 2 winner markets. A card appears only after mapping, orientation, freshness, liquidity and executable economics pass backend checks.</p><div class="empty-status"><span>API-Sport ${serviceConnected(bookmaker, 'api-sport') ? 'online' : 'waiting'}</span><span>Polymarket ${polymarket.connected ? 'online' : 'waiting'}</span><span>Last update ${state.lastDataAt ? formatClock(state.lastDataAt) : '—'}</span><span>${rejected} rejected checks</span></div></div>`;
+  return `<div class="empty-cards"><h3>No confirmed opportunities right now</h3><p>No opportunities above the ${rawEdgeLabel()} raw-edge feed threshold. Scanner still records lower-edge observations in evidence/history.</p><div class="empty-status"><span>API-Sport ${serviceConnected(bookmaker, 'api-sport') ? 'online' : 'waiting'}</span><span>Polymarket ${polymarket.connected ? 'online' : 'waiting'}</span><span>Last update ${state.lastDataAt ? formatClock(state.lastDataAt) : '—'}</span><span>${rejected} rejected checks</span></div></div>`;
 }
 
 function renderProviders() {
@@ -310,30 +325,24 @@ function providerModels() {
     const { availability, bookmakers: bookmakerNames, ...baseSource } = bookmaker;
     const names = Array.isArray(bookmakerNames) ? bookmakerNames : [];
     for (const bmName of names) {
+      const coverage = bookmaker.bookmakerCoverage?.[bmName] ?? {};
       const bmSource = {
         ...baseSource,
         bookmaker: bmName,
-        source: 'api-sport-rest', // or 'api-sport-websocket' if realtime
-        connected: true,
+        source: bookmaker.source,
         availability: availability[bmName] ?? 0,
-        quotesFetched: availability[bmName] ?? 0,
-        actionableQuoteCount: availability[bmName] ?? 0,
+        fixtureCount: coverage.configuredEvents ?? availability[bmName] ?? 0,
+        quotesFetched: coverage.quotes ?? 0,
+        actionableQuoteCount: coverage.quotes ?? 0,
+        freshQuoteCount: coverage.freshQuotes ?? 0,
         referenceQuoteCount: 0,
         mappingOnlyQuoteCount: 0,
       };
       // Add bookmaker-specific fields if available
       if (bookmaker.bookmakerCoverage && bookmaker.bookmakerCoverage[bmName]) {
-        bmSource.fixtureCount = bookmaker.bookmakerCoverage[bmName]?.fixtureCount ?? 0;
         bmSource.oddsAvailableCount = bookmaker.bookmakerCoverage[bmName]?.oddsAvailableCount ?? 0;
         bmSource.bookmakerCoverage = bookmaker.bookmakerCoverage[bmName];
       }
-      // Use the same realtime status as the main connector
-      bmSource.realtime = true;
-      bmSource.connected = true;
-      bmSource.streamConnected = true;
-      bmSource.streamReady = true;
-      bmSource.streamSubscribed = true;
-      bmSource.streamNeedsResync = false;
       models.push(bookmakerProviderModel(bmSource));
     }
   }
@@ -553,7 +562,7 @@ async function saveSettings(event) {
   payload.alertsEnabled = form.elements.namedItem('alertsEnabled').checked;
   payload.alertVerifiedEnabled = form.elements.namedItem('alertVerifiedEnabled').checked;
   payload.alertTestCandidatesEnabled = form.elements.namedItem('alertTestCandidatesEnabled').checked;
-  try { state.settings = await api('/api/settings', { method: 'PUT', body: JSON.stringify(payload) }); render(); $('#settings-panel').classList.remove('open'); showToast('Settings saved.'); }
+  try { state.settings = await api('/api/settings', { method: 'PUT', body: JSON.stringify(payload) }); syncRawEdgeSetting(state.settings.minOpportunityEdge); render(); $('#settings-panel').classList.remove('open'); showToast('Settings saved.'); }
   catch (error) { showToast(error.message, true); }
 }
 
@@ -617,14 +626,22 @@ function renderRoute() {
 }
 
 function bindFilterControls() {
-  const bindings = { '#filter-discipline': 'discipline', '#filter-phase': 'phase', '#filter-bookmaker': 'bookmaker', '#filter-min-roi': 'minRoi', '#filter-max-age': 'maxAge', '#filter-state': 'state', '#filter-extreme': 'extreme', '#sort-by': 'sort' };
+  const bindings = { '#filter-discipline': 'discipline', '#filter-phase': 'phase', '#filter-bookmaker': 'bookmaker', '#filter-max-age': 'maxAge', '#filter-state': 'state', '#filter-extreme': 'extreme', '#sort-by': 'sort' };
   for (const [selector, key] of Object.entries(bindings)) $(selector).addEventListener('change', (event) => { state.filters[key] = event.target.type === 'checkbox' ? event.target.checked : event.target.type === 'number' ? Number(event.target.value) : event.target.value; storeFilters(); renderCards(); });
+  $('#filter-min-roi').addEventListener('change', () => updateRawEdgeFromControl());
   $('#reset-filters').addEventListener('click', () => { state.filters = { ...defaultFilters }; storeFilters(); applyFiltersToControls(); renderCards(); });
 }
 
 function applyFiltersToControls() {
   const values = { '#filter-discipline': state.filters.discipline, '#filter-phase': state.filters.phase, '#filter-bookmaker': state.filters.bookmaker, '#filter-min-roi': state.filters.minRoi, '#filter-max-age': state.filters.maxAge, '#filter-state': state.filters.state, '#filter-extreme': state.filters.extreme, '#sort-by': state.filters.sort };
   for (const [selector, value] of Object.entries(values)) { const node = $(selector); if (!node) continue; if (node.type === 'checkbox') node.checked = Boolean(value); else node.value = value; }
+}
+
+async function updateRawEdgeFromControl() {
+  const value = Number($('#filter-min-roi').value) / 100;
+  if (!Number.isFinite(value) || value < 0) return;
+  try { state.settings = await api('/api/settings', { method: 'PUT', body: JSON.stringify({ minOpportunityEdge: value }) }); syncRawEdgeSetting(state.settings.minOpportunityEdge); render(); showToast('Raw edge setting synchronized.'); }
+  catch (error) { showToast(error.message, true); syncRawEdgeSetting(state.settings?.minOpportunityEdge ?? DEFAULT_MIN_OPPORTUNITY_EDGE); }
 }
 
 function loadStoredFilters() { try { return { ...defaultFilters, ...JSON.parse(localStorage.getItem(FILTER_KEY) ?? '{}') }; } catch { return { ...defaultFilters }; } }

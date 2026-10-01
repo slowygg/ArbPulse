@@ -18,12 +18,14 @@ export function cleanProviderError(value) {
 }
 
 export function sourceName(source = {}) {
+  if (source.bookmaker) return source.bookmaker;
   return ({ 'api-sport-rest': 'API-Sport', 'api-sport-websocket': 'API-Sport' })[source.source]
     ?? source.bookmaker ?? source.source ?? 'API-Sport';
 }
 
 export function bookmakerProviderModel(source = {}, now = Date.now()) {
   const name = sourceName(source);
+  const aggregate = !source.bookmaker && String(source.source ?? '').startsWith('api-sport');
   const reference = source.referenceOnly === true;
   const limited = source.mappingOnly === true;
   const explicitStatus = String(source.status ?? '').toUpperCase();
@@ -33,8 +35,9 @@ export function bookmakerProviderModel(source = {}, now = Date.now()) {
   const status = explicitStatus || inferredStatus;
   const tone = reference ? 'reference' : limited ? 'limited' : STATUS_TONES[status] ?? 'offline';
   const quotes = source.actionableQuoteCount ?? source.quoteCount ?? source.quotesFetched;
+  const freshQuotes = source.freshQuoteCount ?? source.freshQuotes;
   const detail = status === 'ONLINE'
-    ? `${source.realtime ? 'realtime' : 'snapshot'} · ${source.fixtureCount ?? source.eventsFetched ?? 0} events${Number.isFinite(Number(quotes)) ? ` · ${quotes} quotes` : ''}`
+    ? `${aggregate ? 'aggregate provider · ' : ''}${source.realtime ? 'realtime' : 'snapshot'} · ${source.fixtureCount ?? source.eventsFetched ?? 0} events${Number.isFinite(Number(quotes)) ? ` · ${quotes} quotes` : ''}${Number.isFinite(Number(freshQuotes)) ? ` · ${freshQuotes} fresh` : ''}`
     : status === 'RETRYING' || status === 'CONNECTING'
       ? status.toLowerCase()
       : status === 'PAUSED' && Number(source.nextRetryAt) > now
