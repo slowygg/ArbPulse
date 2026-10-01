@@ -11,6 +11,7 @@ import { createRealtimeRefreshState } from './realtime_refresh_state.js';
 import { filterOpportunityFeed } from '../utils/opportunity-feed.js';
 import { MarathonOrientationStore, buildMarathonOrientationCandidates } from '../calibration/marathon_orientation.js';
 import { normalizeBrowserTiming, summarizeBrowserTimings } from '../diagnostics/browser_timing.js';
+import { EvidenceStoreMaintenance } from '../storage/evidence_store_maintenance.js';
 
 loadDotEnv();
 
@@ -33,6 +34,20 @@ import { normalizePipelineTiming, summarizePipelineTimings } from '../diagnostic
 
 const database = openDatabase();
 const repository = new Repository(database);
+const evidenceStoreMaintenance = new EvidenceStoreMaintenance({
+  database,
+  limits: {
+    maxQuoteRows: settings.evidenceStoreMaxQuoteRows,
+    maxOrderbookRows: settings.evidenceStoreMaxOrderbookRows,
+    batchSize: settings.evidenceStoreMaintenanceBatchSize,
+    archiveRetentionDays: settings.evidenceStoreArchiveRetentionDays
+  }
+});
+let evidenceStoreStatus = {
+  ...evidenceStoreMaintenance.status(),
+  retentionStatus: settings.evidenceStoreMaintenanceEnabled === true ? 'ENABLED' : 'OPT_IN_REQUIRED'
+};
+let lastEvidenceStoreMaintenance = null;
 const persistedRuntimeSettings = repository.getPreference('runtime_settings');
 const persistedSettingKeys = ['bankRub', 'minOpportunityEdge', 'minExecutableEdge', 'minPotentialProfitRub', 'minExecutableStakeRub', 'maxQuoteAgeMs', 'maxBankPerOpportunityRub', 'maxSingleOrderRub'];
 if (persistedRuntimeSettings && typeof persistedRuntimeSettings === 'object') {
@@ -353,6 +368,8 @@ function heartbeatPayload() {
     lastWsOddsScanLatencyMs,
     lastWsOddsScanDeltaCount,
     realtimeRefresh: realtimeCoordinator?.getMetrics() ?? null,
+    evidenceStore: evidenceStoreStatus,
+    lastEvidenceStoreMaintenance,
     services,
     evidenceJournal: evidenceJournal.getStatus()
   };
@@ -648,6 +665,20 @@ function loadDotEnv() {
 // fallback protects against missed stream events without competing every second
 // with latency-sensitive delta work.
 setInterval(refreshAndBroadcast, 15_000).unref();
+// Maintenance is opt-in and runs outside refreshes. Each slice archives or
+// deletes at most one small batch of diagnostic rows, never protected evidence.
+setInterval(() => {
+  if (settings.evidenceStoreMaintenanceEnabled !== true || refreshInFlight || realtimeCoordinator?.active) return;
+  try {
+    lastEvidenceStoreMaintenance = evidenceStoreMaintenance.runSlice();
+    evidenceStoreStatus = {
+      ...evidenceStoreMaintenance.status(),
+      retentionStatus: settings.evidenceStoreMaintenanceEnabled === true ? 'ENABLED' : 'OPT_IN_REQUIRED'
+    };
+  } catch (error) {
+    lastEvidenceStoreMaintenance = { status: 'ERROR', message: String(error?.message ?? error).slice(0, 300) };
+  }
+}, Math.max(60_000, settings.evidenceStoreMaintenanceIntervalMs)).unref();
 setInterval(() => broadcast({ type: 'heartbeat', data: heartbeatPayload() }), 1_000).unref();
 const FX_RETRY_WHEN_MISSING_MS = 60_000;
 function scheduleFxRefresh() {
