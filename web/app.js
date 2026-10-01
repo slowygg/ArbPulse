@@ -57,7 +57,30 @@ async function load() {
 function render() {
   renderRoute(); renderStats(); renderCards(); renderProviders(); renderDiagnostics();
   renderQuality(); renderHistory(); renderActivity(); renderNotificationButton();
-  renderRealtimeClock(); populateSettings(); renderFx(); renderSettingsActions();
+  renderRealtimeClock(); populateSettings(); renderFx(); renderSettingsActions(); renderMarathonOrientation();
+}
+
+function renderMarathonOrientation() {
+  const count = $('#marathon-orientation-count');
+  const list = $('#marathon-orientation-list');
+  if (!count || !list) return;
+  const rows = Array.isArray(state.marathonOrientation) ? state.marathonOrientation : [];
+  count.textContent = String(rows.length);
+  if (!rows.length) {
+    list.innerHTML = '<div class="empty-inline">No current Marathon Result (2 way) pairs.</div>';
+    return;
+  }
+  list.innerHTML = rows.map((row) => `<article class="marathon-orientation-card">
+    <div class="card-head"><div class="card-badges"><span class="phase-badge">${escapeHtml(String(row.phase ?? 'UNKNOWN'))}</span><span class="state-badge ${row.fresh ? 'detected' : 'stale'}">${escapeHtml(row.status ?? 'STALE')}</span></div><span class="card-source">NOT ACTIONABLE</span></div>
+    <h3>${escapeHtml(row.discipline ?? 'Esports')} · ${escapeHtml(row.providerEventId ?? '—')}</h3>
+    <p class="workspace-note">Event teams (orientation not assigned): Home/event side: <b>${escapeHtml(row.homeTeam ?? '—')}</b> · Away/event side: <b>${escapeHtml(row.awayTeam ?? '—')}</b></p>
+    <div class="workspace-kv"><span>Marathon w1 <b>${numberOrDash(row.w1?.odds)}</b></span><span>Marathon w2 <b>${numberOrDash(row.w2?.odds)}</b></span><span>Quote age <b>${formatAge(row.quoteAgeMs)}</b></span><span>Orientation <b>UNVERIFIED</b></span></div>
+    <label class="orientation-field">Team shown as first outcome<input data-marathon-first-team data-id="${escapeHtml(row.candidateId)}" placeholder="Enter Marathon's first outcome team" /></label>
+    <div class="workspace-kv"><label>Actual home odds<input type="number" min="1.01" step="0.01" data-marathon-home-odds data-id="${escapeHtml(row.candidateId)}" /></label><label>Actual away odds<input type="number" min="1.01" step="0.01" data-marathon-away-odds data-id="${escapeHtml(row.candidateId)}" /></label></div>
+    <label class="orientation-field">Note (optional)<input data-marathon-note data-id="${escapeHtml(row.candidateId)}" /></label>
+    <button class="primary-button" data-marathon-verify data-id="${escapeHtml(row.candidateId)}">VERIFY MARATHON ORIENTATION</button>
+  </article>`).join('');
+  document.querySelectorAll('[data-marathon-verify]').forEach((button) => button.addEventListener('click', () => verifyMarathonOrientation(button.dataset.id)));
 }
 
 function renderFx() {

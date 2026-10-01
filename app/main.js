@@ -8,7 +8,7 @@ import { calculatePaperStats, readPaperStatsResetAt, resetPaperStats } from './p
 import { CbrFxProvider } from '../fx/cbr.js';
 import { createWsOddsRefreshScheduler } from './ws_refresh_scheduler.js';
 import { filterOpportunityFeed } from '../utils/opportunity-feed.js';
-import { MarathonOrientationStore } from '../calibration/marathon_orientation.js';
+import { MarathonOrientationStore, buildMarathonOrientationCandidates } from '../calibration/marathon_orientation.js';
 
 loadDotEnv();
 
@@ -185,35 +185,10 @@ const isPositiveOpportunity = (item) => item?.status === 'EXECUTABLE'
 const publicOpportunities = (opportunities) => filterOpportunityFeed(opportunities.filter(isPositiveOpportunity), settings.minOpportunityEdge);
 
 function marathonOrientationCandidates() {
-  const grouped = new Map();
-  for (const item of detector.list({ includeStale: true })) {
-    if (String(item.bookmaker?.name ?? '').toLowerCase() !== 'marathon') continue;
-    if (item.bookmaker?.orientationVerified === true) continue;
-    if (String(item.marketType ?? '').toUpperCase() !== 'MATCH_WINNER') continue;
-    const key = `${item.providerEventId ?? item.eventId}|${item.bookmakerMarketId ?? item.marketId ?? 'winner'}`;
-    const row = grouped.get(key) ?? {
-      candidateId: item.id,
-      providerEventId: item.providerEventId ?? item.eventId ?? null,
-      marketId: item.bookmakerMarketId ?? item.marketId ?? null,
-      discipline: item.discipline ?? item.sport ?? null,
-      phase: item.phase ?? null,
-      homeTeam: item.homeTeam ?? null,
-      awayTeam: item.awayTeam ?? null,
-      sourceTimestamp: item.sourceTimestamps?.bookmaker ?? null,
-      quoteAgeMs: item.quoteAgeMs ?? null,
-      w1Odds: null,
-      w2Odds: null,
-      candidates: []
-    };
-    const outcomeKey = String(item.bookmakerOutcomeKey ?? item.bookmaker?.outcomeKey ?? item.bookmaker?.outcome ?? '').toLowerCase();
-    if (/(^|[^a-z])w1([^a-z]|$)|win1|p1/.test(outcomeKey)) row.w1Odds = Number(item.bookmaker?.odds);
-    else if (/(^|[^a-z])w2([^a-z]|$)|win2|p2/.test(outcomeKey)) row.w2Odds = Number(item.bookmaker?.odds);
-    row.sourceTimestamp ??= item.sourceTimestamps?.bookmaker ?? null;
-    row.quoteAgeMs = Math.max(Number(row.quoteAgeMs) || 0, Number(item.quoteAgeMs) || 0) || null;
-    row.candidates.push(item.id);
-    grouped.set(key, row);
-  }
-  return [...grouped.values()].map((row) => ({ ...row, candidates: [...new Set(row.candidates)] }));
+  return buildMarathonOrientationCandidates(
+    bookmakerConnector.getNormalizedQuotes?.() ?? [],
+    { maxQuoteAgeMs: settings.maxQuoteAgeMs }
+  );
 }
 
 async function refreshAndBroadcast({ wsOddsTrigger = null } = {}) {
@@ -398,7 +373,7 @@ async function handleApi(request, response, url) {
     if (!settings.paperMode || settings.liveTradingEnabled || settings.autoExecution) return json(response, 409, { error: 'PAPER_MODE_REQUIRED' });
     const payload = await readJson(request);
     const candidates = marathonOrientationCandidates();
-    const candidate = candidates.find((row) => row.candidateId === String(payload.candidateId ?? '') || row.candidates.includes(String(payload.candidateId ?? '')));
+    const candidate = candidates.find((row) => row.candidateId === String(payload.candidateId ?? ''));
     if (!candidate) return json(response, 404, { error: 'MARATHON_CANDIDATE_NOT_FOUND' });
     const row = marathonOrientationStore.append({
       ...candidate,

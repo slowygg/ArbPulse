@@ -479,6 +479,7 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
     this.freshnessDiagnostics = emptyFreshnessDiagnostics();
     this.winnerQuoteObservations = new Map();
     this.recentWinnerQuoteObservations = [];
+    this.lastNormalizedQuotes = [];
     this.streamError = null;
     this.lastError = apiKey ? null : 'API_SPORT_API_KEY is not configured.';
     this.lastErrorClass = apiKey ? null : 'NOT_CONFIGURED';
@@ -567,12 +568,18 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
           return event && events.some((candidate) => matchEvents(event, candidate));
         })
       : active;
-    return targets.map((match) => this.freshestMatch(match)).flatMap((match) => mapApiSportWinnerQuotes(match, {
+    const quotes = targets.map((match) => this.freshestMatch(match)).flatMap((match) => mapApiSportWinnerQuotes(match, {
       bookmakers,
       maxStakeRub: this.maxStakeRub,
       stakeStepRub: this.stakeStepRub,
       observedAt: match.receivedTimestamp
     }));
+    this.lastNormalizedQuotes = quotes.map((quote) => ({ ...quote }));
+    return quotes;
+  }
+
+  getNormalizedQuotes() {
+    return this.lastNormalizedQuotes.map((quote) => ({ ...quote }));
   }
 
   freshestMatch(restMatch) {

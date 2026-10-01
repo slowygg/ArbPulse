@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { MarathonOrientationStore, classifyMarathonOrientation } from '../calibration/marathon_orientation.js';
+import { MarathonOrientationStore, buildMarathonOrientationCandidates, classifyMarathonOrientation } from '../calibration/marathon_orientation.js';
 
 const base = { providerEventId: 'evt-1', phase: 'LIVE', discipline: 'CS2', homeTeam: 'SAW', awayTeam: 'Flame Hard', w1Odds: 1.8, w2Odds: 2.1, sourceTimestamp: 1000, quoteAgeMs: 1200 };
 
@@ -34,4 +34,29 @@ test('orientation observations are append-only and never actionable', () => {
   const report = store.report();
   assert.deepEqual({ total: report.totalChecks, live: report.liveChecks, prematch: report.prematchChecks, events: report.eventsChecked }, { total: 2, live: 1, prematch: 1, events: 2 });
   rmSync(dir, { recursive: true, force: true });
+});
+
+const quotePair = (overrides = {}) => [
+  { bookmakerSlug: 'marathon', providerEventId: 'evt-pair', marketId: 'result-2way', discipline: 'CS2', phase: 'PREMATCH', homeTeam: 'SAW', awayTeam: 'Flame Hard', providerOutcomeKey: 'w1', odds: 1.8, sourceTimestamp: 9_000, receivedTimestamp: 10_000, ...overrides.w1 },
+  { bookmakerSlug: 'marathon', providerEventId: 'evt-pair', marketId: 'result-2way', discipline: 'CS2', phase: 'PREMATCH', homeTeam: 'SAW', awayTeam: 'Flame Hard', providerOutcomeKey: 'w2', odds: 2.1, sourceTimestamp: 9_000, receivedTimestamp: 10_000, ...overrides.w2 }
+];
+
+test('normalized Marathon pair creates evidence candidate without Polymarket matching or team assignment', () => {
+  const [candidate] = buildMarathonOrientationCandidates(quotePair(), { now: 10_000 });
+  assert.equal(candidate.w1.odds, 1.8);
+  assert.equal(candidate.w2.odds, 2.1);
+  assert.equal(candidate.homeTeam, 'SAW');
+  assert.equal(candidate.awayTeam, 'Flame Hard');
+  assert.equal(candidate.orientationVerified, false);
+  assert.equal(candidate.actionable, false);
+  assert.equal(candidate.fresh, true);
+  assert.equal('w1Team' in candidate, false);
+  assert.equal('w2Team' in candidate, false);
+});
+
+test('stale Marathon pair remains diagnostic and missing side is excluded', () => {
+  const [stale] = buildMarathonOrientationCandidates(quotePair({ w1: { sourceTimestamp: 0, receivedTimestamp: 100_000 }, w2: { sourceTimestamp: 0, receivedTimestamp: 100_000 } }), { now: 100_000 });
+  assert.equal(stale.status, 'STALE');
+  assert.equal(stale.fresh, false);
+  assert.deepEqual(buildMarathonOrientationCandidates(quotePair().slice(0, 1), { now: 10_000 }), []);
 });

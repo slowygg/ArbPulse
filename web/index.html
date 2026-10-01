@@ -46,6 +46,10 @@
           <section id="selected-opportunity" class="selected-workspace panel"><div class="empty-inline">Select an opportunity to inspect its two-leg economics.</div></section>
           <aside id="workspace-controls" class="workspace-controls panel"><div class="section-head"><div><p class="eyebrow">CALCULATOR</p><h2>Controls</h2></div><span>PAPER</span></div><label>Working capital, ₽<input id="workspace-bank-rub" type="number" min="0" step="100" /></label><label>Minimum raw edge, %<input id="workspace-min-edge" type="number" min="0" step="0.1" /></label><div id="workspace-control-summary" class="workspace-control-summary"></div><button id="workspace-save-controls" class="primary-button" type="button">APPLY CAPITAL</button><p class="workspace-note">Uses the existing calculator, FX cache, rounding and VWAP evidence. No order is submitted.</p></aside>
         </section>
+        <section id="marathon-orientation-panel" class="panel marathon-calibration-panel" aria-label="Marathon orientation calibration">
+          <div class="section-head"><div><p class="eyebrow">MARATHON CALIBRATION</p><h2>Orientation evidence</h2></div><span id="marathon-orientation-count">0</span></div>
+          <div id="marathon-orientation-list" class="marathon-orientation-list"><div class="empty-inline">No current Marathon Result (2 way) pairs.</div></div>
+        </section>
         <div class="results-heading legacy-opportunity-results"><div><h2>Confirmed opportunities</h2><span id="visible-count">0</span></div><small>Guaranteed metrics use backend-calculated stakes, liquidity and fees.</small></div>
         <section id="opportunities" class="opportunity-grid legacy-opportunity-results" aria-live="polite"></section>
         <div class="results-heading legacy-opportunity-results"><div><h2>Theoretical / blocked candidates</h2><span id="blocked-visible-count">0</span></div><small>Diagnostic only. These candidates cannot be executed until every safety check passes.</small></div>

@@ -17,6 +17,67 @@ export const MARATHON_ORIENTATION_CLASSIFICATIONS = Object.freeze([
   'INCONCLUSIVE'
 ]);
 
+/**
+ * Builds evidence-only Marathon pairs from normalized provider quotes.  This
+ * intentionally runs before Polymarket matching: w1/w2 are provider outcome
+ * identities, not team orientation.
+ */
+export function buildMarathonOrientationCandidates(quotes = [], { now = Date.now(), maxQuoteAgeMs = 15_000 } = {}) {
+  const grouped = new Map();
+  for (const quote of Array.isArray(quotes) ? quotes : []) {
+    if (String(quote?.bookmakerSlug ?? '').toLowerCase() !== 'marathon') continue;
+    const outcomeKey = String(quote.providerOutcomeKey ?? quote.outcomeId ?? '').toLowerCase();
+    if (outcomeKey !== 'w1' && outcomeKey !== 'w2') continue;
+    const providerEventId = quote.providerEventId ?? quote.eventId;
+    if (!providerEventId) continue;
+    const marketId = quote.marketId ?? quote.bookmakerMarketId ?? 'match-winner';
+    const key = `${providerEventId}|${marketId}`;
+    const row = grouped.get(key) ?? {
+      candidateId: `MARATHON-${providerEventId}-${marketId}`,
+      providerEventId: String(providerEventId),
+      marketId,
+      bookmaker: 'Marathon',
+      discipline: quote.discipline ?? quote.sport ?? null,
+      phase: quote.phase ?? null,
+      homeTeam: quote.homeTeam ?? null,
+      awayTeam: quote.awayTeam ?? null,
+      w1: null,
+      w2: null,
+      orientationVerified: false,
+      actionable: false
+    };
+    const version = {
+      odds: Number.isFinite(Number(quote.odds)) ? Number(quote.odds) : null,
+      sourceTimestamp: Number.isFinite(Number(quote.sourceTimestamp)) ? Number(quote.sourceTimestamp) : null,
+      receivedTimestamp: Number.isFinite(Number(quote.receivedTimestamp ?? quote.receivedAt)) ? Number(quote.receivedTimestamp ?? quote.receivedAt) : null
+    };
+    const previous = row[outcomeKey];
+    const previousReceived = Number(previous?.receivedTimestamp ?? -Infinity);
+    const received = Number(version.receivedTimestamp ?? -Infinity);
+    if (!previous || received >= previousReceived) row[outcomeKey] = version;
+    grouped.set(key, row);
+  }
+  return [...grouped.values()].filter((row) => row.w1 && row.w2).map((row) => {
+    const ages = [row.w1, row.w2].map((version) => {
+      if (!Number.isFinite(version.sourceTimestamp) || !Number.isFinite(version.receivedTimestamp)) return null;
+      return Math.max(0, version.receivedTimestamp - version.sourceTimestamp);
+    });
+    const quoteAgeMs = ages.some((age) => age === null) ? null : Math.max(...ages);
+    const fresh = quoteAgeMs !== null && quoteAgeMs <= maxQuoteAgeMs && row.w1.sourceTimestamp <= now && row.w2.sourceTimestamp <= now;
+    return {
+      ...row,
+      w1Odds: row.w1.odds,
+      w2Odds: row.w2.odds,
+      sourceTimestamp: [row.w1.sourceTimestamp, row.w2.sourceTimestamp].filter(Number.isFinite).sort((a, b) => a - b)[0] ?? null,
+      receivedTimestamp: [row.w1.receivedTimestamp, row.w2.receivedTimestamp].filter(Number.isFinite).sort((a, b) => b - a)[0] ?? null,
+      quoteAgeMs,
+      freshness: fresh ? 'FRESH' : 'STALE',
+      fresh,
+      status: fresh ? 'FRESH' : 'STALE'
+    };
+  }).sort((a, b) => (a.fresh === b.fresh ? (a.quoteAgeMs ?? Infinity) - (b.quoteAgeMs ?? Infinity) : a.fresh ? -1 : 1));
+}
+
 export function classifyMarathonOrientation({ homeTeam, awayTeam, actualFirstOutcomeTeam, actualHomeOdds, actualAwayOdds } = {}) {
   const home = normalize(homeTeam);
   const away = normalize(awayTeam);
