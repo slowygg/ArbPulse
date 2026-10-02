@@ -5,6 +5,12 @@ import { OpportunityDetector } from '../opportunities/detector.js';
 import { settings as defaults } from '../config/settings.js';
 import { manualVerificationReady } from '../opportunities/manual_verification_ready.js';
 import { mapGammaMarket } from '../connectors/polymarket/market_data.js';
+import { readFileSync } from 'node:fs';
+import { mkdtemp } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { LiveEvidenceJournal } from '../evidence/live_journal.js';
+import { readJournal } from '../evidence/reader.js';
 
 function fixture({ verified = true, reverse = false } = {}) {
   let now = 1_000_000;
@@ -12,10 +18,10 @@ function fixture({ verified = true, reverse = false } = {}) {
   const base = { sport: 'esports', discipline: 'cs2', league: 'CS2', phase: 'LIVE', startsAt: '2030-01-01T12:00:00Z', homeTeam: 'Alpha', awayTeam: 'Beta', market: 'match winner', sourceTimestamp: now, receivedTimestamp: now };
   let quotes = ['w1', 'w2'].map((k, i) => ({ ...base, id: `api:EVT:match-winner:melbet:${k}`, providerEventId: 'EVT', bookmakerSlug: 'melbet', bookmakerName: 'MelBet', marketId: 'WIN', sourceName: 'API-Sport', providerOutcomeKey: k, outcomeId: k, outcome: ['Alpha', 'Beta'][reverse ? 1 - i : i], orientationVerified: verified, orientationEvidence: verified ? 'MANUAL_EVENT_VERIFICATION' : 'NONE', orientationObservationId: verified ? 'OBS1' : null, requiresIndependentOrientation: !verified, odds: i === 0 ? 2.1 : 1.8, maxStakeRub: 10000, stakeStepRub: 10, quoteEventId: `Q${i}` }));
   const markets = ['Alpha', 'Beta'].map((outcome, i) => ({ ...base, id: `PM:${i}`, eventId: 'PM-EVT', marketId: 'PM-WIN', tokenId: `T${i}`, conditionId: 'COND1', outcome, asks: [{ price: 0.45, shares: 10000 }] }));
-  const books = new Map(markets.map((b) => [b.tokenId, { ...b }]));
+  const books = new Map(markets.map((b, i) => [b.tokenId, { ...b, bookEventId: `B${i}` }]));
   const events = [];
   const detector = new OpportunityDetector({ getSettings: () => s, bookmakerConnector: {}, polymarketConnector: {}, repository: null });
-  const engine = new ShadowEngine({ getSettings: () => s, getQuotes: () => quotes, getMarkets: () => markets, getBook: (t) => books.get(t), calculateDrafts: (...args) => detector.buildDrafts(...args), now: () => now, emit: (type, payload) => { events.push({ type, payload }); return null; } });
+  const engine = new ShadowEngine({ getSettings: () => s, getQuotes: () => quotes, getMarkets: () => markets, getBook: (t) => books.get(t), calculateDrafts: (...args) => detector.buildDrafts(...args), linkSnapshot: snapshot => ({ bookmakerQuoteEventId: quotes.find(q => q.providerOutcomeKey === snapshot.bookmakerOutcomeKey)?.quoteEventId, polymarketBookEventId: books.get(snapshot.polymarket.tokenId)?.bookEventId, bookmakerQuoteLinkage: 'EXACT', polymarketBookLinkage: 'EXACT' }), now: () => now, emit: (type, payload) => { events.push({ type, payload }); return null; } });
   engine.prepare();
   return { engine, s, quotes, books, markets, events, advance: (ms) => { now += ms; }, now: () => now, setQuotes: (q) => { quotes = q; } };
 }
@@ -195,7 +201,8 @@ test('PREPARE TRADE recomputes current cache and freezes a PAPER-only plan with 
   assert.equal(p.tokenId, 'T1'); assert.equal(p.ordering, 'UNPROVEN_DO_NOT_ACT');
   assert.ok(p.profitIfBookmakerWinsRub > 0); assert.ok(p.profitIfPolymarketWinsRub > 0);
   f.quotes[0].odds += 0.01;
-  assert.equal(f.engine.prepareTrade(id).state, 'PRICE_MOVED');
+  assert.equal(f.engine.prepareTrade(id).state, 'PLAN_INVALIDATED');
+  assert.equal(f.engine.prepareTrade(id).detail, 'BOOKMAKER_CHANGED');
   assert.equal(p.bookmakerOdds, 2.1, 'old immutable plan must not mutate');
 });
 
@@ -207,7 +214,8 @@ test('PREPARE rejects stale sources, lost orientation and suspicious economics r
     if (mode === 'pm') f.books.get('T1').sourceTimestamp -= 15001;
     if (mode === 'orientation') f.quotes[0].orientationVerified = false;
     if (mode === 'edge') f.quotes[0].odds = 1.2;
-    assert.equal(f.engine.prepareTrade(id).state, reason);
+    assert.equal(f.engine.prepareTrade(id).state, 'PLAN_INVALIDATED');
+    assert.equal(f.engine.prepareTrade(id).detail, reason);
   }
 });
 
@@ -219,4 +227,112 @@ test('canary caps reuse existing calculator without relaxing configured profit o
     assert.notEqual(p.state, 'READY_TO_ACT'); assert.match(p.detail, /CANARY_/);
   }
   assert.equal(f.s.bankRub, 2000); assert.equal(f.s.minPotentialProfitRub, 50);
+});
+
+test('executable PREPARED entry automatically verifies and creates immutable READY without feed, HTTP or SQLite', () => {
+  const f = fixture();
+  f.engine.sourceChanged({ source: 'bookmaker', quotes: f.quotes });
+  const t = f.engine.report().traces[0];
+  assert.equal(t.inlineVerification.pass, true);
+  assert.ok(f.events.some(e => e.type === 'VERIFIED_SHADOW'));
+  assert.ok(f.events.some(e => e.type === 'INLINE_VERIFY_RESULT'));
+  assert.ok(f.events.some(e => e.type === 'READY_TO_ACT'));
+  assert.equal(t.planState, 'READY_TO_ACT');
+  const p = f.engine.active.get(t.candidateId).readyPlan;
+  assert.ok(Object.isFrozen(p)); assert.ok(Object.isFrozen(p.snapshot));
+  assert.equal(p.bookmakerQuoteVersion, 'Q0'); assert.equal(p.polymarketBookVersion, 'B1');
+  assert.equal(p.orientationEvidenceId, 'OBS1'); assert.equal(p.providerEventId, 'EVT');
+  assert.equal(p.outcome, 'Beta'); assert.equal(p.bookmakerOutcome, 'Alpha');
+  assert.equal(p.ttlMs, 2000); assert.equal(p.submitsOrders, false);
+  assert.equal(p.shadowToVerifyMs, p.T_INLINE_VERIFY_END - p.T_SHADOW);
+  assert.equal(p.shadowToReadyMs, p.T_READY_TO_ACT - p.T_SHADOW);
+});
+
+for (const [mode, expected] of [
+  ['bookVersion', 'BOOKMAKER_CHANGED'], ['pmVersion', 'PM_CHANGED'],
+  ['bookStale', 'STALE_BOOKMAKER'], ['pmStale', 'STALE_PM'],
+  ['orientation', 'ORIENTATION_INVALID'], ['disconnected', 'OTHER'],
+  ['liquidity', 'LIQUIDITY_CHANGED'], ['sizing', 'SIZING_INVALID']
+]) test(`canonical verifier rejects ${mode} and invalidates current plan`, () => {
+  const f = fixture(); f.engine.sourceChanged({ source: 'bookmaker', quotes: f.quotes });
+  const t = f.engine.report().traces[0];
+  if (mode === 'bookVersion') f.quotes[0].quoteEventId = 'Q-NEW';
+  if (mode === 'pmVersion') f.books.get('T1').bookEventId = 'B-NEW';
+  if (mode === 'bookStale') f.quotes[0].sourceTimestamp -= 15001;
+  if (mode === 'pmStale') f.books.get('T1').sourceTimestamp -= 15001;
+  if (mode === 'orientation') f.quotes[0].orientationVerified = false;
+  if (mode === 'disconnected') f.engine.sourceConnected = () => false;
+  if (mode === 'liquidity') f.books.get('T1').asks = [];
+  if (mode === 'sizing') f.s.usdcRubRate = 81;
+  assert.equal(f.engine.verifyById(t.shadow.shadowId).reason, expected);
+  f.engine.report();
+  assert.equal(f.engine.active.get(t.candidateId).planState, 'PLAN_INVALIDATED');
+  assert.equal(f.engine.active.get(t.candidateId).planInvalidation.reason, expected);
+  assert.notEqual(f.engine.prepareTrade(t.shadow.shadowId).state, 'READY_TO_ACT');
+});
+
+test('TTL expiry is terminal, and API/legacy preparation cannot silently renew it', () => {
+  const f = fixture(); f.engine.sourceChanged({ source: 'bookmaker', quotes: f.quotes });
+  const t = f.engine.report().traces[0], p = f.engine.prepareTrade(t.shadow.shadowId);
+  f.advance(2000); f.engine.tick();
+  assert.equal(f.engine.active.get(t.candidateId).planInvalidation.reason, 'TTL_EXPIRED');
+  assert.equal(f.engine.prepareTrade(t.shadow.shadowId).state, 'PLAN_INVALIDATED');
+  assert.equal(f.engine.prepareOrder(t.shadow.shadowId).state, 'STALE_REPRICE_REQUIRED');
+  assert.equal(p.expiresAt, p.createdAt + 2000);
+  assert.equal(f.events.filter(e => e.type === 'PLAN_INVALIDATED').length, 1);
+});
+
+test('API VERIFY entry and inline entry call the same canonical verifier without transports', () => {
+  const f = fixture(); const verify = f.engine.verifySnapshot.bind(f.engine); let calls = 0;
+  f.engine.verifySnapshot = (...args) => { calls++; return verify(...args); };
+  f.engine.sourceChanged({ source: 'bookmaker', quotes: f.quotes });
+  const t = f.engine.report().traces[0]; const before = calls;
+  assert.equal(f.engine.verifyById(t.shadow.shadowId).pass, true);
+  assert.ok(calls > before);
+  const source = readFileSync(new URL('../app/main.js', import.meta.url), 'utf8');
+  const route = source.slice(source.indexOf("if (request.method === 'POST' && opportunityVerifyMatch)"), source.indexOf("if (request.method === 'GET' && opportunityMatch)"));
+  assert.match(route, /shadowEngine\.verifyById/); assert.doesNotMatch(route, /detector\.revalidate/);
+  assert.equal(f.engine.report().safety.realOrders, 0);
+});
+
+test('historical shadow/READY payloads are not admission authority for a current plan', () => {
+  const f = fixture(); f.engine.sourceChanged({ source: 'bookmaker', quotes: f.quotes });
+  const t = f.engine.report().traces[0], p = f.engine.prepareTrade(t.shadow.shadowId);
+  f.engine.active.clear();
+  assert.equal(f.engine.verifyById(t.shadow.shadowId).reason, 'EDGE_GONE');
+  assert.equal(f.engine.prepareTrade(t.shadow.shadowId).state, 'EDGE_GONE');
+  assert.equal(f.engine.verifyById(p.planId).reason, 'EDGE_GONE');
+});
+
+test('missing immutable linkage and bounded evidence failure never produce READY', () => {
+  for (const failure of ['link', 'queue']) {
+    const f = fixture();
+    if (failure === 'link') f.engine.linkSnapshot = () => ({});
+    else f.engine.emit = () => false;
+    f.engine.sourceChanged({ source: 'bookmaker', quotes: f.quotes });
+    assert.equal(f.engine.report().traces[0].readyPlan, undefined);
+  }
+});
+
+test('inline READY pins real immutable journal versions through the bounded writer', async () => {
+  const f = fixture();
+  const directory = await mkdtemp(join(tmpdir(), 'inline-ready-'));
+  const journal = new LiveEvidenceJournal({ enabled: true, sessionId: 'inline', directory, now: f.now });
+  for (const q of f.quotes) delete q.quoteEventId;
+  for (const b of f.books.values()) delete b.bookEventId;
+  journal.observeQuoteVersions(f.quotes);
+  f.engine.linkSnapshot = s => journal.captureSignalReference(s, s.decisionAt);
+  f.engine.emit = (type, payload) => journal.observeShadowEvent(type, payload);
+  try {
+    f.engine.sourceChanged({ source: 'bookmaker', quotes: f.quotes });
+    const t = f.engine.report().traces[0];
+    assert.equal(t.inlineVerification.pass, true);
+    assert.equal(t.planState, 'READY_TO_ACT');
+    await journal.close('test');
+    const { events } = await readJournal(join(directory, 'inline.jsonl'));
+    const ids = new Set(events.map(e => e.eventId));
+    assert.ok(events.some(e => e.eventType === 'READY_TO_ACT'));
+    assert.ok(ids.has(t.readyPlan.bookmakerQuoteVersion));
+    assert.ok(ids.has(t.readyPlan.polymarketBookVersion));
+  } finally { await journal.close('test'); }
 });

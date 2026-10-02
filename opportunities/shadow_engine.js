@@ -7,6 +7,7 @@ import { resolveBookmakerLink } from '../bookmaker/link_resolver.js';
 import { calculateArbitrage } from '../arbitrage/calculator.js';
 import { calculateExecutableOutcomeMetrics } from '../arbitrage/calculator.js';
 import { calculateVwap } from '../arbitrage/vwap.js';
+import { verifyPaperSnapshot } from './paper_verifier.js';
 
 export const SHADOW_CHECKPOINTS = [250, 500, 1000, 2000, 3000, 5000];
 const clone = (value) => structuredClone(value);
@@ -21,11 +22,12 @@ const fresh = (q, now, limit) => age(q.sourceTimestamp, now) !== null && age(q.s
 
 /** PAPER-only in-memory observer. It has no trader, HTTP client or DB handle. */
 export class ShadowEngine {
-  constructor({ getSettings, getQuotes, getMarkets, getBook, calculateDrafts, emit = () => null, now = Date.now, maxPrepared = 512, maxTraces = 256, sourceConnected = () => true } = {}) {
-    Object.assign(this, { getSettings, getQuotes, getMarkets, getBook, calculateDrafts, emit, now, maxPrepared, maxTraces, sourceConnected });
+  constructor({ getSettings, getQuotes, getMarkets, getBook, calculateDrafts, linkSnapshot = s => ({ bookmakerQuoteEventId: s.bookmakerQuoteEventId, polymarketBookEventId: s.polymarketBookEventId, bookmakerQuoteLinkage: s.bookmakerQuoteLinkage, polymarketBookLinkage: s.polymarketBookLinkage }), emit = () => null, now = Date.now, maxPrepared = 512, maxTraces = 256, sourceConnected = () => true } = {}) {
+    Object.assign(this, { getSettings, getQuotes, getMarkets, getBook, calculateDrafts, linkSnapshot, emit, now, maxPrepared, maxTraces, sourceConnected });
     this.prepared = new Map(); this.byToken = new Map(); this.active = new Map(); this.completed = []; this.settling = []; this.timings = [];
     this.counts = { positiveEntries: 0, thresholdEntries: 0, shadowExecutions: 0, bookmakerDeltas: 0, polymarketDeltas: 0, checkpoints: 0, evidenceFailures: 0, capacityRejected: 0 };
     this.lastPositive = new Set(); this.sequence = 0;
+    this.verifyTimings = [];
   }
 
   safe() { const s = this.getSettings(); return s.paperMode === true && s.liveTradingEnabled === false && s.autoExecution === false; }
@@ -145,10 +147,13 @@ export class ShadowEngine {
         }
         if (trace) {
           if (executable && !trace.shadow) {
+            Object.assign(snapshot, this.linkSnapshot(snapshot));
             trace.shadow = { shadowId: `SHADOW-${trace.traceId}`, planAt: now, snapshot, paperOnly: true, realOrders: 0 };
             this.counts.shadowExecutions++; this.record('SHADOW_EXECUTION', trace.shadow);
+            this.inlineVerify(trace);
             trace.checkpoints = [];
           }
+          if (trace.readyPlan && trace.planState === 'READY_TO_ACT') this.validatePlan(trace);
           const exactPlan = trace.shadow ? this.planSurvival(trace.shadow.snapshot, snapshot, q, executable) : null;
           const survived = trace.shadow ? exactPlan.survived : executable;
           if (survived) trace.lastExecutableAt = now;
@@ -210,9 +215,10 @@ export class ShadowEngine {
     return 'OTHER';
   }
 
-  complete(trace) { this.completed.push(clone(trace)); if (this.completed.length > this.maxTraces) this.completed.shift(); }
+  complete(trace) { if (trace.exit) this.invalidatePlan(trace, 'EDGE_GONE', trace.exit.firstExitReason); this.completed.push(clone(trace)); if (this.completed.length > this.maxTraces) this.completed.shift(); }
 
   tick() {
+    this.invalidatePlans();
     this.evaluate(new Set([...this.active.values()].map((t) => t.preparedKey)));
     const now = this.now();
     for (const [key, t] of this.active) {
@@ -296,26 +302,19 @@ export class ShadowEngine {
     if (!this.safe()) return reject('PAPER_REQUIRED');
     const trace = [...this.active.values()].find((t) => t.shadow?.shadowId === shadowId);
     if (!trace || trace.exit) return reject('EDGE_GONE', trace?.exit?.firstExitReason);
+    this.validatePlan(trace);
+    if (trace.planState === 'PLAN_INVALIDATED') return reject('PLAN_INVALIDATED', trace.planInvalidation.reason);
+    if (capitalRub === null && trace.readyPlan && trace.planState === 'READY_TO_ACT') return clone(trace.readyPlan);
     // Rebuild exact orientation/market identity from CURRENT quotes, never from
     // the historical shadow entry. Every calculation below is local/cache-only.
     this.prepare();
     const row = this.prepared.get(trace.preparedKey);
-    if (!row?.identity.orientationVerified) return reject('ORIENTATION_INVALID');
+    const verification = this.verifySnapshot(trace.shadow.snapshot, row);
+    if (!verification.pass) return reject(['BOOKMAKER_CHANGED', 'PM_CHANGED', 'VWAP_CHANGED'].includes(verification.reason) ? 'PRICE_MOVED' : verification.reason, verification.detail);
     const q = row.quotes.find((q) => role(q) === trace.shadow.snapshot.bookmakerOutcomeKey);
-    if (!q?.orientationVerified || q.isBettingActive === false) return reject('ORIENTATION_INVALID');
-    if (!fresh(q, startedAt, this.getSettings().maxQuoteAgeMs)) return reject('STALE_BOOKMAKER');
     const tokenId = row.identity.oppositeTokens[role(q)];
-    const market = row.markets.find((b) => b.tokenId === tokenId);
     const book = this.getBook(tokenId);
-    if (!book || !fresh({ sourceTimestamp: book.sourceTimestamp ?? book.timestamp }, startedAt, this.getSettings().maxQuoteAgeMs)) return reject('STALE_PM');
-    if (!this.sourceConnected()) return reject('OTHER', 'SOURCE_DISCONNECTED');
-    if (tokenId !== trace.shadow.snapshot.polymarket.tokenId) return reject('ORIENTATION_INVALID', 'OPPOSITE_OUTCOME_CHANGED');
-    const books = [{ ...market, ...book, tokenId, id: market.id, sourceTimestamp: book.sourceTimestamp ?? book.timestamp }];
-    const p = this.calculateDrafts([q], books, startedAt).find((d) => d.bookmakerOutcomeKey === role(q));
-    if (!p) return reject('OTHER', 'NO_CURRENT_DRAFT');
-    if (p.rawArbRoiPct < this.getSettings().minOpportunityEdge * 100) return reject('EDGE_GONE');
-    if (p.bookmaker.odds !== trace.shadow.snapshot.bookmaker.odds || p.vwap !== trace.shadow.snapshot.vwap) return reject('PRICE_MOVED');
-    if (p.status !== 'EXECUTABLE') return reject(p.sizingPreviewAvailable === false && /liquidity/i.test(p.reason ?? p.sizingPreviewUnavailableReason ?? '') ? 'INSUFFICIENT_LIQUIDITY' : 'OTHER', p.reason ?? p.status);
+    const p = verification.snapshot;
     let sizing = p;
     if (capitalRub !== null) {
       if (![100, 250, 500].includes(capitalRub)) return reject('OTHER', 'INVALID_CANARY_CAP');
@@ -347,19 +346,14 @@ export class ShadowEngine {
   }
 
   prepareOrder(shadowId) {
-    if (!this.safe()) return { state: 'PAPER_REQUIRED' };
-    const trace = [...this.active.values()].find((t) => t.shadow?.shadowId === shadowId);
-    if (!trace || trace.exit) return { state: 'STALE_REPRICE_REQUIRED' };
-    this.evaluate(new Set([trace.preparedKey]));
-    const current = this.active.get(trace.candidateId);
-    if (!current || current.exit || current.last.status !== 'EXECUTABLE' || !current.last.preparedIdentity.orientationVerified) return { state: 'STALE_REPRICE_REQUIRED' };
-    const p = current.last;
-    const plan = { state: 'READY_TO_SUBMIT', paperOnly: true, submitsOrders: false, preparedAt: this.now(), expiresAt: Math.min(p.sourceTimestamps.bookmaker, p.sourceTimestamps.polymarket) + this.getSettings().maxQuoteAgeMs,
-      shadowId, tokenId: p.polymarket.tokenId, outcome: p.polymarket.outcome, shares: p.polymarketShares, vwap: p.vwap, maxPrice: p.maxConsumedPrice, maxCostUsd: p.polymarketCostUsd, costRub: p.polymarketCostRub, feesRub: p.feesRub, bookmakerStakeRub: p.bookmakerStakeRub, guaranteedProfitRub: p.guaranteedProfitRub, previewRoiPct: p.previewRoiPct, sourceTimestamps: p.sourceTimestamps };
-    this.record('SHADOW_ORDER_PREPARED', plan); return plan;
+    const plan = this.prepareTrade(shadowId);
+    if (plan.state === 'PAPER_REQUIRED') return plan;
+    if (plan.state !== 'READY_TO_ACT') return { state: 'STALE_REPRICE_REQUIRED', reason: plan.detail ?? plan.state };
+    return { ...plan, state: 'READY_TO_SUBMIT' }; // Legacy label only; never submits and never renews TTL.
   }
 
   report() {
+    this.invalidatePlans();
     const now = this.now(), limit = this.getSettings().maxQuoteAgeMs;
     const quoteGroups = new Map();
     for (const q of this.getQuotes()) { const key = keyOf(q); const qs = quoteGroups.get(key) ?? []; qs.push(q); quoteGroups.set(key, qs); }
@@ -370,8 +364,82 @@ export class ShadowEngine {
       const shadow = [...this.active.values()].some((t) => t.entry.preparedIdentity.preparationId === identity.preparationId && t.shadow && !t.exit);
       return { ...identity, bookmakerFresh, polymarketFresh, state: !identity.orientationVerified ? 'MATCHED_UNPREPARED' : !bookmakerFresh || !polymarketFresh ? 'STALE' : shadow ? 'SHADOW_EXECUTABLE' : 'HOT' };
     });
-    return { safety: { paperOnly: true, realOrders: 0 }, events, counts: { ...this.counts }, traces: clone([...this.completed, ...this.settling, ...this.active.values()]), timings: clone(this.timings), bounded: { maxPrepared: this.maxPrepared, maxActiveAndSettling: this.maxTraces, maxCompleted: this.maxTraces, maxTimingSamples: 1000 }, evidenceFailures: this.counts.evidenceFailures };
+    return { safety: { paperOnly: true, realOrders: 0 }, events, counts: { ...this.counts }, traces: clone([...this.completed, ...this.settling, ...this.active.values()]), timings: clone(this.timings), inlineVerifyTimings: clone(this.verifyTimings), bounded: { maxPrepared: this.maxPrepared, maxActiveAndSettling: this.maxTraces, maxCompleted: this.maxTraces, maxTimingSamples: 1000 }, evidenceFailures: this.counts.evidenceFailures };
+  }
+
+  verifySnapshot(snapshot, row = this.prepared.get(keyOfFromIdentity(snapshot.preparedIdentity))) {
+    try { return verifyPaperSnapshot({ expected: snapshot, row, quotes: this.getQuotes().filter(q => keyOf(q) === keyOfFromIdentity(snapshot.preparedIdentity)),
+      getBook: this.getBook, calculateDrafts: this.calculateDrafts, linkSnapshot: this.linkSnapshot,
+      settings: this.getSettings(), now: this.now(), connected: this.sourceConnected() }); }
+    catch { return { pass: false, state: 'OTHER', reason: 'OTHER', detail: 'CURRENT_VERIFICATION_UNAVAILABLE', paperOnly: true }; }
+  }
+
+  verifyById(id) {
+    const trace = [...this.active.values()].find(t => t.shadow?.shadowId === id || t.candidateId === id || t.shadow?.snapshot.matchKey === id);
+    if (!trace?.shadow || trace.exit) return { pass: false, state: 'EDGE_GONE', reason: 'EDGE_GONE' };
+    this.prepare();
+    return this.verifySnapshot(trace.shadow.snapshot);
+  }
+
+  inlineVerify(trace) {
+    const T_SHADOW = trace.shadow.planAt, T_INLINE_VERIFY_START = this.now();
+    const result = this.verifySnapshot(trace.shadow.snapshot);
+    const T_INLINE_VERIFY_END = this.now();
+    trace.inlineVerification = { ...result, T_SHADOW, T_INLINE_VERIFY_START, T_INLINE_VERIFY_END, shadowToVerifyMs: T_INLINE_VERIFY_END - T_SHADOW };
+    this.record('INLINE_VERIFY_RESULT', { shadowId: trace.shadow.shadowId, ...trace.inlineVerification });
+    if (result.pass && this.counts.evidenceFailures === 0) {
+      const p = result.snapshot, createdAt = this.now();
+      const expiresAt = Math.min(createdAt + 2000, Math.min(...Object.values(p.sourceTimestamps)) + this.getSettings().maxQuoteAgeMs);
+      if (expiresAt > createdAt) {
+        const plan = { planId: `PLAN-${trace.shadow.shadowId}`, state: 'READY_TO_ACT', paperOnly: true, submitsOrders: false,
+          candidateId: trace.candidateId, shadowId: trace.shadow.shadowId, providerEventId: p.providerEventId, bookmaker: p.bookmaker.name,
+          teams: { home: p.homeTeam, away: p.awayTeam }, market: p.preparedIdentity.marketId, orientationEvidenceId: p.bookmaker.orientationObservationId,
+          createdAt, preparedAt: createdAt, expiresAt, ttlMs: expiresAt - createdAt, capitalRub: p.workingCapitalRub,
+          bookmakerOutcome: p.bookmaker.outcome, bookmakerOdds: p.bookmaker.odds, bookmakerStakeRub: p.bookmakerStakeRub,
+          bookmakerQuoteVersion: p.bookmakerQuoteEventId, bookmakerQuoteAgeMs: p.ages.bookmaker,
+          polymarketEventId: p.polymarketEventId, polymarketMarketId: p.polymarketMarketId, tokenId: p.polymarket.tokenId, outcome: p.polymarket.outcome,
+          bestAsk: p.bestAsk, vwap: p.vwap, shares: p.polymarketShares, maxCostUsd: p.polymarketCostUsd, costRub: p.polymarketCostRub,
+          polymarketBookVersion: p.polymarketBookEventId, polymarketBookAgeMs: p.ages.polymarket,
+          feesRub: p.feesRub, previewRoiPct: p.previewRoiPct, rawArbRoiPct: p.rawArbRoiPct, guaranteedProfitRub: p.guaranteedProfitRub,
+          maxPrice: p.maxConsumedPrice, fx: this.getSettings().usdcRubRate, availableLiquidityUsdc: p.availableLiquidityUsdc,
+          rounding: { bookmakerStakeStepRub: p.bookmakerStakeStepRub }, ordering: 'UNPROVEN_DO_NOT_ACT',
+          profitIfBookmakerWinsRub: p.profitIfBookmakerWinsRub, profitIfPolymarketWinsRub: p.profitIfPolymarketWinsRub,
+          snapshot: clone(p), T_SHADOW, T_INLINE_VERIFY_START, T_INLINE_VERIFY_END, T_READY_TO_ACT: createdAt,
+          shadowToVerifyMs: T_INLINE_VERIFY_END - T_SHADOW, shadowToReadyMs: createdAt - T_SHADOW };
+        trace.readyPlan = deepFreeze(plan); trace.planState = 'READY_TO_ACT';
+        this.record('VERIFIED_SHADOW', { shadowId: trace.shadow.shadowId, snapshot: p, T_INLINE_VERIFY_END });
+        this.record('READY_TO_ACT', plan);
+        if (this.counts.evidenceFailures > 0) this.invalidatePlan(trace, 'OTHER', 'CRITICAL_EVIDENCE_UNAVAILABLE');
+      }
+    }
+    this.verifyTimings.push({ T_SHADOW, T_INLINE_VERIFY_START, T_INLINE_VERIFY_END,
+      T_READY_TO_ACT: trace.readyPlan?.createdAt ?? null, shadowToVerifyMs: T_INLINE_VERIFY_END - T_SHADOW,
+      shadowToReadyMs: trace.readyPlan ? trace.readyPlan.createdAt - T_SHADOW : null, pass: result.pass });
+    if (this.verifyTimings.length > 1000) this.verifyTimings.shift();
+  }
+
+  invalidatePlan(trace, reason, detail = null) {
+    if (trace.planState !== 'READY_TO_ACT') return;
+    trace.planState = 'PLAN_INVALIDATED'; trace.planInvalidation = { planId: trace.readyPlan.planId, at: this.now(), reason, detail };
+    this.record('PLAN_INVALIDATED', trace.planInvalidation);
+  }
+
+  validatePlan(trace) {
+    if (trace.planState !== 'READY_TO_ACT') return;
+    if (this.now() >= trace.readyPlan.expiresAt) return this.invalidatePlan(trace, 'TTL_EXPIRED');
+    const result = this.verifySnapshot(trace.readyPlan.snapshot);
+    if (!result.pass) this.invalidatePlan(trace, result.reason, result.detail);
+  }
+
+  invalidatePlans() {
+    for (const trace of [...this.active.values(), ...this.settling]) {
+      if (trace.planState !== 'READY_TO_ACT') continue;
+      if (trace.exit) this.invalidatePlan(trace, 'EDGE_GONE', trace.exit.firstExitReason);
+      else this.validatePlan(trace);
+    }
   }
 }
+
+function deepFreeze(value) { if (value && typeof value === 'object') { Object.values(value).forEach(deepFreeze); Object.freeze(value); } return value; }
 
 function keyOfFromIdentity(i) { return JSON.stringify([i.provider, i.bookmakerSlug, i.providerEventId, String(i.marketId), i.normalizedTeams.home, i.normalizedTeams.away, i.startsAt]); }

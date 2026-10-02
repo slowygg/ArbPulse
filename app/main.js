@@ -231,6 +231,7 @@ shadowEngine = new ShadowEngine({
   getMarkets: () => polymarketConnector.getCachedMarkets?.() ?? [],
   getBook: (tokenId) => polymarketConnector.getCachedOrderBook?.(tokenId),
   calculateDrafts: (quotes, books, now) => detector.buildDrafts(quotes, books, now),
+  linkSnapshot: (snapshot) => evidenceJournal.captureSignalReference(snapshot, snapshot.decisionAt),
   sourceConnected: () => {
     const b = bookmakerConnector.getStatus?.(), p = polymarketConnector.getStatus?.();
     return b?.connected === true && b.streamNeedsResync !== true && p?.connected === true && p.streamNeedsResync !== true;
@@ -238,6 +239,7 @@ shadowEngine = new ShadowEngine({
   emit: (type, payload) => {
     const event = evidenceJournal.observeShadowEvent(type, payload);
     if (type === 'SHADOW_EXECUTION') broadcast({ type: 'shadow-alert', data: payload });
+    if ((type === 'READY_TO_ACT' && event?.eventId) || type === 'PLAN_INVALIDATED') broadcast({ type: 'shadow-plan', data: payload });
     return event;
   }
 });
@@ -722,8 +724,13 @@ async function handleApi(request, response, url) {
   if (request.method === 'POST' && opportunityVerifyMatch) {
     if (settings.paperMode !== true || settings.liveTradingEnabled === true || settings.autoExecution === true) return json(response, 409, { error: 'PAPER_MODE_REQUIRED' });
     const id = decodeURIComponent(opportunityVerifyMatch[1]);
-    const opportunity = await detector.revalidate(id);
-    return opportunity ? json(response, 200, { opportunity, verifiedAt: Date.now(), revalidated: true }) : json(response, 404, { error: 'OPPORTUNITY_GONE', message: 'Opportunity is no longer available.' });
+    let verification = shadowEngine.verifyById(id);
+    if (verification.reason === 'EDGE_GONE') {
+      const previous = detector.get(id);
+      if (previous) verification = shadowEngine.verifyById(previous.matchKey);
+    }
+    if (!verification.pass) return json(response, verification.reason === 'EDGE_GONE' ? 404 : 409, { error: verification.reason, verification, message: verification.detail });
+    return json(response, 200, { opportunity: { ...verification.snapshot, id }, verifiedAt: Date.now(), revalidated: true, verification });
   }
   if (request.method === 'GET' && opportunityMatch) {
     const opportunity = detector.get(decodeURIComponent(opportunityMatch[1]));
