@@ -9,7 +9,10 @@ export function validateReferentialIntegrity(events = []) {
     if (event.eventType === 'TELEGRAM_ALERT_ATTEMPT' && event.payload?.signalId) attempts.set(event.eventId, event);
   }
   for (const event of events) {
-    const payload = event.payload ?? {};
+    const root = event.payload ?? {};
+    const payloads = [root, root.snapshot, root.before, root.after].filter(Boolean);
+    for (const raw of payloads) {
+    const payload = { ...raw, eventId: raw.providerEventId ?? raw.eventId, bookmaker: typeof raw.bookmaker === 'object' ? raw.bookmaker.name : raw.bookmaker, outcomeKey: raw.bookmakerOutcomeKey ?? raw.bookmaker?.outcomeKey ?? raw.outcomeKey, tokenId: raw.polymarket?.tokenId ?? raw.tokenId };
     if (payload.bookmakerQuoteEventId) {
       const quote = quotes.get(payload.bookmakerQuoteEventId);
       if (!quote) reasons.push({ eventId: event.eventId, reasons: ['missing bookmakerQuoteEventId reference'] });
@@ -32,6 +35,7 @@ export function validateReferentialIntegrity(events = []) {
       if (!attempt) reasons.push({ eventId: event.eventId, reasons: ['missing telegramAlertAttemptEventId reference'] });
       else if (!same(payload.signalId, attempt.payload?.signalId)) reasons.push({ eventId: event.eventId, reasons: ['signalId mismatch with Telegram attempt'] });
       else if (payload.bookmakerQuoteEventId && !same(payload.bookmakerQuoteEventId, attempt.payload?.bookmakerQuoteEventId)) reasons.push({ eventId: event.eventId, reasons: ['bookmaker quote mismatch with Telegram attempt'] });
+    }
     }
   }
   return reasons;

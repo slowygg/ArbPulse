@@ -38,11 +38,12 @@ function matchedEventIdentity(record) {
 }
 
 export class OpportunityDetector {
-  constructor({ bookmakerConnector, polymarketConnector, repository, getSettings }) {
+  constructor({ bookmakerConnector, polymarketConnector, repository, getSettings, onDecision = null }) {
     this.bookmakerConnector = bookmakerConnector;
     this.polymarketConnector = polymarketConnector;
     this.repository = repository;
     this.getSettings = getSettings;
+    this.onDecision = onDecision;
     this.current = new Map();
     this.sourceEvents = { bookmaker: [], polymarket: [], commonEventCount: 0 };
     this.lastDiagnosticsSyncAt = 0;
@@ -87,14 +88,14 @@ export class OpportunityDetector {
       const bookmakerQuotes = await this.bookmakerConnector.getQuotes({ events: orderbooks });
       incrementFunnelCounter('bookmakerQuotesFetched', bookmakerQuotes.length);
 
-      for (const quote of bookmakerQuotes) this.repository.recordQuote(quote.bookmakerName ?? this.bookmakerConnector.name, quote);
-      for (const book of orderbooks) this.repository.recordOrderBook(book);
-
       const now = Date.now();
       const settings = this.getSettings();
       const workTiming = {};
       const drafts = this.buildDrafts(bookmakerQuotes, orderbooks, now, workTiming);
       const draftsBuiltAt = Date.now();
+      this.onDecision?.({ quotes: bookmakerQuotes, books: orderbooks, drafts, now, scope: 'full' });
+      for (const quote of bookmakerQuotes) this.repository.recordQuote(quote.bookmakerName ?? this.bookmakerConnector.name, quote);
+      for (const book of orderbooks) this.repository.recordOrderBook(book);
       const disappearanceGraceMs = Math.max(settings.maxQuoteAgeMs * 3, 3_000);
       const trackedOpportunities = this.repository.syncOpportunities(drafts, now, { disappearanceGraceMs });
       const criticalPersistenceFinishedAt = Date.now();
@@ -286,6 +287,7 @@ export class OpportunityDetector {
           bookmakerQuoteEventId: quote.quoteEventId ?? null,
           marketId: orderbook.id,
           polymarketEventId: orderbook.eventId ?? null,
+          polymarketMarketId: orderbook.marketId ?? orderbook.conditionId ?? orderbook.id?.split(':')[0] ?? null,
           sport: quote.sport,
           sportId: quote.sportId ?? null,
           discipline: quote.discipline ?? null,
@@ -330,6 +332,8 @@ export class OpportunityDetector {
             independentQuoteVerified: verification.verified,
             orientationVerified: quote.orientationVerified === true,
             orientationEvidence: quote.orientationEvidence ?? 'NONE',
+            orientationObservationId: quote.orientationObservationId ?? null,
+            orientationVerifiedAt: quote.orientationVerifiedAt ?? null,
             orientationConflict: quote.orientationConflict ?? null,
             explicitOutcomeLabels: quote.explicitOutcomeLabels === true,
             providerOutcomeRole: quote.providerOutcomeRole ?? null,
@@ -341,6 +345,7 @@ export class OpportunityDetector {
           observedTimestamps: { bookmaker: sourceTime(quote), polymarket: sourceTime(orderbook) },
           receivedTimestamps: { bookmaker: finiteTimestamp(quote.receivedTimestamp), polymarket: finiteTimestamp(orderbook.receivedTimestamp) },
           ...calculation,
+          bookmakerStakeStepRub: quote.stakeStepRub,
           calculationState: calculation.state,
           status,
           reason

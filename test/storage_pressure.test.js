@@ -16,6 +16,20 @@ test('storage guard reports pressure without mutating files', () => {
   assert.equal(status.thresholdBytes, 200);
 });
 
+test('critical shadow evidence evicts queued telemetry without growing the bounded queue', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'shadow-priority-'));
+  const writer = new EvidenceJournalWriter({ file: join(directory, 'journal.jsonl'), maxQueue: 2 });
+  writer.writing = true; // Simulate a busy writer so the queue can saturate.
+  writer.append({ eventType: 'RUNTIME_HEALTH', sessionId: 's', payload: {} });
+  writer.append({ eventType: 'EVENT_PREPARED', sessionId: 's', payload: {} });
+  assert.ok(writer.append({ eventType: 'SHADOW_EXECUTION', sessionId: 's', payload: {} }));
+  assert.deepEqual(writer.queue.map((e) => e.eventType), ['EVENT_PREPARED', 'SHADOW_EXECUTION']);
+  assert.equal(writer.metrics().queueDepth, 2);
+  assert.equal(writer.metrics().suppressionReasons.CRITICAL_PRIORITY, 1);
+  writer.writing = false;
+  await writer.close();
+});
+
 test('writer suppresses ephemeral telemetry under pressure but preserves critical evidence', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'evidence-pressure-'));
   const file = join(directory, 'journal.jsonl');

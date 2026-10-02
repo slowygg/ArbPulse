@@ -1,6 +1,6 @@
 const finiteTime = (value) => Number.isFinite(Number(value)) && Number(value) > 0 ? Number(value) : null;
 
-const quoteIdentity = (quote) => String(quote?.quoteEventId ?? quote?.id ?? `${quote?.providerEventId ?? ''}|${quote?.bookmakerSlug ?? quote?.bookmakerName ?? ''}|${quote?.outcomeId ?? quote?.providerOutcomeKey ?? quote?.outcome ?? ''}`);
+const quoteIdentity = (quote) => String(quote?.id ?? `${quote?.providerEventId ?? ''}|${quote?.bookmakerSlug ?? quote?.bookmakerName ?? ''}|${quote?.outcomeId ?? quote?.providerOutcomeKey ?? quote?.outcome ?? ''}`);
 
 export function mergeRealtimeTriggers(current = null, incoming = {}) {
   const next = current ? {

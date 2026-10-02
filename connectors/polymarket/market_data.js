@@ -34,7 +34,9 @@ export function mapGammaMarket(market) {
   const startsAt = market.gameStartTime ?? market.game_start_time ?? event.gameStartTime ?? market.startDate ?? market.endDate ?? new Date().toISOString();
   const marketType = market.sportsMarketType ?? market.sports_market_type ?? market.marketType ?? 'winner';
   return tokenIds.map((tokenId, index) => ({
-    id: `${market.id}:${tokenId}`, eventId: String(market.id), sport: String(sport), league: String(league), homeTeam: String(homeTeam), awayTeam: String(awayTeam), startsAt,
+    id: `${market.id}:${tokenId}`, eventId: String(event.id ?? market.id), marketId: String(market.id),
+    eventIdentitySource: event.id ? 'GAMMA_EVENT_ID' : 'LEGACY_MARKET_ID',
+    sport: String(sport), league: String(league), homeTeam: String(homeTeam), awayTeam: String(awayTeam), startsAt,
     market: String(marketType), outcome: String(outcomes[index]), tokenId: String(tokenId), conditionId: String(market.conditionId), slug: market.slug ?? null, source: 'polymarket-live'
   }));
 }

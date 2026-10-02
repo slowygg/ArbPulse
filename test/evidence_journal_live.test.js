@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { LiveEvidenceJournal } from '../evidence/live_journal.js';
 import { readJournal } from '../evidence/reader.js';
 import { buildReplayCoverage, buildSignalLatency } from '../evidence/reports.js';
+import { validateReferentialIntegrity } from '../evidence/validator.js';
 
 test('persists one immutable READY snapshot and retains it after disappearance', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'evidence-ready-'));
@@ -13,6 +14,7 @@ test('persists one immutable READY snapshot and retains it after disappearance',
   const journal = new LiveEvidenceJournal({ enabled: true, sessionId: 'ready', directory, now: () => now });
   const candidate = {
     id: 'C-READY', providerEventId: 'EVT-1', homeTeam: 'A', awayTeam: 'B', phase: 'LIVE',
+    polymarketEventId: 'PM-EVT', marketId: 'PM-MKT', bestAsk: 0.5,
     status: 'UNVERIFIED_MAPPING', calculationState: 'EXECUTABLE', rawArbRoiPct: 5,
     sourceTimestamps: { bookmaker: now - 1000, polymarket: now - 900 },
     receivedTimestamps: { bookmaker: now - 900, polymarket: now - 800 }, bookmakerOutcomeKey: 'w1',
@@ -28,9 +30,32 @@ test('persists one immutable READY snapshot and retains it after disappearance',
   assert.equal(ready.eventType, undefined);
   assert.equal(ready.candidateId, 'C-READY');
   assert.equal(ready.remainingBlockers[0], 'UNVERIFIED_MAPPING');
+  assert.equal(ready.snapshot.bookmaker.outcome, null);
+  assert.equal(ready.snapshot.polymarketEventId, 'PM-EVT');
+  ready.snapshot.bookmaker.odds = 99;
+  assert.equal(journal.latestReadySnapshot().snapshot.bookmaker.odds, 2);
   await journal.close();
   const text = await readFile(join(directory, 'ready.jsonl'), 'utf8');
   assert.equal(text.trim().split('\n').map((line) => JSON.parse(line)).filter((event) => event.eventType === 'MANUAL_VERIFICATION_READY').length, 1);
+});
+
+test('critical shadow snapshot persists exact references and is validated inside nested payload', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'evidence-shadow-'));
+  const journal = new LiveEvidenceJournal({ enabled: true, sessionId: 'shadow', directory, now: () => 100000 });
+  const q = { providerEventId: 'EVT', bookmakerSlug: 'pari', bookmakerName: 'PARI', providerOutcomeKey: 'w1', sourceTimestamp: 99000, receivedTimestamp: 99100, odds: 2 };
+  journal.observeQuoteVersions([q]);
+  const event = journal.observeShadowEvent('SHADOW_EXECUTION', { shadowId: 'S', snapshot: {
+    providerEventId: 'EVT', candidateId: 'C', bookmakerQuoteEventId: q.quoteEventId, bookmakerOutcomeKey: 'w1',
+    bookmaker: { name: 'PARI', slug: 'pari', odds: 2, orientationVerified: true, outcome: 'A' }, polymarket: { tokenId: 'T', outcome: 'B', asks: [{ price: 0.4, shares: 100 }] },
+    sourceTimestamps: { bookmaker: 99000, polymarket: 99200 }, receivedTimestamps: { bookmaker: 99100, polymarket: 99300 }, bestAsk: 0.4, decisionAt: 100000
+  } });
+  assert.equal(event.payload.snapshot.bookmakerQuoteEventId, q.quoteEventId);
+  assert.ok(event.payload.snapshot.polymarketBookEventId);
+  await journal.close();
+  const { events } = await readJournal(join(directory, 'shadow.jsonl'));
+  assert.deepEqual(validateReferentialIntegrity(events), []);
+  const altered = structuredClone(events); altered.find((e) => e.eventType === 'SHADOW_EXECUTION').payload.snapshot.providerEventId = 'OTHER';
+  assert.ok(validateReferentialIntegrity(altered).some((e) => e.reasons.includes('bookmaker quote eventId mismatch')));
 });
 import { normalizeTimeline } from '../scripts/replay-engine.js';
 import { TelegramNotifier } from '../notifications/telegram.js';

@@ -811,6 +811,14 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
     // This structural snapshot is intentionally passed only to the in-process
     // observer callback. It does not affect cache freshness or scan decisions.
     const winnerQuotes = this.recordWinnerQuoteObservations(cachedMatch, message, receivedAt);
+    // The PM-triggered hot path must see the just-applied WS version rather
+    // than the previous REST/full-scan snapshot. Replace this event atomically,
+    // including removal of suspended outcomes. Keep the same quote objects so
+    // the observer's immutable quoteEventId is preserved in this cache.
+    if (cachedMatch) this.lastNormalizedQuotes = [
+      ...this.lastNormalizedQuotes.filter((quote) => String(quote.providerEventId) !== matchId),
+      ...winnerQuotes
+    ];
     const quoteNormalizedAt = Date.now();
     try { this.onOddsDelta?.({ receivedAt, cacheMutatedAt, quoteNormalizedAt, ...timing, winnerQuotes }); } catch { /* Refresh scheduling must not disrupt the stream. */ }
   }

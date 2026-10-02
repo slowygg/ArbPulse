@@ -10,7 +10,7 @@ test('maps a Gamma sports moneyline market into neutral outcome markets', () => 
   });
   assert.equal(result.length, 2);
   assert.deepEqual(result[0], {
-    id: '703257:token-spirit', eventId: '703257', sport: 'esports', league: 'CS2', homeTeam: 'Team Spirit', awayTeam: 'NAVI',
+    id: '703257:token-spirit', eventId: '703257', marketId: '703257', eventIdentitySource: 'LEGACY_MARKET_ID', sport: 'esports', league: 'CS2', homeTeam: 'Team Spirit', awayTeam: 'NAVI',
     startsAt: '2026-09-23T18:00:00.000Z', market: 'moneyline', outcome: 'Team Spirit', tokenId: 'token-spirit', conditionId: '0xcondition', slug: 'cs2-spirit-navi-2026-09-23', source: 'polymarket-live'
   });
 });

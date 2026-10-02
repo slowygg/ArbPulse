@@ -1,5 +1,7 @@
 import { join, resolve } from 'node:path';
 import { EvidenceJournalWriter } from './writer.js';
+import { manualVerificationReady } from '../opportunities/manual_verification_ready.js';
+import { normalizeTeamName } from '../normalization/teams.js';
 
 // null/undefined/'' mean "no value", not zero, so timestamps and prices are
 // never silently coerced into 0 (which would fabricate a receipt time).
@@ -38,21 +40,29 @@ function opportunitySnapshot(candidate, now, depthLevels) {
   const asks = safeArray(candidate?.polymarket?.asks, depthLevels).map((ask) => ({ price: finite(ask?.price), size: finite(ask?.size ?? ask?.shares) }));
   const bestAsk = finite(candidate?.bestAsk) ?? asks.reduce((best, ask) => best === null || (ask.price !== null && ask.price < best) ? ask.price : best, null);
   return {
-    candidateId: candidateKey(candidate), eventId: candidate?.providerEventId ?? candidate?.eventId ?? null, candidateEventId: candidate?.eventId ?? null, marketId: candidate?.marketId ?? null,
+    candidateId: candidateKey(candidate), signalId: candidate?.signalId ?? null,
+    provider: candidate?.bookmaker?.sourceName ?? 'api-sport',
+    eventId: candidate?.providerEventId ?? candidate?.eventId ?? null, candidateEventId: candidate?.eventId ?? null,
+    polymarketEventId: candidate?.polymarketEventId ?? null, marketId: candidate?.marketId ?? null,
+    bookmakerMarketId: candidate?.bookmakerMarketId ?? null, bookmakerLink: candidate?.bookmakerLink ?? null,
     bookmakerQuoteEventId: candidate?.bookmakerQuoteEventId ?? candidate?.bookmaker?.quoteEventId ?? null,
     polymarketBookEventId: candidate?.polymarketBookEventId ?? candidate?.polymarket?.bookEventId ?? null,
     sport: candidate?.sport ?? null, discipline: candidate?.discipline ?? null, phase: phaseOf(candidate),
     teams: { home: candidate?.homeTeam ?? null, away: candidate?.awayTeam ?? null },
+    normalizedTeams: { home: normalizeTeamName(candidate?.homeTeam), away: normalizeTeamName(candidate?.awayTeam) },
     marketType: candidate?.marketType ?? null, status: candidate?.status ?? null, lifecycleStatus: candidate?.lifecycleStatus ?? null,
     blockReason: candidate?.blockReason ?? candidate?.reason ?? null,
     orientationVerified: candidate?.bookmaker?.orientationVerified === true || candidate?.orientationVerified === true,
     orientationEvidence: candidate?.bookmaker?.orientationEvidence ?? candidate?.orientationEvidence ?? 'NONE',
     bookmaker: {
       name: candidate?.bookmaker?.name ?? null, slug: candidate?.bookmaker?.slug ?? null,
-      outcome: candidate?.bookmaker?.outcome ?? null, outcomeKey: candidate?.bookmakerOutcomeKey ?? candidate?.bookmaker?.outcomeKey ?? candidate?.bookmaker?.outcomeId ?? null, odds: finite(candidate?.bookmaker?.odds),
+      outcome: (candidate?.bookmaker?.orientationVerified === true || candidate?.orientationVerified === true) ? candidate?.bookmaker?.outcome ?? null : null,
+      proposedOutcome: candidate?.bookmaker?.outcome ?? null,
+      outcomeKey: candidate?.bookmakerOutcomeKey ?? candidate?.bookmaker?.outcomeKey ?? candidate?.bookmaker?.outcomeId ?? null, odds: finite(candidate?.bookmaker?.odds),
       sourceTimestamp: bookmakerTimestamp, observedAt: bookmakerReceived, ageMs: bookmakerAgeMs
     },
     polymarket: {
+      eventId: candidate?.polymarketEventId ?? null, marketId: candidate?.polymarketMarketId ?? candidate?.marketId ?? null,
       tokenId: candidate?.polymarket?.tokenId ?? null, outcome: candidate?.polymarket?.outcome ?? null, bestAsk,
       sourceTimestamp: polymarketTimestamp, observedAt: polymarketReceived, ageMs: polymarketAgeMs,
       asks, depthLevelsCaptured: asks.length, depthCaptureLimit: depthLevels,
@@ -149,7 +159,7 @@ export class LiveEvidenceJournal {
     this.quoteIndex = new Map();
     this.polymarketIndex = new Map();
     this.candidates = new Map();
-    this.readySnapshots = new Map();
+    this.latestReady = null;
     this.failures = 0;
     this.lastFailure = null;
     this.lastHealthAt = null;
@@ -387,7 +397,7 @@ export class LiveEvidenceJournal {
     return observed;
   }
 
-  observeOpportunities(opportunities = [], { health = null, baseline = null, now = this.now() } = {}) {
+  observeOpportunities(opportunities = [], { health = null, baseline = null, now = this.now(), settings = {} } = {}) {
     this.observeRuntimeHealth(health, { baseline });
     const visible = new Set();
     for (const candidate of opportunities) {
@@ -431,18 +441,17 @@ export class LiveEvidenceJournal {
       if (positive && wasPositive && changed) this.record('RAW_ARB_UPDATED', snapshot, { source: 'arbitrage', key: `raw:${id}` });
       if (!positive && wasPositive) this.record('RAW_ARB_EXITED', snapshot, { source: 'arbitrage' });
       if (snapshot.status === 'UNVERIFIED_MAPPING') this.record('CANDIDATE_BLOCKED', snapshot, { source: 'safety', key: `blocked:${id}`, signature: blockerSignature(snapshot) });
-      const ready = snapshot.status === 'UNVERIFIED_MAPPING' && snapshot.calculationState === 'EXECUTABLE'
-        && snapshot.freshBoth && snapshot.polymarket?.tokenId && snapshot.bookmaker?.outcomeKey;
-      const previousReady = previous?.ready === true;
+      const ready = Boolean(manualVerificationReady(candidate, { ...settings, now }));
+      const previousReady = previous?.ready === true && !previous?.disappeared;
       const readySignature = compact({ bookmakerQuoteEventId: snapshot.bookmakerQuoteEventId, polymarketBookEventId: snapshot.polymarketBookEventId, rawArbRoiPct: snapshot.rawArbRoiPct, vwap: snapshot.vwap, guaranteedProfitRub: snapshot.guaranteedProfitRub });
-      if (ready && (!previousReady || previous.readySignature !== readySignature)) {
+      if (ready && !previousReady) {
         const immutableReadyEvidenceId = `ready:${this.sessionId}:${id}:${snapshot.bookmakerQuoteEventId ?? 'book'}:${snapshot.polymarketBookEventId ?? 'pm'}`;
         const event = this.recordEvent('MANUAL_VERIFICATION_READY', {
           immutableReadyEvidenceId, candidateId: id, signalId: snapshot.signalId ?? null,
-          provider: snapshot.bookmaker?.name ?? null, providerEventId: snapshot.eventId,
-          snapshot, tReady: now, remainingBlockers: ['UNVERIFIED_MAPPING']
+          provider: snapshot.provider, providerEventId: snapshot.eventId,
+          historicalOnly: true, snapshot, tReady: now, remainingBlockers: ['UNVERIFIED_MAPPING']
         }, { source: 'opportunity-detector', key: `ready:${id}:${readySignature}`, signature: readySignature, recordedAt: now, eventId: immutableReadyEvidenceId });
-        if (event?.eventId) this.readySnapshots.set(id, { ...event.payload, eventId: event.eventId, recordedAt: event.recordedAt });
+        if (event?.eventId) this.latestReady = JSON.parse(JSON.stringify({ ...event.payload, eventId: event.eventId, recordedAt: event.recordedAt }));
       }
       if (first || previous.snapshot.orientationVerified !== snapshot.orientationVerified || previous.snapshot.orientationEvidence !== snapshot.orientationEvidence) this.record('ORIENTATION_EVIDENCE_CHANGED', { candidateId: id, orientationVerified: snapshot.orientationVerified, orientationEvidence: snapshot.orientationEvidence, phase: snapshot.phase }, { source: 'orientation', key: `orientation:${id}` });
       this.candidates.set(id, { snapshot, positive, signature: snapshotSignature, ready, readySignature: ready ? readySignature : null });
@@ -459,7 +468,16 @@ export class LiveEvidenceJournal {
   }
 
   latestReadySnapshot() {
-    return [...this.readySnapshots.values()].sort((a, b) => Number(b.recordedAt) - Number(a.recordedAt))[0] ?? null;
+    return this.latestReady ? structuredClone(this.latestReady) : null;
+  }
+
+  observeShadowEvent(eventType, payload) {
+    const pinned = structuredClone(payload);
+    for (const key of ['snapshot', 'before', 'after']) {
+      if (!pinned[key]?.bookmaker) continue;
+      Object.assign(pinned[key], this.captureSignalReference(pinned[key], pinned[key].decisionAt ?? this.now()));
+    }
+    return this.recordEvent(eventType, pinned, { source: 'shadow-engine' });
   }
 
   observeTelegram(event, payload) {

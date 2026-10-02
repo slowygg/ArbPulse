@@ -40,6 +40,22 @@ const match = {
   }
 };
 
+test('WS delta updates current normalized cache before PM recalculation and preserves immutable quote id', () => {
+  const connector = new ApiSportBookmakerConnector({ bookmakers: ['melbet'], onOddsDelta: ({ winnerQuotes }) => {
+    winnerQuotes[0].quoteEventId = 'IMMUTABLE-Q';
+  } });
+  const current = structuredClone(match);
+  connector.streamMatches.set(String(current.id), current);
+  connector.recordWsOddsDeltaTiming({ matchId: current.id }, 10000);
+  const cache = connector.getNormalizedQuotes();
+  assert.equal(cache.length, 2);
+  assert.equal(cache[0].quoteEventId, 'IMMUTABLE-Q');
+  assert.equal(cache[0].sourceTimestamp, 1000);
+  current.oddsBk.melbet.isBettingActive = false;
+  connector.recordWsOddsDeltaTiming({ matchId: current.id }, 10001);
+  assert.equal(connector.getNormalizedQuotes().length, 0, 'suspended board removes old quotes');
+});
+
 test('API-Sport maps a Counter-Strike event into the neutral event schema', () => {
   assert.deepEqual(mapApiSportEvent(match), {
     id: 'api-sport:17139693',

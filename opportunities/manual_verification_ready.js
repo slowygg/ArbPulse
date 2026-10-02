@@ -1,4 +1,5 @@
 const finite = (value) => {
+  if (value === null || value === undefined || value === '') return null;
   const number = Number(value);
   return Number.isFinite(number) ? number : null;
 };
@@ -10,7 +11,7 @@ const sourceAge = (now, timestamp) => {
 
 // This is a presentation-only readiness marker. It never verifies orientation
 // and is emitted only when the calculator was otherwise executable.
-export function manualVerificationReady(item, { now = Date.now(), maxQuoteAgeMs = 15_000 } = {}) {
+export function manualVerificationReady(item, { now = Date.now(), maxQuoteAgeMs = 15_000, minOpportunityEdge = 0.03 } = {}) {
   const bookmakerSourceTimestamp = finite(item?.sourceTimestamps?.bookmaker ?? item?.observedTimestamps?.bookmaker);
   const polymarketSourceTimestamp = finite(item?.sourceTimestamps?.polymarket ?? item?.observedTimestamps?.polymarket);
   const bookmakerSourceAgeMs = sourceAge(now, bookmakerSourceTimestamp);
@@ -21,6 +22,7 @@ export function manualVerificationReady(item, { now = Date.now(), maxQuoteAgeMs 
     && item?.calculationState === 'EXECUTABLE'
     && freshBoth
     && finite(item?.rawArbRoiPct) !== null
+    && finite(item?.rawArbRoiPct) >= minOpportunityEdge * 100
     && finite(item?.bookmaker?.odds) !== null
     && finite(item?.bestAsk ?? item?.vwap) !== null
     && finite(item?.vwap) !== null

@@ -15,6 +15,8 @@ import { EvidenceStoreMaintenance } from '../storage/evidence_store_maintenance.
 import { StoragePressureGuard } from '../storage/disk_guard.js';
 import { resolveTelegramAlertPolicy } from '../notifications/alert_policy.js';
 import { manualVerificationReady } from '../opportunities/manual_verification_ready.js';
+import { ShadowEngine } from '../opportunities/shadow_engine.js';
+import { summarizeShadowReport } from '../opportunities/shadow_report.js';
 
 loadDotEnv();
 
@@ -98,6 +100,7 @@ const evidenceJournal = new LiveEvidenceJournal({
 const marathonOrientationStore = new MarathonOrientationStore();
 const bookmakerOrientationStore = new BookmakerOrientationStore();
 let polymarketRefreshScheduler = null;
+let shadowEngine = null;
 const apiSportConnector = new ApiSportBookmakerConnector({
   apiKey: settings.apiSportApiKey,
   bookmakers: settings.apiSportBookmakers,
@@ -119,6 +122,8 @@ const apiSportConnector = new ApiSportBookmakerConnector({
   onOddsDelta: (timing) => {
     // Observe the already-applied delta without altering its freshness or scan.
     evidenceJournal.observeQuoteVersions(timing.winnerQuotes, timing);
+    try { shadowEngine?.sourceChanged({ source: 'bookmaker', quotes: timing.winnerQuotes, deltaReceivedAt: timing.frameReceivedAt ?? timing.receivedAt }); }
+    catch (error) { evidenceJournal.observeError('shadow-bookmaker', error); }
     wsOddsRefreshScheduler.notify(timing);
   }
 });
@@ -127,7 +132,11 @@ const polymarketConnector = settings.polymarketMode === 'live'
   ? new PolymarketPublicMarketDataConnector({
     marketLimit: settings.polymarketMarketLimit,
     webSocketFactory: (url) => new WebSocket(url),
-    onOrderBookUpdate: (timing) => polymarketRefreshScheduler?.notify(timing)
+    onOrderBookUpdate: (timing) => {
+      try { shadowEngine?.sourceChanged({ source: 'polymarket', tokenIds: (timing.changes ?? []).map((c) => c.tokenId), deltaReceivedAt: timing.frameReceivedAt ?? timing.receivedAt }); }
+      catch (error) { evidenceJournal.observeError('shadow-polymarket', error); }
+      polymarketRefreshScheduler?.notify(timing);
+    }
   })
   : new MockPolymarketMarketDataConnector();
 const polymarketTrader = new PolymarketTrader({
@@ -205,6 +214,32 @@ const notifier = new TelegramNotifier({
   }
 });
 const detector = new OpportunityDetector({ bookmakerConnector, polymarketConnector, repository, getSettings: () => settings });
+shadowEngine = new ShadowEngine({
+  getSettings: () => settings,
+  getQuotes: () => bookmakerConnector.getNormalizedQuotes?.() ?? [],
+  getMarkets: () => polymarketConnector.getCachedMarkets?.() ?? [],
+  getBook: (tokenId) => polymarketConnector.getCachedOrderBook?.(tokenId),
+  calculateDrafts: (quotes, books, now) => detector.buildDrafts(quotes, books, now),
+  sourceConnected: () => {
+    const b = bookmakerConnector.getStatus?.(), p = polymarketConnector.getStatus?.();
+    return b?.connected === true && b.streamNeedsResync !== true && p?.connected === true && p.streamNeedsResync !== true;
+  },
+  emit: (type, payload) => {
+    const event = evidenceJournal.observeShadowEvent(type, payload);
+    if (type === 'SHADOW_EXECUTION') broadcast({ type: 'shadow-alert', data: payload });
+    return event;
+  }
+});
+detector.onDecision = () => {
+  try { shadowEngine.prepare(); shadowEngine.evaluate(new Set(shadowEngine.prepared.keys())); }
+  catch (error) { evidenceJournal.observeError('shadow-preparation', error); }
+};
+// Cached checkpoint evaluation performs no requests and never substitutes the
+// checkpoint time for the provider source timestamp.
+const shadowCheckpointTimer = setInterval(() => {
+  try { shadowEngine.tick(); } catch (error) { evidenceJournal.observeError('shadow-checkpoint', error); }
+}, 50);
+shadowCheckpointTimer.unref();
 const executionEngine = new ExecutionEngine({ detector, repository, getSettings: () => settings, polymarketTrader });
 const initialBookmakerStatus = bookmakerConnector.getStatus?.() ?? null;
 evidenceJournal.start({
@@ -231,7 +266,7 @@ const isPositiveOpportunity = (item) => item?.status === 'EXECUTABLE'
   : Number(item?.rawArbRoiPct) > 0;
 const publicOpportunities = (opportunities, now = Date.now()) => filterOpportunityFeed(opportunities.filter(isPositiveOpportunity), settings.minOpportunityEdge)
   .map((item) => {
-    const manualVerification = manualVerificationReady(item, { now, maxQuoteAgeMs: settings.maxQuoteAgeMs });
+    const manualVerification = manualVerificationReady(item, { now, maxQuoteAgeMs: settings.maxQuoteAgeMs, minOpportunityEdge: settings.minOpportunityEdge });
     return manualVerification ? { ...item, manualVerificationStatus: manualVerification.status, manualVerification } : item;
   });
 const OPPORTUNITY_HISTORY_RETENTION_MS = 30_000;
@@ -312,6 +347,7 @@ async function performRefreshAndBroadcast({ wsOddsTrigger = null, polymarketTrig
       polymarketTokenIds: polymarketTrigger?.changes?.map((change) => change.tokenId)
     });
     evidenceJournal.observeOpportunities(opportunities, {
+      settings,
       health: {
         bookmaker: bookmakerConnector.getStatus?.() ?? null,
         polymarket: polymarketConnector.getStatus?.() ?? null,
@@ -348,8 +384,8 @@ function refreshAndBroadcast({ wsOddsTrigger = null, polymarketTrigger = null } 
 
 const mergeApiSportDelta = (previous, next) => {
   const quotes = new Map();
-  for (const quote of previous?.winnerQuotes ?? []) quotes.set(String(quote.quoteEventId ?? quote.id ?? `${quote.providerEventId}|${quote.providerOutcomeKey ?? quote.outcomeId ?? quote.outcome}`), quote);
-  for (const quote of next?.winnerQuotes ?? []) quotes.set(String(quote.quoteEventId ?? quote.id ?? `${quote.providerEventId}|${quote.providerOutcomeKey ?? quote.outcomeId ?? quote.outcome}`), quote);
+  for (const quote of previous?.winnerQuotes ?? []) quotes.set(String(quote.id ?? `${quote.providerEventId}|${quote.providerOutcomeKey ?? quote.outcomeId ?? quote.outcome}`), quote);
+  for (const quote of next?.winnerQuotes ?? []) quotes.set(String(quote.id ?? `${quote.providerEventId}|${quote.providerOutcomeKey ?? quote.outcomeId ?? quote.outcome}`), quote);
   return { ...previous, ...next, winnerQuotes: [...quotes.values()] };
 };
 const mergePolymarketDelta = (previous, next) => {
@@ -499,6 +535,19 @@ async function handleApi(request, response, url) {
   if (request.method === 'GET' && pathname === '/api/evidence/ready/latest') {
     const snapshot = evidenceJournal.latestReadySnapshot?.() ?? null;
     return snapshot ? json(response, 200, snapshot) : json(response, 404, { error: 'READY_SNAPSHOT_NOT_FOUND' });
+  }
+  if (request.method === 'GET' && pathname === '/api/shadow/report') return json(response, 200, shadowEngine.report());
+  if (request.method === 'GET' && pathname === '/api/shadow/summary') return json(response, 200, summarizeShadowReport(shadowEngine.report()));
+  if (request.method === 'GET' && pathname === '/api/preparation') return json(response, 200, shadowEngine.report().events);
+  if (request.method === 'GET' && pathname === '/api/shadow/workspace') {
+    const traces = shadowEngine.report().traces.filter((t) => t.shadow);
+    const trace = traces.at(-1) ?? null;
+    return json(response, 200, trace ? { ...trace, capitalScales: shadowEngine.capitalScales(trace.shadow.snapshot) } : null);
+  }
+  if (request.method === 'POST' && pathname === '/api/shadow/prepare') {
+    const payload = await readJson(request);
+    const plan = shadowEngine.prepareOrder(String(payload.shadowId ?? ''));
+    return json(response, plan.state === 'READY_TO_SUBMIT' ? 200 : 409, plan);
   }
   if (request.method === 'POST' && pathname === '/api/diagnostics/browser-timing') {
     const payload = await readJson(request);
@@ -763,6 +812,7 @@ let evidenceShutdownStarted = false;
 async function closeEvidenceJournal(reason) {
   if (evidenceShutdownStarted) return;
   evidenceShutdownStarted = true;
+  clearInterval(shadowCheckpointTimer);
   try { await evidenceJournal.close(reason); } catch { /* Journal failure cannot block shutdown. */ }
 }
 server.on('close', () => { void closeEvidenceJournal('server-close'); });
@@ -771,6 +821,13 @@ for (const signal of ['SIGINT', 'SIGTERM']) {
     void closeEvidenceJournal(signal).finally(() => server.close(() => process.exit(0)));
   });
 }
+// Private parent/child IPC for a bounded PAPER validation process. It exposes
+// no HTTP shutdown endpoint and is available only to the launching parent.
+process.on('message', (message) => {
+  if (message?.type !== 'paper-validation-stop' || !settings.paperMode || settings.liveTradingEnabled || settings.autoExecution) return;
+  for (const socket of wsClients) socket.destroy();
+  void closeEvidenceJournal('paper-validation-stop').finally(() => server.close(() => process.exit(0)));
+});
 // A process-level alert hard-disable is an operational safety boundary. Keep
 // the startup path gated as well as the notifier methods so persisted/runtime
 // preferences can never start Telegram polling when it is disabled.

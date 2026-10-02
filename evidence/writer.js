@@ -13,7 +13,14 @@ export class EvidenceJournalWriter {
   }
 
   append(input) {
-    if (this.queue.length >= this.maxQueue) { this.droppedEvents++; return false; }
+    if (this.queue.length >= this.maxQueue) {
+      // Critical transition evidence takes the slot of queued telemetry under
+      // saturation. Never grow the queue to preserve it.
+      const disposable = !EPHEMERAL_EVENT_TYPES.has(input.eventType)
+        ? this.queue.findIndex((event) => EPHEMERAL_EVENT_TYPES.has(event.eventType)) : -1;
+      if (disposable >= 0) { this.queue.splice(disposable, 1); this.suppressedEvents++; this.suppressionReasons.CRITICAL_PRIORITY = (this.suppressionReasons.CRITICAL_PRIORITY ?? 0) + 1; }
+      else { this.droppedEvents++; return false; }
+    }
     const event = buildEvent({ ...input, seq: input.seq ?? (++this.seq) });
     this.seq = Math.max(this.seq, event.seq);
     const ephemeral = EPHEMERAL_EVENT_TYPES.has(event.eventType);
