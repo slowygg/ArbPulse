@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { StoragePressureGuard } from '../storage/disk_guard.js';
 import { EvidenceJournalWriter } from '../evidence/writer.js';
 import { LiveEvidenceJournal } from '../evidence/live_journal.js';
+import { readJournal } from '../evidence/reader.js';
 
 test('storage guard reports pressure without mutating files', () => {
   const guard = new StoragePressureGuard({ path: 'data/arbpulse.sqlite', thresholdBytes: 200, statfs: () => ({ bavail: 100, bsize: 1 }), now: () => 10_000 });
@@ -46,4 +47,68 @@ test('unchanged lifecycle snapshots with only age changes are deduplicated', asy
   await journal.close();
   const text = await readFile(join(directory, 'dedupe.jsonl'), 'utf8');
   assert.equal((text.match(/CANDIDATE_UPDATED/g) ?? []).length, 0);
+});
+
+test('semantic lifecycle evidence keeps material calculator and blocker transitions but ignores volatile PM receipt time', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'evidence-semantic-'));
+  let now = 10_000;
+  const journal = new LiveEvidenceJournal({ enabled: true, sessionId: 'semantic', directory, now: () => now });
+  const base = {
+    id: 'candidate-semantic', eventId: 'event-semantic', marketId: 'market-semantic', phase: 'LIVE', status: 'UNVERIFIED_MAPPING', calculationState: 'EXECUTABLE',
+    homeTeam: 'Alpha', awayTeam: 'Bravo', rawArbRoiPct: 4.2, availableLiquidityUsdc: 100,
+    bookmaker: { name: 'MelBet', slug: 'melbet', outcome: 'Alpha', outcomeKey: 'w1', odds: 2.1 },
+    polymarket: { tokenId: 'token-semantic', outcome: 'Bravo', asks: [{ price: 0.44, size: 100 }], vwap: 0.44 },
+    sourceTimestamps: { bookmaker: 9_995, polymarket: 9_996 }, observedTimestamps: { bookmaker: 10_000, polymarket: 10_000 },
+    workingCapitalRub: 2000, bookmakerStakeRub: 1000, polymarketShares: 20, polymarketCostUsd: 8.8, polymarketCostRub: 733, guaranteedProfitRub: 80, previewRoiPct: 4
+  };
+  journal.observeOpportunities([base], { now });
+  now += 1_000;
+  // Only receipt/age telemetry moved. No lifecycle, blocked, or PM evidence is added.
+  journal.observeOpportunities([{ ...base, observedTimestamps: { bookmaker: 10_001, polymarket: 10_001 } }], { now });
+  now += 1_000;
+  // A materially different executable PM price must retain a new calculation snapshot.
+  journal.observeOpportunities([{ ...base, polymarket: { ...base.polymarket, asks: [{ price: 0.45, size: 100 }], vwap: 0.45 } }], { now });
+  now += 1_000;
+  // The transition out of the orientation block is evidence even with unchanged odds.
+  journal.observeOpportunities([{ ...base, status: 'EXECUTABLE', orientationVerified: true, orientationEvidence: 'MANUAL_EVENT_VERIFICATION' }], { now });
+  await journal.close();
+  const journalEvents = (await readJournal(join(directory, 'semantic.jsonl'))).events;
+  const text = await readFile(join(directory, 'semantic.jsonl'), 'utf8');
+  assert.equal(journalEvents.filter((event) => event.eventType === 'CANDIDATE_UPDATED').length, 2);
+  assert.equal(journalEvents.filter((event) => event.eventType === 'CANDIDATE_BLOCKED').length, 1);
+  assert.equal(journalEvents.filter((event) => event.eventType === 'POLYMARKET_BOOK_VERSION').length, 2);
+  assert.match(text, /MANUAL_EVENT_VERIFICATION/);
+  assert.match(text, /"status":"EXECUTABLE"/);
+});
+
+test('compact health records state changes immediately and otherwise samples periodically', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'evidence-health-'));
+  let now = 10_000;
+  const journal = new LiveEvidenceJournal({ enabled: true, sessionId: 'health', directory, now: () => now, healthIntervalMs: 30_000 });
+  const health = { bookmaker: { status: 'ONLINE', connected: true, transportConnected: true, streamSubscribed: true, streamReady: true, bookmakerCoverage: { MelBet: { configured: true, quotes: 10, freshQuotes: 0 } } }, polymarket: { status: 'ONLINE', connected: true, transportConnected: true, dataStatus: 'FRESH', freshBookCount: 5, staleBookCount: 1 }, notifications: { alertsEnabled: false, hardDisabled: true, commandPolling: false, telegramInbound: { lockStatus: 'DISABLED' } } };
+  journal.observeRuntimeHealth(health);
+  now += 1_000; journal.observeRuntimeHealth({ ...health, bookmaker: { ...health.bookmaker, wsFrames: 999 } });
+  now += 30_000; journal.observeRuntimeHealth(health);
+  now += 1_000; journal.observeRuntimeHealth({ ...health, bookmaker: { ...health.bookmaker, status: 'OFFLINE', connected: false } });
+  await journal.close();
+  const journalEvents = (await readJournal(join(directory, 'health.jsonl'))).events;
+  const text = await readFile(join(directory, 'health.jsonl'), 'utf8');
+  assert.equal(journalEvents.filter((event) => event.eventType === 'RUNTIME_HEALTH').length, 3);
+  assert.doesNotMatch(text, /wsFrames/);
+  assert.match(text, /"status":"OFFLINE"/);
+});
+
+test('scoped refreshes do not repeatedly journal the same candidate disappearance', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'evidence-disappeared-'));
+  let now = 10_000;
+  const journal = new LiveEvidenceJournal({ enabled: true, sessionId: 'disappeared', directory, now: () => now });
+  const candidate = { id: 'candidate-gone', eventId: 'event-gone', marketId: 'market-gone', phase: 'LIVE', status: 'STALE', bookmaker: { name: 'PARI', slug: 'pari', odds: 2, outcomeKey: 'w1' }, polymarket: { tokenId: 'token-gone', asks: [{ price: 0.4, size: 10 }] }, sourceTimestamps: { bookmaker: 9_000, polymarket: 9_000 }, observedTimestamps: { bookmaker: 9_000, polymarket: 9_000 } };
+  journal.observeOpportunities([candidate], { now });
+  now += 1_000; journal.observeOpportunities([], { now });
+  // A later scoped result can contain the candidate again, then omit it again.
+  now += 1_000; journal.observeOpportunities([candidate], { now });
+  now += 1_000; journal.observeOpportunities([], { now });
+  await journal.close();
+  const events = (await readJournal(join(directory, 'disappeared.jsonl'))).events;
+  assert.equal(events.filter((event) => event.eventType === 'CANDIDATE_DISAPPEARED').length, 1);
 });

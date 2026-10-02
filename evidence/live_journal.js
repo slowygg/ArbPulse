@@ -60,7 +60,13 @@ function opportunitySnapshot(candidate, now, depthLevels) {
     },
     freshBoth, rawArbRoiPct: finite(candidate?.rawArbRoiPct), executableGuaranteedRoiPct: finite(candidate?.executableGuaranteedRoiPct),
     executableGuaranteedProfit: finite(candidate?.executableGuaranteedProfit), totalCapitalRequired: finite(candidate?.totalCapitalRequired),
-    vwap: candidate?.polymarket?.vwap ?? candidate?.vwap ?? null,
+    calculationState: candidate?.calculationState ?? null,
+    availableLiquidityUsdc: finite(candidate?.availableLiquidityUsdc ?? candidate?.polymarket?.availableLiquidityUsdc),
+    workingCapitalRub: finite(candidate?.workingCapitalRub), bookmakerStakeRub: finite(candidate?.bookmakerStakeRub),
+    polymarketShares: finite(candidate?.polymarketShares), polymarketCostUsd: finite(candidate?.polymarketCostUsd ?? candidate?.polymarketCostUsdc),
+    polymarketCostRub: finite(candidate?.polymarketCostRub), guaranteedProfitRub: finite(candidate?.guaranteedProfitRub ?? candidate?.executableGuaranteedProfit),
+    previewRoiPct: finite(candidate?.previewRoiPct ?? candidate?.executableGuaranteedRoiPct),
+    vwap: finite(candidate?.polymarket?.vwap ?? candidate?.vwap),
     vwapAvailability: candidate?.polymarket?.vwap || candidate?.vwap ? 'AVAILABLE' : 'NOT_RECORDED'
   };
 }
@@ -68,10 +74,57 @@ function opportunitySnapshot(candidate, now, depthLevels) {
 function opportunityUpdateSignature(snapshot) {
   return compact({
     candidateId: snapshot.candidateId, eventId: snapshot.eventId, marketId: snapshot.marketId,
-    status: snapshot.status, lifecycleStatus: snapshot.lifecycleStatus, freshBoth: snapshot.freshBoth,
+    status: snapshot.status, lifecycleStatus: snapshot.lifecycleStatus, calculationState: snapshot.calculationState, freshBoth: snapshot.freshBoth,
     rawArbRoiPct: snapshot.rawArbRoiPct, orientationVerified: snapshot.orientationVerified, orientationEvidence: snapshot.orientationEvidence,
-    bookmaker: { odds: snapshot.bookmaker?.odds, outcomeKey: snapshot.bookmaker?.outcomeKey, sourceTimestamp: snapshot.bookmaker?.sourceTimestamp },
-    polymarket: { bestAsk: snapshot.polymarket?.bestAsk, sourceTimestamp: snapshot.polymarket?.sourceTimestamp, vwap: snapshot.vwap }
+    bookmaker: { quoteEventId: snapshot.bookmakerQuoteEventId, odds: snapshot.bookmaker?.odds, outcomeKey: snapshot.bookmaker?.outcomeKey, sourceTimestamp: snapshot.bookmaker?.sourceTimestamp },
+    // A new PM source timestamp by itself is receipt telemetry, not a new
+    // lifecycle state. The executable values below are what can change a
+    // calculation or its audit conclusion.
+    polymarket: { tokenId: snapshot.polymarket?.tokenId, bestAsk: snapshot.polymarket?.bestAsk, vwap: snapshot.vwap, availableLiquidityUsdc: snapshot.availableLiquidityUsdc },
+    sizing: { workingCapitalRub: snapshot.workingCapitalRub, bookmakerStakeRub: snapshot.bookmakerStakeRub, polymarketShares: snapshot.polymarketShares, polymarketCostUsd: snapshot.polymarketCostUsd, polymarketCostRub: snapshot.polymarketCostRub, guaranteedProfitRub: snapshot.guaranteedProfitRub, previewRoiPct: snapshot.previewRoiPct }
+  });
+}
+
+function blockerSignature(snapshot) {
+  return compact({
+    candidateId: snapshot.candidateId, status: snapshot.status, blockReason: snapshot.blockReason,
+    calculationState: snapshot.calculationState, freshBoth: snapshot.freshBoth,
+    orientationVerified: snapshot.orientationVerified, orientationEvidence: snapshot.orientationEvidence
+  });
+}
+
+function compactHealth(health) {
+  const bookmaker = health?.bookmaker ?? null;
+  const polymarket = health?.polymarket ?? null;
+  const notifications = health?.notifications ?? null;
+  const coverage = Object.fromEntries(Object.entries(bookmaker?.bookmakerCoverage ?? {}).map(([name, value]) => [name, {
+    status: value?.configured === false ? 'DISABLED' : (value?.freshQuotes > 0 ? 'FRESH' : 'STALE_OR_EMPTY'),
+    quotes: finite(value?.quotes), freshQuotes: finite(value?.freshQuotes)
+  }]));
+  return {
+    bookmaker: bookmaker ? {
+      status: bookmaker.status ?? null, connected: bookmaker.connected === true, transportConnected: bookmaker.transportConnected === true,
+      streamSubscribed: bookmaker.streamSubscribed === true, streamReady: bookmaker.streamReady === true, streamNeedsResync: bookmaker.streamNeedsResync === true,
+      lastErrorClass: bookmaker.lastErrorClass ?? null, coverage
+    } : null,
+    polymarket: polymarket ? {
+      status: polymarket.status ?? null, connected: polymarket.connected === true, transportConnected: polymarket.transportConnected === true,
+      dataStatus: polymarket.dataStatus ?? null, freshBookCount: finite(polymarket.freshBookCount), staleBookCount: finite(polymarket.staleBookCount),
+      lastError: polymarket.lastError ?? null
+    } : null,
+    notifications: notifications ? {
+      alertsEnabled: notifications.alertsEnabled === true, hardDisabled: notifications.hardDisabled === true,
+      commandPolling: notifications.commandPolling === true, inboundLockStatus: notifications.telegramInbound?.lockStatus ?? null
+    } : null,
+    storagePressure: health?.storage?.storagePressure === true ? true : false
+  };
+}
+
+function healthStateSignature(summary) {
+  return compact({
+    bookmaker: summary.bookmaker && { status: summary.bookmaker.status, connected: summary.bookmaker.connected, transportConnected: summary.bookmaker.transportConnected, streamSubscribed: summary.bookmaker.streamSubscribed, streamReady: summary.bookmaker.streamReady, streamNeedsResync: summary.bookmaker.streamNeedsResync, lastErrorClass: summary.bookmaker.lastErrorClass },
+    polymarket: summary.polymarket && { status: summary.polymarket.status, connected: summary.polymarket.connected, transportConnected: summary.polymarket.transportConnected, dataStatus: summary.polymarket.dataStatus, lastError: summary.polymarket.lastError },
+    notifications: summary.notifications, storagePressure: summary.storagePressure
   });
 }
 
@@ -80,12 +133,13 @@ function opportunityUpdateSignature(snapshot) {
  * already-produced in-memory values; it never fetches, scans, or sends.
  */
 export class LiveEvidenceJournal {
-  constructor({ enabled = false, sessionId, paperSoakSessionId = null, runtimePort = null, directory = resolve('data/evidence'), maxQueue = 2_000, maxEphemeralBytes = 256 * 1024 * 1024, depthLevels = 5, now = () => Date.now(), diskGuard = null, writer = null } = {}) {
+  constructor({ enabled = false, sessionId, paperSoakSessionId = null, runtimePort = null, directory = resolve('data/evidence'), maxQueue = 2_000, maxEphemeralBytes = 256 * 1024 * 1024, depthLevels = 5, healthIntervalMs = 30_000, now = () => Date.now(), diskGuard = null, writer = null } = {}) {
     this.enabled = enabled === true;
     this.sessionId = sessionId ?? `runtime-${new Date(now()).toISOString().replace(/[-:.TZ]/g, '').slice(0, 14)}`;
     this.paperSoakSessionId = paperSoakSessionId || null;
     this.runtimePort = runtimePort ?? null;
     this.depthLevels = Math.max(1, Math.min(20, Number(depthLevels) || 5));
+    this.healthIntervalMs = Math.max(1_000, Number(healthIntervalMs) || 30_000);
     this.now = now;
     this.writer = writer ?? new EvidenceJournalWriter({ file: join(directory, `${this.sessionId}.jsonl`), maxQueue, maxEphemeralBytes, diskGuard });
     this.started = false;
@@ -97,6 +151,8 @@ export class LiveEvidenceJournal {
     this.candidates = new Map();
     this.failures = 0;
     this.lastFailure = null;
+    this.lastHealthAt = null;
+    this.lastHealthState = null;
   }
 
   recordEvent(eventType, payload, { source = 'runtime', key = null, recordedAt = this.now(), signature = null } = {}) {
@@ -283,7 +339,18 @@ export class LiveEvidenceJournal {
   }
 
   observeRuntimeHealth(health, { baseline = null } = {}) {
-    return this.record('RUNTIME_HEALTH', { health, baseline }, { key: `health:${compact({ health, baseline })}` });
+    const now = this.now();
+    const summary = compactHealth(health);
+    const state = healthStateSignature(summary);
+    const changed = this.lastHealthState !== state;
+    const due = this.lastHealthAt === null || now - this.lastHealthAt >= this.healthIntervalMs;
+    if (!changed && !due) return false;
+    const event = this.record('RUNTIME_HEALTH', { health: summary, baseline }, {
+      key: changed ? 'health:state' : `health:periodic:${Math.floor(now / this.healthIntervalMs)}`,
+      signature: changed ? state : compact({ summary, baseline })
+    });
+    if (event) { this.lastHealthAt = now; this.lastHealthState = state; }
+    return event;
   }
 
   observeQuoteVersions(quotes = [], context = {}) {
@@ -324,12 +391,6 @@ export class LiveEvidenceJournal {
     const visible = new Set();
     for (const candidate of opportunities) {
       const snapshot = opportunitySnapshot(candidate, now, this.depthLevels);
-      const bookmakerPin = this.pinBookmakerQuote(snapshot, now);
-      const polymarketPin = this.pinPolymarketBook({ ...snapshot, bookmakerQuoteEventId: bookmakerPin.eventId }, now, bookmakerPin.eventId);
-      snapshot.bookmakerQuoteEventId = bookmakerPin.eventId;
-      snapshot.bookmakerQuoteLinkage = bookmakerPin.linkage;
-      snapshot.polymarketBookEventId = polymarketPin.eventId;
-      snapshot.polymarketBookLinkage = polymarketPin.linkage;
       const id = snapshot.candidateId;
       visible.add(id);
       const previous = this.candidates.get(id);
@@ -340,6 +401,19 @@ export class LiveEvidenceJournal {
       // recorded separately below.
       const snapshotSignature = opportunityUpdateSignature(snapshot);
       const changed = first || previous.signature !== snapshotSignature;
+      if (changed) {
+        const bookmakerPin = this.pinBookmakerQuote(snapshot, now);
+        const polymarketPin = this.pinPolymarketBook({ ...snapshot, bookmakerQuoteEventId: bookmakerPin.eventId }, now, bookmakerPin.eventId);
+        snapshot.bookmakerQuoteEventId = bookmakerPin.eventId;
+        snapshot.bookmakerQuoteLinkage = bookmakerPin.linkage;
+        snapshot.polymarketBookEventId = polymarketPin.eventId;
+        snapshot.polymarketBookLinkage = polymarketPin.linkage;
+      } else {
+        snapshot.bookmakerQuoteEventId = previous.snapshot.bookmakerQuoteEventId;
+        snapshot.bookmakerQuoteLinkage = previous.snapshot.bookmakerQuoteLinkage;
+        snapshot.polymarketBookEventId = previous.snapshot.polymarketBookEventId;
+        snapshot.polymarketBookLinkage = previous.snapshot.polymarketBookLinkage;
+      }
       if (first) {
         this.record('EVENT_MATCH_CREATED', { candidateId: id, eventId: snapshot.eventId, teams: snapshot.teams, sport: snapshot.sport, discipline: snapshot.discipline, phase: snapshot.phase }, { source: 'opportunity-detector', key: `event:${id}` });
         this.record('MARKET_MATCH_CREATED', { candidateId: id, eventId: snapshot.eventId, marketId: snapshot.marketId, marketType: snapshot.marketType, phase: snapshot.phase }, { source: 'opportunity-detector', key: `market:${id}` });
@@ -355,14 +429,18 @@ export class LiveEvidenceJournal {
       if (positive && !wasPositive) this.record('RAW_ARB_ENTERED', snapshot, { source: 'arbitrage' });
       if (positive && wasPositive && changed) this.record('RAW_ARB_UPDATED', snapshot, { source: 'arbitrage', key: `raw:${id}` });
       if (!positive && wasPositive) this.record('RAW_ARB_EXITED', snapshot, { source: 'arbitrage' });
-      if (snapshot.status === 'UNVERIFIED_MAPPING') this.record('CANDIDATE_BLOCKED', snapshot, { source: 'safety', key: `blocked:${id}` });
+      if (snapshot.status === 'UNVERIFIED_MAPPING') this.record('CANDIDATE_BLOCKED', snapshot, { source: 'safety', key: `blocked:${id}`, signature: blockerSignature(snapshot) });
       if (first || previous.snapshot.orientationVerified !== snapshot.orientationVerified || previous.snapshot.orientationEvidence !== snapshot.orientationEvidence) this.record('ORIENTATION_EVIDENCE_CHANGED', { candidateId: id, orientationVerified: snapshot.orientationVerified, orientationEvidence: snapshot.orientationEvidence, phase: snapshot.phase }, { source: 'orientation', key: `orientation:${id}` });
       this.candidates.set(id, { snapshot, positive, signature: snapshotSignature });
     }
     for (const [id, previous] of this.candidates) {
       if (visible.has(id) || previous.disappeared) continue;
       previous.disappeared = true;
-      this.record('CANDIDATE_DISAPPEARED', { candidateId: id, phase: previous.snapshot.phase, lastKnownStatus: previous.snapshot.status }, { source: 'opportunity-detector' });
+      const payload = { candidateId: id, phase: previous.snapshot.phase, lastKnownStatus: previous.snapshot.status };
+      // Scoped refreshes do not include unrelated candidates. Repeating the
+      // same absence on every such refresh is telemetry noise, not a new
+      // disappearance transition.
+      this.record('CANDIDATE_DISAPPEARED', payload, { source: 'opportunity-detector', key: `candidate:${id}:disappeared`, signature: compact(payload) });
     }
   }
 
