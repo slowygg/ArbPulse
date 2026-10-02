@@ -8,6 +8,18 @@ import { readJournal } from '../evidence/reader.js';
 import { buildReplayCoverage, buildSignalLatency } from '../evidence/reports.js';
 import { validateReferentialIntegrity } from '../evidence/validator.js';
 
+test('shutdown drains a saturated queue before writing SESSION_STOPPED', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'evidence-shutdown-'));
+  const journal = new LiveEvidenceJournal({ enabled: true, sessionId: 'shutdown', directory });
+  journal.writer.maxQueue = 1;
+  journal.recordEvent('SESSION_STARTED', { paperOnly: true });
+  await journal.close('test');
+  const { events } = await readJournal(join(directory, 'shutdown.jsonl'));
+  assert.equal(events.at(-1).eventType, 'SESSION_STOPPED');
+  assert.equal(journal.writer.queue.length, 0);
+  assert.equal(journal.writer.droppedEvents, 0);
+});
+
 test('persists one immutable READY snapshot and retains it after disappearance', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'evidence-ready-'));
   let now = 100_000;

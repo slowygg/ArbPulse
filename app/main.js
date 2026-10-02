@@ -17,6 +17,15 @@ import { resolveTelegramAlertPolicy } from '../notifications/alert_policy.js';
 import { manualVerificationReady } from '../opportunities/manual_verification_ready.js';
 import { ShadowEngine } from '../opportunities/shadow_engine.js';
 import { summarizeShadowReport } from '../opportunities/shadow_report.js';
+import { createShadowRefreshScheduler } from './shadow_refresh_scheduler.js';
+import { monitorEventLoopDelay } from 'node:perf_hooks';
+import { OperatorTiming } from '../diagnostics/operator_timing.js';
+
+let stopping = false;
+let hotDecisionScheduler = null;
+const operatorTiming = new OperatorTiming();
+const eventLoopDelay = monitorEventLoopDelay({ resolution: 20 });
+eventLoopDelay.enable();
 
 loadDotEnv();
 
@@ -120,9 +129,10 @@ const apiSportConnector = new ApiSportBookmakerConnector({
     autoExecution: settings.autoExecution
   }),
   onOddsDelta: (timing) => {
+    if (stopping) return;
     // Observe the already-applied delta without altering its freshness or scan.
     evidenceJournal.observeQuoteVersions(timing.winnerQuotes, timing);
-    try { shadowEngine?.sourceChanged({ source: 'bookmaker', quotes: timing.winnerQuotes, deltaReceivedAt: timing.frameReceivedAt ?? timing.receivedAt }); }
+    try { hotDecisionScheduler?.notify({ source: 'bookmaker', quotes: timing.winnerQuotes, receivedAt: timing.frameReceivedAt ?? timing.receivedAt }); }
     catch (error) { evidenceJournal.observeError('shadow-bookmaker', error); }
     wsOddsRefreshScheduler.notify(timing);
   }
@@ -133,7 +143,8 @@ const polymarketConnector = settings.polymarketMode === 'live'
     marketLimit: settings.polymarketMarketLimit,
     webSocketFactory: (url) => new WebSocket(url),
     onOrderBookUpdate: (timing) => {
-      try { shadowEngine?.sourceChanged({ source: 'polymarket', tokenIds: (timing.changes ?? []).map((c) => c.tokenId), deltaReceivedAt: timing.frameReceivedAt ?? timing.receivedAt }); }
+      if (stopping) return;
+      try { hotDecisionScheduler?.notify({ source: 'polymarket', tokenIds: (timing.changes ?? []).map((c) => c.tokenId), receivedAt: timing.frameReceivedAt ?? timing.receivedAt }); }
       catch (error) { evidenceJournal.observeError('shadow-polymarket', error); }
       polymarketRefreshScheduler?.notify(timing);
     }
@@ -231,9 +242,14 @@ shadowEngine = new ShadowEngine({
   }
 });
 detector.onDecision = () => {
+  if (stopping) return;
   try { shadowEngine.prepare(); shadowEngine.evaluate(new Set(shadowEngine.prepared.keys())); }
   catch (error) { evidenceJournal.observeError('shadow-preparation', error); }
 };
+hotDecisionScheduler = createShadowRefreshScheduler({ refresh: (work) => {
+  if (stopping) return;
+  try { shadowEngine.sourceChanged(work); } catch (error) { evidenceJournal.observeError('hot-decision', error); }
+} });
 // Cached checkpoint evaluation performs no requests and never substitutes the
 // checkpoint time for the provider source timestamp.
 const shadowCheckpointTimer = setInterval(() => {
@@ -271,7 +287,7 @@ const publicOpportunities = (opportunities, now = Date.now()) => filterOpportuni
   });
 const OPPORTUNITY_HISTORY_RETENTION_MS = 30_000;
 const publicOpportunityHistory = (now = Date.now()) => filterOpportunityFeed(
-  detector.list({ includeDisappeared: true, includeStale: true })
+  repository.listOpportunities({ includeDisappeared: true, includeStale: true, seenSince: now - OPPORTUNITY_HISTORY_RETENTION_MS })
     .filter(isPositiveOpportunity)
     .filter((item) => (item.lifecycleStatus === 'DISAPPEARED' || item.status === 'STALE') && Number.isFinite(Number(item.lastSeen))
       && now - Number(item.lastSeen) <= OPPORTUNITY_HISTORY_RETENTION_MS),
@@ -331,6 +347,7 @@ function recordPipelineTiming(trigger, detectorTiming, publishedAt) {
 }
 
 async function performRefreshAndBroadcast({ wsOddsTrigger = null, polymarketTrigger = null, timing = null } = {}) {
+  if (stopping) return;
   const realtimeTrigger = wsOddsTrigger ?? polymarketTrigger;
   refreshInFlight = true;
   lastRefreshStartedAt = Date.now();
@@ -346,6 +363,7 @@ async function performRefreshAndBroadcast({ wsOddsTrigger = null, polymarketTrig
       scopedQuotes: wsOddsTrigger?.winnerQuotes,
       polymarketTokenIds: polymarketTrigger?.changes?.map((change) => change.tokenId)
     });
+    if (stopping) return;
     evidenceJournal.observeOpportunities(opportunities, {
       settings,
       health: {
@@ -374,6 +392,7 @@ async function performRefreshAndBroadcast({ wsOddsTrigger = null, polymarketTrig
 }
 
 function refreshAndBroadcast({ wsOddsTrigger = null, polymarketTrigger = null } = {}) {
+  if (stopping) return Promise.resolve();
   if (!realtimeCoordinator) return Promise.resolve();
   if (wsOddsTrigger || polymarketTrigger) {
     return realtimeCoordinator.requestRealtime({ wsOddsTrigger, polymarketTrigger });
@@ -424,6 +443,9 @@ function heartbeatPayload() {
   });
   return {
     now: Date.now(),
+    operational: { hotScheduler: hotDecisionScheduler?.getMetrics(), eventLoopDelayMs: {
+      p50: eventLoopDelay.percentile(50) / 1e6, p90: eventLoopDelay.percentile(90) / 1e6, max: eventLoopDelay.max / 1e6
+    }, stopping },
     safety: {
       paperMode: settings.paperMode === true,
       liveTradingEnabled: settings.liveTradingEnabled === true,
@@ -484,6 +506,7 @@ const server = createServer(async (request, response) => {
 });
 
 server.on('upgrade', (request, socket, head) => {
+  if (stopping) return socket.destroy();
   const url = new URL(request.url, `http://${request.headers.host ?? 'localhost'}`);
   if (url.pathname !== '/ws/opportunities' || request.headers.upgrade?.toLowerCase() !== 'websocket') {
     socket.destroy();
@@ -538,7 +561,37 @@ async function handleApi(request, response, url) {
   }
   if (request.method === 'GET' && pathname === '/api/shadow/report') return json(response, 200, shadowEngine.report());
   if (request.method === 'GET' && pathname === '/api/shadow/summary') return json(response, 200, summarizeShadowReport(shadowEngine.report()));
-  if (request.method === 'GET' && pathname === '/api/preparation') return json(response, 200, shadowEngine.report().events);
+  if (request.method === 'GET' && pathname === '/api/preparation') return json(response, 200, shadowEngine.preparationReport().events);
+  if (request.method === 'GET' && pathname === '/api/preparation/summary') return json(response, 200, shadowEngine.preparationReport());
+  if (request.method === 'POST' && pathname === '/api/preparation/orientation') {
+    if (!shadowEngine.safe()) return json(response, 409, { error: 'PAPER_MODE_REQUIRED' });
+    const payload = await readJson(request);
+    const event = shadowEngine.preparationReport().events.find((e) => e.preparationId === payload.preparationId);
+    if (!event) return json(response, 404, { error: 'EXACT_PREPARATION_NOT_FOUND' });
+    if (payload.operatorConfirmed !== true || ![event.homeTeam, event.awayTeam].includes(payload.w1Team)
+      || ![event.homeTeam, event.awayTeam].includes(payload.w2Team) || payload.w1Team === payload.w2Team)
+      return json(response, 409, { error: 'EXPLICIT_TWO_TEAM_OBSERVATION_REQUIRED' });
+    const store = event.bookmakerSlug === 'marathon' ? marathonOrientationStore : bookmakerOrientationStore;
+    const observation = store.append({ ...event, w1Team: payload.w1Team, w2Team: payload.w2Team,
+      manualMappingConfirmed: true, actualFirstOutcomeTeam: payload.w1Team, verificationTimestamp: Date.now(), note: 'Operator explicitly confirmed both participant identities before edge.' });
+    bookmakerConnector.refreshOrientationEvidence?.();
+    shadowEngine.prepare();
+    shadowEngine.evaluate(new Set(shadowEngine.prepared.keys()));
+    return json(response, 200, { observation, scope: 'BOOKMAKER_EVENT_MARKET_TEAMS', executionEnabled: false });
+  }
+  if (request.method === 'POST' && pathname === '/api/preparation/window') {
+    const payload = await readJson(request);
+    const saved = shadowEngine.acknowledgeWindow(payload.preparationId, payload.prepared === true);
+    return json(response, saved ? 200 : 409, { saved, operatorAcknowledgementOnly: true });
+  }
+  if (request.method === 'GET' && pathname === '/api/diagnostics/operator-timing') return json(response, 200, operatorTiming.report());
+  if (request.method === 'POST' && pathname === '/api/shadow/operator-event') {
+    const payload = await readJson(request);
+    const trace = [...shadowEngine.active.values()].find((t) => t.shadow?.shadowId === payload.shadowId);
+    const sample = trace && operatorTiming.record(payload.shadowId, trace.shadow.planAt, payload.action);
+    if (sample) evidenceJournal.observeShadowEvent('OPERATOR_ACTION', { ...sample, action: payload.action });
+    return json(response, sample ? 202 : 409, { accepted: Boolean(sample) });
+  }
   if (request.method === 'GET' && pathname === '/api/shadow/workspace') {
     const traces = shadowEngine.report().traces.filter((t) => t.shadow);
     const trace = traces.at(-1) ?? null;
@@ -548,6 +601,18 @@ async function handleApi(request, response, url) {
     const payload = await readJson(request);
     const plan = shadowEngine.prepareOrder(String(payload.shadowId ?? ''));
     return json(response, plan.state === 'READY_TO_SUBMIT' ? 200 : 409, plan);
+  }
+  if (request.method === 'POST' && pathname === '/api/shadow/prepare-trade') {
+    const payload = await readJson(request);
+    const shadowId = String(payload.shadowId ?? '');
+    const trace = [...shadowEngine.active.values()].find((t) => t.shadow?.shadowId === shadowId);
+    if (trace) operatorTiming.record(shadowId, trace.shadow.planAt, 'T_PREPARE_TRADE');
+    const plan = shadowEngine.prepareTrade(shadowId, { capitalRub: payload.capitalRub ?? null });
+    if (trace && plan.state === 'READY_TO_ACT') {
+      const sample = operatorTiming.record(shadowId, trace.shadow.planAt, 'T_PLAN_READY', plan);
+      evidenceJournal.observeShadowEvent('OPERATOR_ACTION', { ...sample, action: 'T_PLAN_READY' });
+    }
+    return json(response, plan.state === 'READY_TO_ACT' ? 200 : 409, plan);
   }
   if (request.method === 'POST' && pathname === '/api/diagnostics/browser-timing') {
     const payload = await readJson(request);
@@ -602,8 +667,8 @@ async function handleApi(request, response, url) {
       ...candidate,
       bookmakerSlug: candidate.bookmakerSlug,
       actualFirstOutcomeTeam: payload.actualFirstOutcomeTeam,
-      actualHomeOdds: payload.actualHomeOdds ?? candidate.w1Odds,
-      actualAwayOdds: payload.actualAwayOdds ?? candidate.w2Odds,
+      actualHomeOdds: payload.actualHomeOdds,
+      actualAwayOdds: payload.actualAwayOdds,
       verificationTimestamp: payload.verificationTimestamp,
       note: payload.note
     });
@@ -611,7 +676,7 @@ async function handleApi(request, response, url) {
     // visible immediately. This never changes production orientation rules or
     // enables execution; it only refreshes the existing local opportunity view.
     let refreshed = false;
-    try { await detector.refresh(); refreshed = true; } catch { /* Evidence is saved even if a refresh is temporarily unavailable. */ }
+    try { bookmakerConnector.refreshOrientationEvidence?.(); shadowEngine.prepare(); shadowEngine.evaluate(new Set(shadowEngine.prepared.keys())); refreshed = true; } catch { /* Evidence is saved even if the local view is temporarily unavailable. */ }
     return json(response, 200, { observation: row, report: store.report(), refreshed });
   }
   if (request.method === 'GET' && pathname === '/api/analysis') { const { loadEvidence } = await import('../scripts/paper-evidence.js'); return json(response, 200, await loadEvidence()); }
@@ -812,13 +877,25 @@ let evidenceShutdownStarted = false;
 async function closeEvidenceJournal(reason) {
   if (evidenceShutdownStarted) return;
   evidenceShutdownStarted = true;
+  stopping = true;
+  hotDecisionScheduler?.dispose();
+  wsOddsRefreshScheduler.dispose();
+  polymarketRefreshScheduler?.dispose();
+  bookmakerConnector.stopRealtime?.({ permanent: true });
+  polymarketConnector.stopRealtime?.();
+  eventLoopDelay.disable();
   clearInterval(shadowCheckpointTimer);
-  try { await evidenceJournal.close(reason); } catch { /* Journal failure cannot block shutdown. */ }
+  try { await evidenceJournal.close(reason); } catch (error) { console.error('Critical evidence drain failed:', error.message); }
 }
 server.on('close', () => { void closeEvidenceJournal('server-close'); });
 for (const signal of ['SIGINT', 'SIGTERM']) {
   process.once(signal, () => {
-    void closeEvidenceJournal(signal).finally(() => server.close(() => process.exit(0)));
+    for (const socket of wsClients) socket.destroy();
+    void closeEvidenceJournal(signal).finally(() => {
+      for (const socket of wsClients) socket.destroy();
+      server.close(() => process.exit(0));
+      server.closeIdleConnections();
+    });
   });
 }
 // Private parent/child IPC for a bounded PAPER validation process. It exposes

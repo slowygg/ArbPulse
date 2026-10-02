@@ -7,17 +7,22 @@ import { summarizeShadowReport } from '../opportunities/shadow_report.js';
 const args = Object.fromEntries(process.argv.slice(2).map((v) => v.replace(/^--/, '').split('=')));
 const durationMs = Math.min(30 * 60_000, Math.max(10_000, Number(args['duration-ms']) || 10 * 60_000));
 const port = Number(args.port) || 8787;
+const mode = args.mode ?? 'validation';
+if (!['smoke', 'validation'].includes(mode)) throw new Error('Unsupported validation mode.');
 const minFreeBytes = 8 * 1024 ** 3;
 const startedAt = Date.now();
 const id = new Date(startedAt).toISOString().replace(/[:.]/g, '-');
 const dir = resolve('data', 'reports');
 const base = `http://127.0.0.1:${port}`;
-const report = { startedAt, durationMsRequested: durationMs, runtimePid: null, stopReason: null, samples: [], final: null, safety: null };
+const report = { startedAt, mode, durationMsRequested: durationMs, runtimePid: null, stopReason: null, samples: [], final: null, safety: null, diagnosticTimings: [] };
 let child;
 const local = async (path) => {
-  const response = await fetch(`${base}${path}`, { signal: AbortSignal.timeout(15000) });
+  const started = performance.now();
+  const response = await fetch(`${base}${path}`, { signal: AbortSignal.timeout(3000) });
   if (!response.ok) throw new Error(`Local ${path}: ${response.status}`);
-  return response.json();
+  const payload = await response.json();
+  report.diagnosticTimings.push({ path, ms: performance.now() - started });
+  return payload;
 };
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 try {
@@ -30,7 +35,7 @@ try {
   });
   await mkdir(dir, { recursive: true });
   const log = await open(resolve(dir, `shadow-validation-${id}.log`), 'wx');
-  child = spawn(process.execPath, ['app/main.js'], {
+  child = spawn(process.execPath, [...(args['cpu-profile'] === 'true' ? ['--cpu-prof', `--cpu-prof-dir=${dir}`] : []), 'app/main.js'], {
     cwd: process.cwd(), windowsHide: true,
     env: { ...process.env, PORT: String(port), ARBPULSE_ALERTS_ENABLED: 'false', ARBPULSE_PAPER_MODE: 'true', ARBPULSE_LIVE_TRADING_ENABLED: 'false', ARBPULSE_AUTO_EXECUTION: 'false' },
     stdio: ['ignore', log.fd, log.fd, 'ipc']
@@ -52,14 +57,16 @@ try {
   const deadline = Date.now() + durationMs;
   while (Date.now() < deadline) {
     if (child.exitCode !== null) throw new Error('RUNTIME_EXIT');
-    const [r, h, storage] = await Promise.all([local('/api/shadow/report'), local('/api/health'), local('/api/diagnostics/storage')]);
+    const [r, h, storage, preparation] = await Promise.all([local('/api/shadow/report'), local('/api/health'), local('/api/diagnostics/storage'), local('/api/preparation/summary')]);
     report.final = r; report.storage = storage; report.health = h;
+    report.preparation = preparation;
+    if (mode === 'validation' && preparation.matchedLiveEvents > 0 && preparation.preparedLiveEvents === 0) { report.stopReason = 'OPERATOR_PREPARATION_REQUIRED'; break; }
     report.samples.push({ at: Date.now(), counts: r.counts, events: r.events.map((e) => ({ bookmaker: e.bookmaker, providerEventId: e.providerEventId, state: e.state, bookmakerFresh: e.bookmakerFresh, polymarketFresh: e.polymarketFresh })), freeBytes: storage.freeBytes });
     if (storage.storagePressure || storage.freeBytes <= minFreeBytes) { report.stopReason = 'DISK_LOW'; break; }
     const s = h.runtime.safety, t = h.services.notifications;
     if (!s.paperMode || s.liveTradingEnabled || s.autoExecution || !t.hardDisabled || t.deliveryEnabled || t.telegramInbound.polling || t.lastAttemptAt) throw new Error('SAFETY_GATE_FAILED');
     const independent = new Set(r.traces.filter((trace) => trace.shadow).map((trace) => trace.entry.preparedIdentity.preparationId + ':' + trace.entry.bookmakerOutcomeKey));
-    if (independent.size >= 5) { report.stopReason = 'FIVE_INDEPENDENT_SHADOWS'; break; }
+    if (mode === 'validation' && independent.size >= 5) { report.stopReason = 'FIVE_INDEPENDENT_SHADOWS'; break; }
     await sleep(5000);
   }
   report.stopReason ??= 'DURATION_COMPLETE';

@@ -94,8 +94,11 @@ export class OpportunityDetector {
       const drafts = this.buildDrafts(bookmakerQuotes, orderbooks, now, workTiming);
       const draftsBuiltAt = Date.now();
       this.onDecision?.({ quotes: bookmakerQuotes, books: orderbooks, drafts, now, scope: 'full' });
-      for (const quote of bookmakerQuotes) this.repository.recordQuote(quote.bookmakerName ?? this.bookmakerConnector.name, quote);
-      for (const book of orderbooks) this.repository.recordOrderBook(book);
+      if (this.repository.recordSourceSnapshots) this.repository.recordSourceSnapshots(bookmakerQuotes, orderbooks);
+      else {
+        for (const quote of bookmakerQuotes) this.repository.recordQuote(quote.bookmakerName ?? this.bookmakerConnector.name, quote);
+        for (const book of orderbooks) this.repository.recordOrderBook(book);
+      }
       const disappearanceGraceMs = Math.max(settings.maxQuoteAgeMs * 3, 3_000);
       const trackedOpportunities = this.repository.syncOpportunities(drafts, now, { disappearanceGraceMs });
       const criticalPersistenceFinishedAt = Date.now();

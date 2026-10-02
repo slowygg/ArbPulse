@@ -3,8 +3,11 @@ import { bookmakerProviderModel, meaningfulProviderTransition, polymarketProvide
 import { KNOWN_BOOKMAKERS, KNOWN_DISCIPLINES, KNOWN_PHASES, getBookmakerLabel, getDisciplineLabel, matchesBookmakerFilter, matchesDisciplineFilter } from '../utils/alert-filters.js';
 import { DEFAULT_MIN_OPPORTUNITY_EDGE, meetsMinimumRawEdge } from '../utils/opportunity-feed.js';
 import { workspaceState, canPreparePolymarket } from './workspace_state.js';
+import { renderPreparationQueue } from './preparation.js';
 
 const FILTER_KEY = 'arbpulse.liveFilters.v2';
+const renderedShadows = new Set();
+let paperTradePlan = null;
 const defaultFilters = { discipline: 'all', phase: 'all', bookmaker: 'all', minRoi: DEFAULT_MIN_OPPORTUNITY_EDGE * 100, maxAge: 15, state: 'all', extreme: false, sort: 'edge' };
 const state = {
   opportunities: [], opportunityHistory: [], diagnostics: [], quality: { stats: {}, records: [] }, executions: [],
@@ -89,14 +92,22 @@ async function refreshPreparation() {
   const queue = $('#prepared-events'), workspace = $('#shadow-workspace');
   if (!queue || !workspace) return;
   try {
-    const [events, trace] = await Promise.all([api('/api/preparation'), api('/api/shadow/workspace')]);
-    queue.innerHTML = events.length ? events.sort((a, b) => (b.phase === 'LIVE') - (a.phase === 'LIVE')).map((e) => `<article class="marathon-orientation-card"><b>${escapeHtml(e.bookmaker)} · ${escapeHtml(e.homeTeam)} — ${escapeHtml(e.awayTeam)}</b><p>${escapeHtml(e.phase)} · ${escapeHtml(e.state)} · ${escapeHtml(e.market)} · event ${escapeHtml(e.providerEventId)}</p><p>PM event ${escapeHtml(e.polymarketEventId)} / market ${escapeHtml(e.polymarketMarketId)} · Book ${e.bookmakerFresh ? 'FRESH' : 'STALE'} · PM ${e.polymarketFresh ? 'FRESH' : 'STALE'} · Link ${escapeHtml(e.bookmakerLink.specificity)}</p><p>${e.orientationVerified ? e.orientations.map((o) => `${escapeHtml(o.sourceKey)} → ${escapeHtml(o.team)}`).join(' · ') : 'Orientation required for this bookmaker and exact event'}</p>${!e.orientationVerified ? `<button class="ghost-button" data-prepare-orientation="${escapeHtml(e.preparationId)}">PREPARE ORIENTATION</button>` : ''}</article>`).join('') : '<div class="empty-inline">No exact binary event/market pairs currently available.</div>';
-    queue.querySelectorAll('[data-prepare-orientation]').forEach((button) => button.addEventListener('click', () => {
-      const event = events.find((e) => e.preparationId === button.dataset.prepareOrientation);
-      const row = state.marathonOrientation.find((r) => r.bookmakerSlug === event?.bookmakerSlug && String(r.providerEventId) === event?.providerEventId && String(r.marketId) === String(event?.marketId));
-      const input = row && document.querySelector(`[data-marathon-first-team][data-id="${CSS.escape(row.candidateId)}"]`);
-      (input?.closest('article') ?? $('#marathon-orientation-panel')).scrollIntoView({ behavior: 'smooth' });
-      input?.focus({ preventScroll: true });
+    const [report, trace] = await Promise.all([api('/api/preparation/summary'), api('/api/shadow/workspace')]);
+    const events = report.events;
+    queue.innerHTML = renderPreparationQueue(report);
+    queue.querySelectorAll('[data-preparation-map]').forEach((button) => button.addEventListener('click', async () => {
+      const e = events.find((e) => e.preparationId === button.dataset.preparationMap);
+      const reversed = button.dataset.reverse === 'true';
+      const w1Team = reversed ? e.awayTeam : e.homeTeam, w2Team = reversed ? e.homeTeam : e.awayTeam;
+      if (!confirm(`I independently checked ${e.bookmaker}, event ${e.providerEventId}, ${e.market}: W1 = ${w1Team}; W2 = ${w2Team}. Save ONLY for this exact event/market/teams?`)) return;
+      try { await api('/api/preparation/orientation', { method: 'POST', body: JSON.stringify({ preparationId: e.preparationId, w1Team, w2Team, operatorConfirmed: true }) }); await refreshPreparation(); }
+      catch (error) { showToast(error.message, true); }
+    }));
+    queue.querySelectorAll('[data-preparation-window]').forEach((button) => button.addEventListener('click', async () => {
+      const prepared = button.dataset.prepared !== 'true';
+      if (prepared && !confirm('I already opened the exact bookmaker event and can see the correct market. This is not confirmed by clicking a homepage link.')) return;
+      try { await api('/api/preparation/window', { method: 'POST', body: JSON.stringify({ preparationId: button.dataset.preparationWindow, prepared }) }); await refreshPreparation(); }
+      catch (error) { showToast(error.message, true); }
     }));
     if (!trace) return;
     const p = trace.shadow.snapshot;
@@ -104,8 +115,26 @@ async function refreshPreparation() {
     const valid = !trace.exit && Date.now() < freshnessEnd;
     const link = p.bookmakerLink;
     workspace.innerHTML = `<p><b>${valid ? 'SHADOW_EXECUTABLE' : 'HISTORICAL · STALE / REPRICE REQUIRED'}</b> · ${escapeHtml(p.homeTeam)} — ${escapeHtml(p.awayTeam)} · ${escapeHtml(p.preparedIdentity.market)}</p><div class="workspace-kv"><section><h3>${escapeHtml(p.bookmaker.name)}</h3><p>${escapeHtml(p.bookmaker.outcome)} @ ${numberOrDash(p.bookmaker.odds)}</p><p>Stake ${moneyOrDash(p.bookmakerStakeRub)} · source age at plan ${formatAge(p.ages.bookmaker)}</p>${link?.url ? `<a href="${escapeHtml(link.url)}" target="_blank" rel="noopener noreferrer" class="ghost-button">OPEN ${escapeHtml(link.specificity)}</a>` : '<p>Bookmaker destination unavailable</p>'}</section><section><h3>Polymarket · ${escapeHtml(p.polymarket.outcome)}</h3><p>Ask ${numberOrDash(p.bestAsk)} · VWAP ${numberOrDash(p.vwap)}</p><p>${numberOrDash(p.polymarketShares)} shares · $${numberOrDash(p.polymarketCostUsd)} / ${moneyOrDash(p.polymarketCostRub)}</p><p>Source age at plan ${formatAge(p.ages.polymarket)}</p><button class="primary-button" id="shadow-prepare" ${valid ? '' : 'disabled'}>PREPARE POLYMARKET · PAPER</button></section></div><p>Raw ${pct(p.rawArbRoiPct)} · Preview ${pct(p.previewRoiPct)} · Profit ${signedRub(p.guaranteedProfitRub)} · Opportunity age ${formatDuration(Date.now() - trace.enteredAt)}</p><p>Market lifetime remaining: UNKNOWN. Source freshness budget: ${formatAge(Math.max(0, freshnessEnd - Date.now()))}. ${trace.exit ? `First exit: ${escapeHtml(trace.exit.firstExitReason)}` : 'Current cache is revalidated on prepare.'}</p><p>Orientation: ${escapeHtml(p.bookmaker.orientationEvidence)} · Evidence ${escapeHtml(p.bookmaker.orientationObservationId ?? 'provider identity')} · PAPER only · No orders submitted.</p><table><thead><tr><th>Capital</th><th>BK stake</th><th>PM cost RUB</th><th>VWAP</th><th>Profit</th><th>ROI</th><th>Capacity</th></tr></thead><tbody>${trace.capitalScales.map((c) => `<tr><td>${moneyOrDash(c.capitalRub)}</td><td>${moneyOrDash(c.bookmakerStakeRub)}</td><td>${moneyOrDash(c.polymarketCostRub)}</td><td>${numberOrDash(c.vwap)}</td><td>${moneyOrDash(c.guaranteedProfitRub)}</td><td>${pct(c.previewRoiPct)}</td><td>${escapeHtml(c.capacityBlocker ?? 'UNKNOWN')}</td></tr>`).join('')}</tbody></table><p>Capital scale uses the recorded book; bookmaker limit UNKNOWN.</p>`;
+    const shadowId = trace.shadow.shadowId;
+    const recordOperator = (action) => api('/api/shadow/operator-event', { method: 'POST', body: JSON.stringify({ shadowId, action }) }).catch(() => {});
+    if (valid && !renderedShadows.has(shadowId)) {
+      renderedShadows.add(shadowId);
+      if (renderedShadows.size > 256) renderedShadows.delete(renderedShadows.values().next().value);
+      requestAnimationFrame(() => { void recordOperator('T_TERMINAL_RENDERED'); });
+    }
+    workspace.querySelector('a')?.addEventListener('click', () => { void recordOperator('T_BOOKMAKER_OPEN_ACTION'); });
+    const prep = events.find((e) => e.preparationId === p.preparedIdentity.preparationId);
+    workspace.insertAdjacentHTML('beforeend', `<p>Exact event pre-opened: ${prep?.bookmakerWindowPrepared ? 'OPERATOR CONFIRMED' : 'NOT CONFIRMED'}. Leg ordering is UNPROVEN; no real action is recommended.</p><label>CANARY SIMULATION · total hypothetical capital cap<select id="canary-cap"><option value="">Configured bank</option><option value="100">100 RUB</option><option value="250">250 RUB</option><option value="500">500 RUB</option></select></label><p>Canary retains all configured profit/edge/safety gates. A small cap can be rejected.</p>`);
+    if (paperTradePlan) workspace.insertAdjacentHTML('beforeend', `<section><h3>${escapeHtml(paperTradePlan.state)} · ${paperTradePlan.expiresAt > Date.now() ? 'TTL ACTIVE' : 'EXPIRED / REPRICE REQUIRED'}</h3><p>Plan ${escapeHtml(paperTradePlan.shadowId ?? '—')}: ${escapeHtml(paperTradePlan.detail ?? '')}</p><p>BK ${escapeHtml(paperTradePlan.bookmakerOutcome ?? '—')} · ${moneyOrDash(paperTradePlan.bookmakerStakeRub)} · PM ${escapeHtml(paperTradePlan.outcome ?? '—')} ${numberOrDash(paperTradePlan.shares)} shares · max ${numberOrDash(paperTradePlan.maxPrice)} · cost ${moneyOrDash(paperTradePlan.costRub)}</p><p>Profit ${moneyOrDash(paperTradePlan.guaranteedProfitRub)} · ROI ${pct(paperTradePlan.previewRoiPct)} · no submissions · frozen plan expires ${escapeHtml(paperTradePlan.expiresAt ? new Date(paperTradePlan.expiresAt).toISOString() : 'N/A')}</p></section>`);
+    if ($('#shadow-prepare')) $('#shadow-prepare').textContent = 'PREPARE TRADE · PAPER ONLY';
     $('#shadow-prepare')?.addEventListener('click', async () => {
-      try { const plan = await api('/api/shadow/prepare', { method: 'POST', body: JSON.stringify({ shadowId: trace.shadow.shadowId }) }); showToast(`${plan.state} · PAPER only · ${numberOrDash(plan.shares)} shares · max $${numberOrDash(plan.maxCostUsd)} · TTL ${formatAge(plan.expiresAt - Date.now())}`); }
+      try {
+        const cap = $('#canary-cap').value;
+        const response = await fetch('/api/shadow/prepare-trade', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ shadowId, capitalRub: cap ? Number(cap) : null }) });
+        paperTradePlan = await response.json();
+        showToast(`${paperTradePlan.state} · ${paperTradePlan.detail ?? 'PAPER only, no orders'}`, !response.ok);
+        await refreshPreparation();
+      }
       catch (error) { showToast(error.message, true); }
     });
   } catch { /* Read-only workspace is optional during reconnect. */ }

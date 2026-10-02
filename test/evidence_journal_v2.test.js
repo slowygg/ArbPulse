@@ -4,3 +4,12 @@ test('public Polymarket token identifiers remain linkable without weakening secr
 test('writer/read roundtrip, ordering and partial final recovery',async()=>{const d=await mkdtemp(join(tmpdir(),'ev-'));const f=join(d,'x.jsonl');const w=new EvidenceJournalWriter({file:f,maxQueue:2});w.append({eventType:'SESSION_STARTED',sessionId:'s',payload:{}});w.append({eventType:'SESSION_STOPPED',sessionId:'s',payload:{}});await w.close();await appendFile(f,'{"schemaVersion":2');const r=await readJournal(f);assert.equal(r.events.length,2);assert.equal(r.diagnostics.partialFinalLine,true);});
 test('validator detects malformed middle and duplicates',async()=>{const d=await mkdtemp(join(tmpdir(),'ev-'));const f=join(d,'x.jsonl');const e=buildEvent({eventType:'SESSION_STARTED',seq:1,sessionId:'s',payload:{}});await appendFile(f,JSON.stringify(e)+'\nnot-json\n'+JSON.stringify({...e})+'\n');const r=await validateJournal(f);assert.equal(r.status,'INVALID');assert.ok(r.diagnostics.malformedLines.length);});
 test('bounded queue counts drops',()=>{const w=new EvidenceJournalWriter({file:join(tmpdir(),'never','x'),maxQueue:1});w.append({eventType:'SESSION_STARTED',sessionId:'s',payload:{}});w.append({eventType:'SESSION_STOPPED',sessionId:'s',payload:{}});assert.equal(w.metrics().droppedEvents,1);});
+
+test('failed evidence drain rejects explicitly and retains its unwritten queue', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'ev-failed-drain-'));
+  const blocker = join(directory, 'not-directory'); await appendFile(blocker, 'blocked');
+  const w = new EvidenceJournalWriter({ file: join(blocker, 'events.jsonl') });
+  w.append({ eventType: 'SESSION_STOPPED', sessionId: 'failed' });
+  await assert.rejects(w.close(), /Evidence drain failed/);
+  assert.equal(w.queue.length, 1); assert.ok(w.lastError);
+});

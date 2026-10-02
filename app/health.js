@@ -37,7 +37,7 @@ export function serializePolymarketHealth(status = {}) {
   const allowed = [
     'source', 'status', 'connected', 'transportConnected', 'transportStatus', 'dataStatus', 'realtime',
     'lastError', 'marketCount', 'orderBookCount', 'freshBookCount', 'staleBookCount', 'lastOrderBookUpdateAt', 'lastOrderBookSourceAt', 'bookRefreshMs', 'marketsSourceDown', 'lastSuccessAt', 'marketsLoadedAt',
-    'marketReloadInFlight', 'marketRetryAt', 'streamTransitioning', 'streamTransitionDeadline', 'lastStreamMessageAt'
+    'marketReloadInFlight', 'marketRetryAt', 'streamTransitioning', 'streamTransitionDeadline', 'lastStreamMessageAt', 'reconnectScheduled', 'reconnectAttempts'
   ];
   return Object.fromEntries(allowed.filter((key) => status[key] !== undefined).map((key) => [key, safeValue(status[key], key)]));
 }

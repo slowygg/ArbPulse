@@ -29,6 +29,11 @@ const EVENT_VERIFIED_CLASSIFICATIONS = new Set(['W1_HOME_W2_AWAY', 'W1_AWAY_W2_H
  */
 export function createBookmakerEventOrientationResolver(observations = [], { bookmakers = BOOKMAKER_ORIENTATION_SLUGS } = {}) {
   const rows = Array.isArray(observations) ? observations.filter((row) => row && typeof row === 'object') : [];
+  const byEvent = new Map();
+  for (const row of rows) {
+    const key = `${String(row.bookmakerSlug ?? row.bookmaker ?? 'marathon').toLowerCase()}|${String(row.providerEventId ?? '')}`;
+    const group = byEvent.get(key) ?? []; group.push(row); byEvent.set(key, group);
+  }
   return ({ bookmakerSlug, providerEventId, homeTeam, awayTeam, marketId, providerOutcomeKey } = {}) => {
     const bookmaker = String(bookmakerSlug ?? '').toLowerCase();
     if (!bookmakers.map((value) => String(value).toLowerCase()).includes(bookmaker)) return null;
@@ -39,7 +44,7 @@ export function createBookmakerEventOrientationResolver(observations = [], { boo
     const away = normalize(awayTeam);
     const market = marketIdentity(marketId);
     if (!eventId || !home || !away || home === away) return null;
-    const valid = rows.filter((row) => {
+    const valid = (byEvent.get(`${bookmaker}|${eventId}`) ?? []).filter((row) => {
       const recordedClassification = String(row.classification ?? classifyMarathonOrientation(row));
       const w1Team = normalize(row.w1Team ?? (recordedClassification === 'W1_HOME_W2_AWAY' ? row.homeTeam : recordedClassification === 'W1_AWAY_W2_HOME' ? row.awayTeam : null));
       const w2Team = normalize(row.w2Team ?? (recordedClassification === 'W1_HOME_W2_AWAY' ? row.awayTeam : recordedClassification === 'W1_AWAY_W2_HOME' ? row.homeTeam : null));
@@ -177,12 +182,20 @@ export function buildMarathonOrientationCandidates(quotes = [], options = {}) {
   return buildBookmakerOrientationCandidates(quotes, { ...options, bookmakers: ['marathon'] });
 }
 
-export function classifyMarathonOrientation({ homeTeam, awayTeam, actualFirstOutcomeTeam, actualHomeOdds, actualAwayOdds } = {}) {
+export function classifyMarathonOrientation({ homeTeam, awayTeam, actualFirstOutcomeTeam, actualHomeOdds, actualAwayOdds, manualMappingConfirmed, w1Team, w2Team } = {}) {
   const home = normalize(homeTeam);
   const away = normalize(awayTeam);
   const first = normalize(actualFirstOutcomeTeam);
   const homeOdds = finite(actualHomeOdds);
   const awayOdds = finite(actualAwayOdds);
+  // Independent participant observation can precede any arbitrage. No odds
+  // are invented or used to infer identity in this explicitly confirmed mode.
+  if (manualMappingConfirmed === true) {
+    if (!home || !away || home === away || !normalize(w1Team) || !normalize(w2Team)) return 'INCONCLUSIVE';
+    if (normalize(w1Team) === home && normalize(w2Team) === away) return 'W1_HOME_W2_AWAY';
+    if (normalize(w1Team) === away && normalize(w2Team) === home) return 'W1_AWAY_W2_HOME';
+    return 'MISMATCH';
+  }
   if (!home || !away || home === away || !first || !(homeOdds > 1) || !(awayOdds > 1)) return 'INCONCLUSIVE';
   if (first === home) return 'W1_HOME_W2_AWAY';
   if (first === away) return 'W1_AWAY_W2_HOME';
@@ -212,6 +225,7 @@ function sanitizeObservation(input = {}, now = Date.now()) {
     awayTeam,
     w1Team,
     w2Team,
+    manualMappingConfirmed: input.manualMappingConfirmed === true,
     w1Odds: finite(input.w1Odds),
     w2Odds: finite(input.w2Odds),
     sourceTimestamp: finite(input.sourceTimestamp),

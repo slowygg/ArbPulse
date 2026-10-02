@@ -111,7 +111,7 @@ async function mapWithConcurrency(items, limit, mapper) {
 
 /** Public Gamma/CLOB adapter. It never uses a wallet, API key, cookie, or trading endpoint. */
 export class PolymarketPublicMarketDataConnector {
-  constructor({ fetchJson = defaultFetchJson, marketLimit = 100, marketCacheMs = 30_000, bookConcurrency = 4, emptyBookRetryMs = 1_000, bookRefreshMs = 10_000, streamReplacementTimeoutMs = 10_000, webSocketFactory = null, onOrderBookUpdate = null } = {}) {
+  constructor({ fetchJson = defaultFetchJson, marketLimit = 100, marketCacheMs = 30_000, bookConcurrency = 4, emptyBookRetryMs = 1_000, bookRefreshMs = 10_000, streamReplacementTimeoutMs = 10_000, reconnectBaseMs = 500, webSocketFactory = null, onOrderBookUpdate = null } = {}) {
     this.fetchJson = fetchJson;
     this.marketLimit = marketLimit;
     this.marketCacheMs = marketCacheMs;
@@ -131,6 +131,12 @@ export class PolymarketPublicMarketDataConnector {
     this.streamTransitioning = false;
     this.streamTransitionDeadline = 0;
     this.heartbeat = null;
+    this.reconnectTimer = null;
+    this.connectTimer = null;
+    this.reconnectBaseMs = reconnectBaseMs;
+    this.reconnectAttempts = 0;
+    this.streamMarkets = [];
+    this.stopped = false;
     this.lastError = null;
     this.marketRequest = null;
     this.marketRetryAt = 0;
@@ -190,6 +196,8 @@ export class PolymarketPublicMarketDataConnector {
       : discoveredMarkets;
     const markets = tokenIds ? matchedMarkets.filter((market) => tokenIds.includes(market.tokenId)) : matchedMarkets;
     if (force && tokenIds?.some((tokenId) => !markets.some((market) => market.tokenId === tokenId))) throw new Error('Requested Polymarket token is no longer available.');
+    // REST depth bootstrap must not delay the stream handshake/recovery.
+    if (!force) this.ensureMarketStream(markets);
     const now = Date.now();
     const refreshTargets = markets.filter((market) => {
       const cached = this.bookCache.get(market.tokenId);
@@ -212,7 +220,6 @@ export class PolymarketPublicMarketDataConnector {
       this.lastError = rejected?.reason?.message ?? null;
       if (force && rejected) throw new Error('Fresh Polymarket book unavailable.');
     }
-    if (!force) this.ensureMarketStream(markets);
     return markets.flatMap((market) => {
       const book = this.bookCache.get(market.tokenId);
       return book?.asks.length ? [{
@@ -234,7 +241,8 @@ export class PolymarketPublicMarketDataConnector {
   }
 
   ensureMarketStream(markets) {
-    if (!this.webSocketFactory) return;
+    if (!this.webSocketFactory || this.stopped) return;
+    this.streamMarkets = markets;
     const tokenIds = markets.map((market) => market.tokenId).sort();
     const signature = tokenIds.join(',');
     // A replacement socket that never opens inside the grace window must fall back to OFFLINE.
@@ -242,6 +250,8 @@ export class PolymarketPublicMarketDataConnector {
     const socketUsable = Boolean(this.streamSocket) && this.streamTokenSignature === signature
       && this.streamSocket.readyState <= 1 && (this.streamSocket.readyState === 1 || !transitionStale);
     if (socketUsable) return;
+    clearTimeout(this.reconnectTimer); this.reconnectTimer = null;
+    clearTimeout(this.connectTimer); this.connectTimer = null;
     const previous = this.streamSocket;
     // Only a rotation of an already healthy stream keeps the reported status stable;
     // reconnecting after a real outage must stay visible as OFFLINE until the socket opens.
@@ -259,10 +269,21 @@ export class PolymarketPublicMarketDataConnector {
       this.streamTransitioning = true;
       this.streamTransitionDeadline = Date.now() + this.streamReplacementTimeoutMs;
     }
-    const socket = this.webSocketFactory('wss://ws-subscriptions-clob.polymarket.com/ws/market');
+    let socket;
+    try { socket = this.webSocketFactory('wss://ws-subscriptions-clob.polymarket.com/ws/market'); }
+    catch (error) { this.lastError = error.message; this.scheduleReconnect(); return; }
     this.streamSocket = socket;
+    this.connectTimer = setTimeout(() => {
+      if (this.streamSocket !== socket || this.streamConnected) return;
+      this.streamSocket = null; this.streamTransitioning = false;
+      this.lastError = 'Polymarket stream handshake timed out.';
+      socket.close(); this.scheduleReconnect();
+    }, this.streamReplacementTimeoutMs);
+    this.connectTimer.unref?.();
     socket.addEventListener('open', () => {
       if (this.streamSocket !== socket) return;
+      clearTimeout(this.connectTimer); this.connectTimer = null;
+      this.reconnectAttempts = 0;
       this.streamConnected = true;
       this.streamTransitioning = false;
       this.streamTransitionDeadline = 0;
@@ -300,6 +321,8 @@ export class PolymarketPublicMarketDataConnector {
       this.streamTransitionDeadline = 0;
       if (this.heartbeat) clearInterval(this.heartbeat);
       this.heartbeat = null;
+      clearTimeout(this.connectTimer); this.connectTimer = null;
+      this.scheduleReconnect();
     });
     socket.addEventListener('error', () => {
       if (this.streamSocket !== socket) return;
@@ -311,8 +334,29 @@ export class PolymarketPublicMarketDataConnector {
       if (this.heartbeat) clearInterval(this.heartbeat);
       this.heartbeat = null;
       this.lastError = 'Polymarket market WebSocket connection failed.';
+      clearTimeout(this.connectTimer); this.connectTimer = null;
       if (socket.readyState <= 1) socket.close();
+      this.scheduleReconnect();
     });
+  }
+
+  scheduleReconnect() {
+    if (this.stopped || !this.streamMarkets.length || this.reconnectTimer) return;
+    const delay = Math.min(5000, this.reconnectBaseMs * 2 ** Math.min(this.reconnectAttempts++, 4));
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      this.ensureMarketStream(this.streamMarkets);
+    }, delay);
+    this.reconnectTimer.unref?.();
+  }
+
+  stopRealtime() {
+    this.stopped = true;
+    clearTimeout(this.reconnectTimer); clearTimeout(this.connectTimer); clearInterval(this.heartbeat);
+    this.reconnectTimer = this.connectTimer = this.heartbeat = null;
+    const socket = this.streamSocket; this.streamSocket = null;
+    this.streamConnected = false; this.streamTransitioning = false;
+    if (socket?.readyState <= 1) socket.close();
   }
 
   getStatus() {
@@ -341,6 +385,8 @@ export class PolymarketPublicMarketDataConnector {
           : this.markets.length > 0 ? 'EMPTY' : marketSourceHealthy ? 'NO_MARKETS' : 'STALE';
     return {
       source: 'live',
+      reconnectScheduled: Boolean(this.reconnectTimer),
+      reconnectAttempts: this.reconnectAttempts,
       status: connected ? 'ONLINE' : 'OFFLINE',
       connected,
       transportConnected,

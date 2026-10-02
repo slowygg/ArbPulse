@@ -162,3 +162,61 @@ test('rapid re-entry cannot grow active and settling trace storage beyond its ca
   }
   assert.ok(f.engine.counts.capacityRejected > 0);
 });
+
+test('preparation includes both raw outcomes, exact PM tokens, current ages and LIVE coverage before edge', () => {
+  const f = fixture({ verified: false });
+  f.quotes.forEach((q) => q.odds = 1.2);
+  f.engine.prepare();
+  const r = f.engine.preparationReport();
+  assert.equal(r.matchedLiveEvents, 1); assert.equal(r.preparedLiveEvents, 0); assert.equal(r.preparedCoveragePct, 0);
+  assert.deepEqual(r.events[0].providerOutcomes.map((q) => q.sourceKey), ['w1', 'w2']);
+  assert.equal(r.events[0].providerOutcomes[0].team, undefined);
+  assert.equal(r.events[0].outcomes[0].tokenId, 'T0');
+  assert.equal(r.events[0].bookmakerFresh, true);
+  assert.equal(f.engine.counts.shadowExecutions, 0);
+  f.advance(15001);
+  assert.equal(f.engine.preparationReport().events[0].bookmakerFresh, false);
+});
+
+test('window readiness is explicit event-local operator acknowledgement, never inherited', () => {
+  const f = fixture(); const id = f.engine.preparationReport().events[0].preparationId;
+  assert.equal(f.engine.acknowledgeWindow(id, true), true); f.engine.prepare();
+  assert.equal(f.engine.preparationReport().events[0].bookmakerWindowPrepared, true);
+  f.setQuotes(f.quotes.map((q) => ({ ...q, providerEventId: 'OTHER' }))); f.engine.prepare();
+  assert.equal(f.engine.preparationReport().events[0].bookmakerWindowPrepared, false);
+});
+
+test('PREPARE TRADE recomputes current cache and freezes a PAPER-only plan with <=2s TTL', () => {
+  const f = fixture(); f.engine.sourceChanged({ source: 'bookmaker', quotes: f.quotes });
+  const id = f.engine.report().traces[0].shadow.shadowId;
+  const p = f.engine.prepareTrade(id);
+  assert.equal(p.state, 'READY_TO_ACT'); assert.equal(p.submitsOrders, false);
+  assert.ok(p.expiresAt - p.preparedAt <= 2000); assert.equal(p.orientationEvidenceId, 'OBS1');
+  assert.equal(p.tokenId, 'T1'); assert.equal(p.ordering, 'UNPROVEN_DO_NOT_ACT');
+  assert.ok(p.profitIfBookmakerWinsRub > 0); assert.ok(p.profitIfPolymarketWinsRub > 0);
+  f.quotes[0].odds += 0.01;
+  assert.equal(f.engine.prepareTrade(id).state, 'PRICE_MOVED');
+  assert.equal(p.bookmakerOdds, 2.1, 'old immutable plan must not mutate');
+});
+
+test('PREPARE rejects stale sources, lost orientation and suspicious economics rather than using old shadow', () => {
+  for (const [mode, reason] of [['book', 'STALE_BOOKMAKER'], ['pm', 'STALE_PM'], ['orientation', 'ORIENTATION_INVALID'], ['edge', 'EDGE_GONE']]) {
+    const f = fixture(); f.engine.sourceChanged({ source: 'bookmaker', quotes: f.quotes });
+    const id = f.engine.report().traces[0].shadow.shadowId;
+    if (mode === 'book') f.quotes[0].sourceTimestamp -= 15001;
+    if (mode === 'pm') f.books.get('T1').sourceTimestamp -= 15001;
+    if (mode === 'orientation') f.quotes[0].orientationVerified = false;
+    if (mode === 'edge') f.quotes[0].odds = 1.2;
+    assert.equal(f.engine.prepareTrade(id).state, reason);
+  }
+});
+
+test('canary caps reuse existing calculator without relaxing configured profit or bank', () => {
+  const f = fixture(); f.engine.sourceChanged({ source: 'bookmaker', quotes: f.quotes });
+  const id = f.engine.report().traces[0].shadow.shadowId;
+  for (const capitalRub of [100, 250, 500]) {
+    const p = f.engine.prepareTrade(id, { capitalRub });
+    assert.notEqual(p.state, 'READY_TO_ACT'); assert.match(p.detail, /CANARY_/);
+  }
+  assert.equal(f.s.bankRub, 2000); assert.equal(f.s.minPotentialProfitRub, 50);
+});

@@ -628,6 +628,24 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
     return this.lastNormalizedQuotes.map((quote) => ({ ...quote }));
   }
 
+  /** Local evidence application only: never fetches or rejuvenates a quote. */
+  refreshOrientationEvidence() {
+    const resolver = this.getEventOrientationResolver();
+    this.lastNormalizedQuotes = this.lastNormalizedQuotes.map((q) => {
+      if (q.orientationConflict) return q;
+      const resolved = resolver?.({ ...q, providerOutcomeKey: q.providerOutcomeKey });
+      if (!resolved?.verified || ![0, 1].includes(resolved.teamIndex)) {
+        if (q.orientationEvidence !== 'MANUAL_EVENT_VERIFICATION') return q;
+        return { ...q, outcome: null, orientationVerified: false, orientationEvidence: 'NONE', orientationObservationId: null, orientationVerifiedAt: null, requiresIndependentOrientation: true, providerOutcomeRole: q.providerOutcomeKey };
+      }
+      return { ...q, outcome: [q.homeTeam, q.awayTeam][resolved.teamIndex], orientationVerified: true,
+        orientationEvidence: resolved.evidence, orientationObservationId: resolved.observationId,
+        orientationVerifiedAt: resolved.verificationTimestamp, requiresIndependentOrientation: false,
+        providerOutcomeRole: resolved.teamIndex === 0 ? 'home' : 'away' };
+    });
+    return this.getNormalizedQuotes();
+  }
+
   getEventOrientationResolver() {
     try {
       const resolver = this.createEventOrientationResolver?.();
@@ -648,7 +666,7 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
   }
 
   ensureRealtime(matches) {
-    if (!this.webSocketFactory || !this.apiKey) return;
+    if (this.realtimeStopped || !this.webSocketFactory || !this.apiKey) return;
     const nextTargets = new Map(matches.map((match) => [String(match.id), match]));
     const removed = [...this.streamTargets.keys()].filter((id) => !nextTargets.has(id));
     this.streamTargets = nextTargets;
@@ -663,7 +681,7 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
   }
 
   connectRealtime() {
-    if (!this.streamTargets.size || this.streamSocket?.readyState <= 1) return;
+    if (this.realtimeStopped || !this.streamTargets.size || this.streamSocket?.readyState <= 1) return;
     if (this.streamReconnect) clearTimeout(this.streamReconnect);
     this.streamReconnect = null;
     const url = new URL(this.webSocketUrl);
@@ -772,7 +790,8 @@ export class ApiSportBookmakerConnector extends BookmakerConnector {
     return true;
   }
 
-  stopRealtime() {
+  stopRealtime({ permanent = false } = {}) {
+    if (permanent) this.realtimeStopped = true;
     if (this.streamReconnect) clearTimeout(this.streamReconnect);
     if (this.streamHeartbeat) clearInterval(this.streamHeartbeat);
     this.streamReconnect = null;

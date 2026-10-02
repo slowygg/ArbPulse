@@ -21,6 +21,29 @@ const draft = (changes = {}) => ({
   ...changes
 });
 
+test('source snapshot batch is atomic and a rolled-back snapshot is retryable', () => {
+  const db = openDatabase(':memory:'); const r = new Repository(db);
+  const good = { id: 'Q1', sourceTimestamp: 100, receivedTimestamp: 110, odds: 2 };
+  const bad = { id: 'Q2' }; bad.cycle = bad;
+  assert.throws(() => r.recordSourceSnapshots([good, bad], []));
+  assert.equal(db.prepare('SELECT count(*) AS n FROM quotes').get().n, 0);
+  assert.equal(db.isTransaction, false);
+  r.recordSourceSnapshots([good], []); r.recordSourceSnapshots([good], []);
+  assert.equal(db.prepare('SELECT count(*) AS n FROM quotes').get().n, 1);
+  db.close();
+});
+
+test('recent history query excludes old snapshots without deleting evidence', () => {
+  const db = openDatabase(':memory:'); const r = new Repository(db);
+  r.syncOpportunities([draft()], 1000);
+  r.syncOpportunities([draft({ matchKey: 'new' })], 40000);
+  const all = r.listOpportunities({ includeDisappeared: true });
+  const recent = r.listOpportunities({ includeDisappeared: true, seenSince: 10000 });
+  assert.equal(all.length, 2); assert.equal(recent.length, 1); assert.equal(recent[0].matchKey, 'new');
+  assert.equal(r.listOpportunityQuality().stats.observed, 2);
+  db.close();
+});
+
 test('opportunity lifecycle tracks new, active, updated, and disappeared states', () => {
   const database = openDatabase(':memory:');
   const repository = new Repository(database);

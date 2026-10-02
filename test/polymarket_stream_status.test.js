@@ -28,6 +28,7 @@ async function setup(options = {}) {
     webSocketFactory: () => { const socket = new FakeSocket(); sockets.push(socket); return socket; }
   });
   await connector.getOrderBooks();
+  test.after(() => connector.stopRealtime());
   return { connector, sockets };
 }
 
@@ -239,4 +240,33 @@ test('standalone socket error recovers OFFLINE to ONLINE exactly once', async ()
   sample();
   const transitions = labels.slice(1).map((next, index) => meaningfulProviderTransition(labels[index], next)).filter(Boolean);
   assert.deepEqual(transitions, ['REALTIME → OFFLINE', 'OFFLINE → REALTIME']);
+});
+
+test('closed stream reconnects independently of REST/full scans and stop prevents restart', async () => {
+  const { connector, sockets } = await setup({ reconnectBaseMs: 5 });
+  openSocket(sockets[0]);
+  const source = connector.bookCache.get('a').timestamp;
+  remoteClose(sockets[0]); remoteClose(sockets[0]);
+  await sleep(25);
+  assert.equal(sockets.length, 2); assert.equal(connector.getStatus().connected, false);
+  openSocket(sockets[1]);
+  assert.equal(connector.getStatus().connected, true);
+  assert.equal(connector.bookCache.get('a').timestamp, source);
+  connector.stopRealtime(); await sleep(20);
+  connector.ensureMarketStream(subscribed); assert.equal(sockets.length, 2);
+});
+
+test('stream subscription starts before slow REST book bootstrap resolves', async () => {
+  let release;
+  const sockets = [];
+  const pending = new Promise((resolve) => { release = resolve; });
+  const connector = new PolymarketPublicMarketDataConnector({
+    fetchJson: async (url) => url.includes('/markets?') ? [market] : await pending,
+    webSocketFactory: () => { const s = new FakeSocket(); sockets.push(s); return s; }
+  });
+  const request = connector.getOrderBooks();
+  await sleep(5);
+  assert.equal(sockets.length, 1);
+  release({ asset_id: 'a', timestamp: '1000', asks: [] });
+  await request; connector.stopRealtime();
 });

@@ -56,6 +56,15 @@ export class EvidenceJournalWriter {
     finally { this.inFlightCount = 0; this.writing = false; }
   }
 
-  async close() { await this.flush(); while (this.writing) await new Promise((resolve) => setTimeout(resolve, 1)); }
+  async close({ timeoutMs = 10_000 } = {}) {
+    let timer;
+    try {
+      await Promise.race([
+        (async () => { await this.flush(); while (this.writing) await new Promise((resolve) => setTimeout(resolve, 5));
+          if (this.queue.length) throw new Error(`Evidence drain failed: ${this.lastError ?? 'unwritten queue'}`); })(),
+        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Evidence drain timeout; unwritten queue retained.')), timeoutMs); })
+      ]);
+    } finally { clearTimeout(timer); }
+  }
   metrics() { return { queueDepth: this.queue.length, rowsWritten: this.rowsWritten, bytesWritten: this.bytesWritten, droppedEvents: this.droppedEvents, suppressedEvents: this.suppressedEvents, suppressionReasons: { ...this.suppressionReasons }, storagePressure: this.diskGuard?.refresh?.() ?? null, lastWriteAt: this.lastWriteAt, lastError: this.lastError }; }
 }

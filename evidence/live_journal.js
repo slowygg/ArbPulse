@@ -495,6 +495,9 @@ export class LiveEvidenceJournal {
 
   async close(reason = 'shutdown') {
     if (this.closed) return;
+    // Producers have been quiesced by the runtime. Drain first so a saturated
+    // critical queue cannot silently reject the final session boundary.
+    await this.writer.close();
     this.record('SESSION_STOPPED', { reason, metrics: this.getStatus() }, { key: 'session:stop' });
     this.closed = true;
     await this.writer.close();

@@ -52,6 +52,22 @@ export class Repository {
     this.lastBooks = new Map();
   }
 
+  transaction(work) {
+    if (this.database.isTransaction) return work();
+    this.database.exec('BEGIN IMMEDIATE');
+    try { const result = work(); this.database.exec('COMMIT'); return result; }
+    catch (error) { this.database.exec('ROLLBACK'); throw error; }
+  }
+
+  recordSourceSnapshots(quotes, books) {
+    // A scan is one atomic durable batch, not hundreds of WAL fsyncs. Clear
+    // dedupe state on rollback so a failed batch can be faithfully retried.
+    try { this.transaction(() => {
+      for (const q of quotes) this.recordQuote(q.bookmakerName ?? q.sourceName ?? 'bookmaker', q);
+      for (const b of books) this.recordOrderBook(b);
+    }); } catch (error) { this.lastQuotes.clear(); this.lastBooks.clear(); throw error; }
+  }
+
   getPreference(key, fallback = null) {
     const row = this.database.prepare('SELECT preference_value FROM app_preferences WHERE preference_key = ?').get(String(key));
     if (!row) return fallback;
@@ -86,6 +102,7 @@ export class Repository {
   }
 
   syncDiagnostics(items, now = Date.now()) {
+    if (!this.database.isTransaction) return this.transaction(() => this.syncDiagnostics(items, now));
     const get = this.database.prepare('SELECT first_seen, check_count FROM diagnostics WHERE diagnostic_key = ?');
     const upsert = this.database.prepare(`INSERT INTO diagnostics
       (diagnostic_key, bookmaker, event_id, status, reason_code, first_seen, last_seen, check_count, snapshot)
@@ -116,6 +133,7 @@ export class Repository {
   }
 
   syncOpportunities(drafts, now, { disappearanceGraceMs = 0, preserveUnseen = false, scopedOnly = false } = {}) {
+    if (!this.database.isTransaction) return this.transaction(() => this.syncOpportunities(drafts, now, { disappearanceGraceMs, preserveUnseen, scopedOnly }));
     const seen = new Set();
     const changed = [];
     const getByKey = this.database.prepare('SELECT * FROM opportunities WHERE match_key = ?');
@@ -199,12 +217,14 @@ export class Repository {
     return this.listOpportunities({ includeStale: true });
   }
 
-  listOpportunities({ includeDisappeared = false, includeStale = includeDisappeared } = {}) {
+  listOpportunities({ includeDisappeared = false, includeStale = includeDisappeared, seenSince = null } = {}) {
     const conditions = [];
+    const parameters = [];
+    if (Number.isFinite(seenSince)) { conditions.push('last_seen >= ?'); parameters.push(seenSince); }
     if (!includeDisappeared) conditions.push("lifecycle_status != 'DISAPPEARED'");
     if (!includeStale) conditions.push("status != 'STALE'");
     const sql = `SELECT * FROM opportunities${conditions.length ? ` WHERE ${conditions.join(' AND ')}` : ''} ORDER BY json_extract(snapshot, '$.executableEdge') DESC, last_seen DESC`;
-    return this.database.prepare(sql).all().map(parseOpportunity);
+    return this.database.prepare(sql).all(...parameters).map(parseOpportunity);
   }
 
   getOpportunity(id) {
@@ -216,7 +236,16 @@ export class Repository {
     const records = this.database.prepare('SELECT * FROM opportunities ORDER BY last_seen DESC LIMIT ?').all(safeLimit)
       .map(parseOpportunity)
       .map((opportunity) => qualityRecord(opportunity));
-    const all = this.database.prepare('SELECT * FROM opportunities').all().map(parseOpportunity).map((opportunity) => qualityRecord(opportunity));
+    // Global quality counters need identity/timing/status, not every historic
+    // multi-level orderbook. Preserve the same qualityRecord semantics using a
+    // compact projection; recent detail records above remain unchanged.
+    const all = this.database.prepare(`SELECT id, status, lifecycle_status, first_seen, last_seen, ever_executable, executable_lifetime,
+      json_object('sourceMode', json_extract(snapshot, '$.sourceMode'),
+        'qualityVersion', json_extract(snapshot, '$.qualityVersion'),
+        'qualityMeasuredSince', json_extract(snapshot, '$.qualityMeasuredSince'),
+        'episodeStartedAt', json_extract(snapshot, '$.episodeStartedAt'),
+        'polymarket', json_object('tokenId', json_extract(snapshot, '$.polymarket.tokenId'))) AS snapshot
+      FROM opportunities`).all().map(parseOpportunity).map((opportunity) => qualityRecord(opportunity));
     const live = all.filter((item) => item.sourceMode === 'live' && item.qualityVersion === 2);
     const totalLifetime = all.reduce((sum, item) => sum + item.lifetimeMs, 0);
     return {
