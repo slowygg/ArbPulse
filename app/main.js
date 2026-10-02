@@ -496,6 +496,10 @@ async function handleApi(request, response, url) {
       extra: { retention: { ephemeralJournalMaxBytes: settings.evidenceJournalEphemeralMaxBytes, pressureThresholdBytes: settings.storagePressureThresholdBytes, guardCheckIntervalMs: settings.storageGuardCheckIntervalMs }, evidenceJournal: evidenceJournal.getStatus(), evidenceStore: evidenceStoreStatus }
     }));
   }
+  if (request.method === 'GET' && pathname === '/api/evidence/ready/latest') {
+    const snapshot = evidenceJournal.latestReadySnapshot?.() ?? null;
+    return snapshot ? json(response, 200, snapshot) : json(response, 404, { error: 'READY_SNAPSHOT_NOT_FOUND' });
+  }
   if (request.method === 'POST' && pathname === '/api/diagnostics/browser-timing') {
     const payload = await readJson(request);
     const sample = normalizeBrowserTiming(payload);

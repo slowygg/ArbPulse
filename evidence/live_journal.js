@@ -149,18 +149,19 @@ export class LiveEvidenceJournal {
     this.quoteIndex = new Map();
     this.polymarketIndex = new Map();
     this.candidates = new Map();
+    this.readySnapshots = new Map();
     this.failures = 0;
     this.lastFailure = null;
     this.lastHealthAt = null;
     this.lastHealthState = null;
   }
 
-  recordEvent(eventType, payload, { source = 'runtime', key = null, recordedAt = this.now(), signature = null } = {}) {
+  recordEvent(eventType, payload, { source = 'runtime', key = null, recordedAt = this.now(), signature = null, eventId = null } = {}) {
     if (!this.enabled || this.closed) return false;
     try {
       const eventSignature = signature ?? compact(payload);
       if (key && this.lastByKey.get(key) === eventSignature) return this.eventByKey.get(key) ?? false;
-      const event = this.writer.append({ eventType, sessionId: this.sessionId, recordedAt, source, payload });
+      const event = this.writer.append({ eventType, eventId, sessionId: this.sessionId, recordedAt, source, payload });
       if (event && key) { this.lastByKey.set(key, eventSignature); this.eventByKey.set(key, event); }
       return event || false;
     } catch (error) {
@@ -430,8 +431,21 @@ export class LiveEvidenceJournal {
       if (positive && wasPositive && changed) this.record('RAW_ARB_UPDATED', snapshot, { source: 'arbitrage', key: `raw:${id}` });
       if (!positive && wasPositive) this.record('RAW_ARB_EXITED', snapshot, { source: 'arbitrage' });
       if (snapshot.status === 'UNVERIFIED_MAPPING') this.record('CANDIDATE_BLOCKED', snapshot, { source: 'safety', key: `blocked:${id}`, signature: blockerSignature(snapshot) });
+      const ready = snapshot.status === 'UNVERIFIED_MAPPING' && snapshot.calculationState === 'EXECUTABLE'
+        && snapshot.freshBoth && snapshot.polymarket?.tokenId && snapshot.bookmaker?.outcomeKey;
+      const previousReady = previous?.ready === true;
+      const readySignature = compact({ bookmakerQuoteEventId: snapshot.bookmakerQuoteEventId, polymarketBookEventId: snapshot.polymarketBookEventId, rawArbRoiPct: snapshot.rawArbRoiPct, vwap: snapshot.vwap, guaranteedProfitRub: snapshot.guaranteedProfitRub });
+      if (ready && (!previousReady || previous.readySignature !== readySignature)) {
+        const immutableReadyEvidenceId = `ready:${this.sessionId}:${id}:${snapshot.bookmakerQuoteEventId ?? 'book'}:${snapshot.polymarketBookEventId ?? 'pm'}`;
+        const event = this.recordEvent('MANUAL_VERIFICATION_READY', {
+          immutableReadyEvidenceId, candidateId: id, signalId: snapshot.signalId ?? null,
+          provider: snapshot.bookmaker?.name ?? null, providerEventId: snapshot.eventId,
+          snapshot, tReady: now, remainingBlockers: ['UNVERIFIED_MAPPING']
+        }, { source: 'opportunity-detector', key: `ready:${id}:${readySignature}`, signature: readySignature, recordedAt: now, eventId: immutableReadyEvidenceId });
+        if (event?.eventId) this.readySnapshots.set(id, { ...event.payload, eventId: event.eventId, recordedAt: event.recordedAt });
+      }
       if (first || previous.snapshot.orientationVerified !== snapshot.orientationVerified || previous.snapshot.orientationEvidence !== snapshot.orientationEvidence) this.record('ORIENTATION_EVIDENCE_CHANGED', { candidateId: id, orientationVerified: snapshot.orientationVerified, orientationEvidence: snapshot.orientationEvidence, phase: snapshot.phase }, { source: 'orientation', key: `orientation:${id}` });
-      this.candidates.set(id, { snapshot, positive, signature: snapshotSignature });
+      this.candidates.set(id, { snapshot, positive, signature: snapshotSignature, ready, readySignature: ready ? readySignature : null });
     }
     for (const [id, previous] of this.candidates) {
       if (visible.has(id) || previous.disappeared) continue;
@@ -442,6 +456,10 @@ export class LiveEvidenceJournal {
       // disappearance transition.
       this.record('CANDIDATE_DISAPPEARED', payload, { source: 'opportunity-detector', key: `candidate:${id}:disappeared`, signature: compact(payload) });
     }
+  }
+
+  latestReadySnapshot() {
+    return [...this.readySnapshots.values()].sort((a, b) => Number(b.recordedAt) - Number(a.recordedAt))[0] ?? null;
   }
 
   observeTelegram(event, payload) {

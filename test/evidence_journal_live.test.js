@@ -1,11 +1,37 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp } from 'node:fs/promises';
+import { mkdtemp, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { LiveEvidenceJournal } from '../evidence/live_journal.js';
 import { readJournal } from '../evidence/reader.js';
 import { buildReplayCoverage, buildSignalLatency } from '../evidence/reports.js';
+
+test('persists one immutable READY snapshot and retains it after disappearance', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'evidence-ready-'));
+  let now = 100_000;
+  const journal = new LiveEvidenceJournal({ enabled: true, sessionId: 'ready', directory, now: () => now });
+  const candidate = {
+    id: 'C-READY', providerEventId: 'EVT-1', homeTeam: 'A', awayTeam: 'B', phase: 'LIVE',
+    status: 'UNVERIFIED_MAPPING', calculationState: 'EXECUTABLE', rawArbRoiPct: 5,
+    sourceTimestamps: { bookmaker: now - 1000, polymarket: now - 900 },
+    receivedTimestamps: { bookmaker: now - 900, polymarket: now - 800 }, bookmakerOutcomeKey: 'w1',
+    bookmaker: { name: 'MelBet', slug: 'melbet', outcome: 'A', odds: 2, orientationVerified: false },
+    polymarket: { tokenId: 'tok-1', outcome: 'B', bestAsk: 0.5, asks: [{ price: 0.5, size: 100 }], vwap: 0.5 },
+    marketType: 'MATCH_WINNER', bookmakerQuoteEventId: 'q-1', polymarketBookEventId: 'p-1',
+    vwap: 0.5, availableLiquidityUsdc: 100, guaranteedProfitRub: 100, workingCapitalRub: 2000
+  };
+  journal.observeOpportunities([candidate], { now });
+  journal.observeOpportunities([], { now: now + 1_000 });
+  const ready = journal.latestReadySnapshot();
+  assert.ok(ready);
+  assert.equal(ready.eventType, undefined);
+  assert.equal(ready.candidateId, 'C-READY');
+  assert.equal(ready.remainingBlockers[0], 'UNVERIFIED_MAPPING');
+  await journal.close();
+  const text = await readFile(join(directory, 'ready.jsonl'), 'utf8');
+  assert.equal(text.trim().split('\n').map((line) => JSON.parse(line)).filter((event) => event.eventType === 'MANUAL_VERIFICATION_READY').length, 1);
+});
 import { normalizeTimeline } from '../scripts/replay-engine.js';
 import { TelegramNotifier } from '../notifications/telegram.js';
 
