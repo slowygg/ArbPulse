@@ -8,7 +8,7 @@ const EPHEMERAL_EVENT_TYPES = new Set(['RUNTIME_HEALTH', 'EVENT_MATCH_UPDATED', 
 export class EvidenceJournalWriter {
   constructor({ file, maxQueue = 1000, maxEphemeralBytes = 256 * 1024 * 1024, diskGuard = null } = {}) {
     this.file = file; this.maxQueue = maxQueue; this.maxEphemeralBytes = Math.max(0, Number(maxEphemeralBytes) || 0); this.diskGuard = diskGuard;
-    this.queue = []; this.writing = false; this.seq = 0; this.rowsWritten = 0; this.bytesWritten = existsSync(file) ? statSync(file).size : 0;
+    this.queue = []; this.writing = false; this.inFlightCount = 0; this.seq = 0; this.rowsWritten = 0; this.bytesWritten = existsSync(file) ? statSync(file).size : 0;
     this.droppedEvents = 0; this.suppressedEvents = 0; this.suppressionReasons = {}; this.lastWriteAt = null; this.lastError = null;
   }
 
@@ -17,7 +17,7 @@ export class EvidenceJournalWriter {
       // Critical transition evidence takes the slot of queued telemetry under
       // saturation. Never grow the queue to preserve it.
       const disposable = !EPHEMERAL_EVENT_TYPES.has(input.eventType)
-        ? this.queue.findIndex((event) => EPHEMERAL_EVENT_TYPES.has(event.eventType)) : -1;
+        ? this.queue.findIndex((event, index) => index >= this.inFlightCount && EPHEMERAL_EVENT_TYPES.has(event.eventType)) : -1;
       if (disposable >= 0) { this.queue.splice(disposable, 1); this.suppressedEvents++; this.suppressionReasons.CRITICAL_PRIORITY = (this.suppressionReasons.CRITICAL_PRIORITY ?? 0) + 1; }
       else { this.droppedEvents++; return false; }
     }
@@ -39,12 +39,21 @@ export class EvidenceJournalWriter {
     try {
       await mkdir(dirname(this.file), { recursive: true });
       while (this.queue.length) {
-        const event = this.queue.shift(); const line = JSON.stringify(event) + '\n';
-        await appendFile(this.file, line); this.rowsWritten++; this.bytesWritten += Buffer.byteLength(line); this.lastWriteAt = event.recordedAt;
+        // One bounded append avoids opening the Windows file once per event.
+        // Keep the prefix in the queue until success, including on write failure.
+        const batch = this.queue.slice(0, 128);
+        this.inFlightCount = batch.length;
+        const lines = batch.map((event) => JSON.stringify(event) + '\n').join('');
+        await appendFile(this.file, lines);
+        this.queue.splice(0, batch.length);
+        this.inFlightCount = 0;
+        this.rowsWritten += batch.length;
+        this.bytesWritten += Buffer.byteLength(lines);
+        this.lastWriteAt = batch.at(-1).recordedAt;
       }
       this.lastError = null;
     } catch (error) { this.lastError = String(error.message ?? error); }
-    finally { this.writing = false; }
+    finally { this.inFlightCount = 0; this.writing = false; }
   }
 
   async close() { await this.flush(); while (this.writing) await new Promise((resolve) => setTimeout(resolve, 1)); }

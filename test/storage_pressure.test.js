@@ -44,6 +44,21 @@ test('writer suppresses ephemeral telemetry under pressure but preserves critica
   assert.equal(writer.metrics().suppressionReasons.STORAGE_PRESSURE, 1);
 });
 
+test('bounded journal batches preserve every critical ID, order and shutdown marker', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'shadow-drain-'));
+  const file = join(directory, 'journal.jsonl');
+  const writer = new EvidenceJournalWriter({ file, maxQueue: 1000 });
+  for (let i = 0; i < 700; i++) writer.append({ eventType: 'SHADOW_CHECKPOINT', eventId: `C${i}`, sessionId: 's', payload: { index: i } });
+  writer.append({ eventType: 'SESSION_STOPPED', sessionId: 's', payload: {} });
+  await writer.close();
+  const rows = (await readFile(file, 'utf8')).trim().split('\n').map((line) => JSON.parse(line));
+  assert.equal(rows.length, 701);
+  assert.deepEqual(rows.slice(0, 700).map((e) => e.eventId), Array.from({ length: 700 }, (_, i) => `C${i}`));
+  assert.equal(rows.at(-1).eventType, 'SESSION_STOPPED');
+  assert.equal(writer.metrics().queueDepth, 0);
+  assert.equal(writer.metrics().droppedEvents, 0);
+});
+
 test('unchanged lifecycle snapshots with only age changes are deduplicated', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'evidence-dedupe-'));
   let now = 10_000;

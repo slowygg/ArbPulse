@@ -826,7 +826,12 @@ for (const signal of ['SIGINT', 'SIGTERM']) {
 process.on('message', (message) => {
   if (message?.type !== 'paper-validation-stop' || !settings.paperMode || settings.liveTradingEnabled || settings.autoExecution) return;
   for (const socket of wsClients) socket.destroy();
-  void closeEvidenceJournal('paper-validation-stop').finally(() => server.close(() => process.exit(0)));
+  void closeEvidenceJournal('paper-validation-stop').finally(() => {
+    // UI reconnects during the journal drain can create new upgrade sockets.
+    for (const socket of wsClients) socket.destroy();
+    server.close(() => process.exit(0));
+    server.closeIdleConnections();
+  });
 });
 // A process-level alert hard-disable is an operational safety boundary. Keep
 // the startup path gated as well as the notifier methods so persisted/runtime

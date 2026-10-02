@@ -15,7 +15,7 @@ const base = `http://127.0.0.1:${port}`;
 const report = { startedAt, durationMsRequested: durationMs, runtimePid: null, stopReason: null, samples: [], final: null, safety: null };
 let child;
 const local = async (path) => {
-  const response = await fetch(`${base}${path}`, { signal: AbortSignal.timeout(5000) });
+  const response = await fetch(`${base}${path}`, { signal: AbortSignal.timeout(15000) });
   if (!response.ok) throw new Error(`Local ${path}: ${response.status}`);
   return response.json();
 };
@@ -69,7 +69,9 @@ try {
   if (child && child.exitCode === null) {
     const stopped = new Promise((done) => child.once('exit', done));
     if (child.connected) child.send({ type: 'paper-validation-stop' });
-    await Promise.race([stopped, sleep(15000)]);
+    let drainTimer;
+    await Promise.race([stopped, new Promise((done) => { drainTimer = setTimeout(done, 60000); })]);
+    clearTimeout(drainTimer);
     if (child.exitCode === null) { child.kill(); report.forcedStop = true; await stopped; }
   }
   report.endedAt = Date.now(); report.runtimeStopped = !child || child.exitCode !== null || child.signalCode !== null;
