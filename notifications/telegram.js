@@ -68,7 +68,7 @@ function previewOpportunity(now = Date.now()) {
 }
 
 export class TelegramNotifier {
-  constructor({ token = '', chatId = '', baseUrl = 'http://localhost:8787', cooldownMs = 60_000, reappearanceTtlMs = 5 * 60_000, roiChangeThreshold = 0.01, fetchImpl = fetch, statusProvider = null, cardRenderer = renderOpportunityCard, alertsEnabled = true, verifiedAlertsEnabled = true, testCandidateAlertsEnabled = true, minAlertEdge = 0.02, alertBookmakers = [], alertDisciplines = [], alertPhases = [], onAlertPreferencesChange = null, onAlertEvent = null, onCalibrationVerify = null, receiverLockFile = 'data/telegram-inbound.lock', runtimePort = null } = {}) {
+  constructor({ token = '', chatId = '', baseUrl = 'http://localhost:8787', cooldownMs = 60_000, reappearanceTtlMs = 5 * 60_000, roiChangeThreshold = 0.01, fetchImpl = fetch, statusProvider = null, cardRenderer = renderOpportunityCard, alertsEnabled = true, hardDisabled = false, verifiedAlertsEnabled = true, testCandidateAlertsEnabled = true, minAlertEdge = 0.02, alertBookmakers = [], alertDisciplines = [], alertPhases = [], onAlertPreferencesChange = null, onAlertEvent = null, onCalibrationVerify = null, receiverLockFile = 'data/telegram-inbound.lock', runtimePort = null } = {}) {
     this.token = token;
     this.chatId = chatId;
     this.baseUrl = baseUrl.replace(/\/$/, '');
@@ -79,7 +79,8 @@ export class TelegramNotifier {
     this.statusProvider = statusProvider;
     process.once('exit', () => this.receiverLock?.release?.());
     this.cardRenderer = cardRenderer;
-    this.alertsEnabled = alertsEnabled !== false;
+    this.hardDisabled = hardDisabled === true;
+    this.alertsEnabled = !this.hardDisabled && alertsEnabled !== false;
     this.verifiedAlertsEnabled = verifiedAlertsEnabled !== false;
     this.testCandidateAlertsEnabled = testCandidateAlertsEnabled !== false;
     this.minAlertEdge = Math.max(0, Math.min(0.5, Number(minAlertEdge) || 0));
@@ -112,7 +113,7 @@ export class TelegramNotifier {
   }
 
   async notifyOpportunities(opportunities, now = Date.now(), { maxQuoteAgeMs = 15_000 } = {}) {
-    if (!this.isConfigured() || !this.alertsEnabled || this.inFlight || now < this.nextRetryAt) return [];
+    if (this.hardDisabled || !this.isConfigured() || !this.alertsEnabled || this.inFlight || now < this.nextRetryAt) return [];
     const candidates = [];
     const currentlyVisible = new Set();
     for (const item of opportunities) {
@@ -233,12 +234,13 @@ export class TelegramNotifier {
   }
 
   async sendConnectionTest() {
+    if (this.hardDisabled) throw new Error('Telegram is hard-disabled by environment.');
     if (!this.isConfigured()) throw new Error('Telegram is not configured.');
     return this.sendText('🧪 ArbPulse\nTelegram connection test\nPAPER MODE');
   }
 
   startCommandPolling(statusProvider = this.statusProvider) {
-    if (!this.isConfigured() || this.commandPolling) return false;
+    if (this.hardDisabled || !this.isConfigured() || this.commandPolling) return false;
     this.receiverLock = acquireReceiverLock({ file: this.receiverLockFile, runtimePort: this.runtimePort });
     this.receiverLockStatus = this.receiverLock.status;
     if (!this.receiverLock.acquired) { this.commandError = `Receiver already owned by PID ${this.receiverLock.owner?.pid ?? 'unknown'}`; console.warn(`TELEGRAM INBOUND DISABLED: ${this.commandError}`); return false; }
@@ -349,7 +351,7 @@ export class TelegramNotifier {
   }
 
   setAlertPreferences({ enabled = this.alertsEnabled, verifiedEnabled = this.verifiedAlertsEnabled, testCandidatesEnabled = this.testCandidateAlertsEnabled, minEdge = this.minAlertEdge, bookmakers = this.alertBookmakers, disciplines = this.alertDisciplines, phases = this.alertPhases } = {}) {
-    this.alertsEnabled = enabled !== false;
+    this.alertsEnabled = !this.hardDisabled && enabled !== false;
     this.verifiedAlertsEnabled = verifiedEnabled !== false;
     this.testCandidateAlertsEnabled = testCandidatesEnabled !== false;
     this.minAlertEdge = Math.max(0, Math.min(0.5, Number(minEdge) || 0));
@@ -467,6 +469,7 @@ export class TelegramNotifier {
   }
 
   async telegramJson(method, body) {
+    if (this.hardDisabled) throw new Error('Telegram is hard-disabled by environment.');
     const response = await this.fetchImpl(`${TELEGRAM_API}/bot${this.token}/${method}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -479,6 +482,7 @@ export class TelegramNotifier {
   }
 
   async sendText(text) {
+    if (this.hardDisabled) throw new Error('Telegram is hard-disabled by environment.');
     this.lastAttemptAt = Date.now();
     try {
       const response = await this.fetchImpl(`${TELEGRAM_API}/bot${this.token}/sendMessage`, {
@@ -513,6 +517,7 @@ export class TelegramNotifier {
       commandsConfigured: this.commandsConfigured,
       commandsError: this.commandsError,
       alertsEnabled: this.alertsEnabled,
+      hardDisabled: this.hardDisabled,
       verifiedAlertsEnabled: this.verifiedAlertsEnabled,
       testCandidateAlertsEnabled: this.testCandidateAlertsEnabled,
       minAlertEdge: this.minAlertEdge,

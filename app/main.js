@@ -13,6 +13,8 @@ import { MarathonOrientationStore, BookmakerOrientationStore, buildBookmakerOrie
 import { normalizeBrowserTiming, summarizeBrowserTimings } from '../diagnostics/browser_timing.js';
 import { EvidenceStoreMaintenance } from '../storage/evidence_store_maintenance.js';
 import { StoragePressureGuard } from '../storage/disk_guard.js';
+import { resolveTelegramAlertPolicy } from '../notifications/alert_policy.js';
+import { manualVerificationReady } from '../opportunities/manual_verification_ready.js';
 
 loadDotEnv();
 
@@ -68,7 +70,6 @@ let fxState = await fxProvider.getRate();
 settings.usdcRubRate = fxState.rate;
 const savedAlertPreferences = repository.getPreference('telegram_alerts');
 if (savedAlertPreferences && typeof savedAlertPreferences === 'object') {
-  if (typeof savedAlertPreferences.enabled === 'boolean') settings.alertsEnabled = savedAlertPreferences.enabled;
   if (typeof savedAlertPreferences.verifiedEnabled === 'boolean') settings.alertVerifiedEnabled = savedAlertPreferences.verifiedEnabled;
   if (typeof savedAlertPreferences.testCandidatesEnabled === 'boolean') settings.alertTestCandidatesEnabled = savedAlertPreferences.testCandidatesEnabled;
   if (Number.isFinite(Number(savedAlertPreferences.minEdge))) settings.alertMinEdge = Math.max(0, Math.min(0.5, Number(savedAlertPreferences.minEdge)));
@@ -76,6 +77,13 @@ if (savedAlertPreferences && typeof savedAlertPreferences === 'object') {
   if (Array.isArray(savedAlertPreferences.disciplines)) settings.alertDisciplines = savedAlertPreferences.disciplines;
   if (Array.isArray(savedAlertPreferences.phases)) settings.alertPhases = savedAlertPreferences.phases;
 }
+const alertPolicy = resolveTelegramAlertPolicy({
+  environmentValue: process.env.ARBPULSE_ALERTS_ENABLED,
+  persistedEnabled: savedAlertPreferences?.enabled,
+  defaultEnabled: settings.alertsEnabled
+});
+settings.alertsHardDisabled = alertPolicy.hardDisabled;
+settings.alertsEnabled = alertPolicy.enabled;
 // This is local, append-only PAPER observability for future starts only. The
 // currently running process cannot load this change until a normal cutover.
 const evidenceJournal = new LiveEvidenceJournal({
@@ -149,6 +157,7 @@ const notifier = new TelegramNotifier({
   reappearanceTtlMs: settings.alertReappearanceTtlMs,
   roiChangeThreshold: settings.alertRoiChangeThreshold,
   alertsEnabled: settings.alertsEnabled,
+  hardDisabled: settings.alertsHardDisabled,
   verifiedAlertsEnabled: settings.alertVerifiedEnabled,
   testCandidateAlertsEnabled: settings.alertTestCandidatesEnabled,
   minAlertEdge: settings.alertMinEdge,
@@ -185,7 +194,7 @@ const notifier = new TelegramNotifier({
   },
   runtimePort: settings.port,
   onAlertPreferencesChange: ({ enabled, verifiedEnabled, testCandidatesEnabled, minEdge, bookmakers, disciplines, phases }) => {
-    settings.alertsEnabled = enabled;
+    settings.alertsEnabled = settings.alertsHardDisabled ? false : enabled;
     settings.alertVerifiedEnabled = verifiedEnabled;
     settings.alertTestCandidatesEnabled = testCandidatesEnabled;
     settings.alertMinEdge = minEdge;
@@ -220,7 +229,11 @@ const pipelineTimingSamples = [];
 const isPositiveOpportunity = (item) => item?.status === 'EXECUTABLE'
   ? Number(item?.executableEdge) > 0 && Number(item?.potentialProfitRub) > 0
   : Number(item?.rawArbRoiPct) > 0;
-const publicOpportunities = (opportunities) => filterOpportunityFeed(opportunities.filter(isPositiveOpportunity), settings.minOpportunityEdge);
+const publicOpportunities = (opportunities, now = Date.now()) => filterOpportunityFeed(opportunities.filter(isPositiveOpportunity), settings.minOpportunityEdge)
+  .map((item) => {
+    const manualVerification = manualVerificationReady(item, { now, maxQuoteAgeMs: settings.maxQuoteAgeMs });
+    return manualVerification ? { ...item, manualVerificationStatus: manualVerification.status, manualVerification } : item;
+  });
 const OPPORTUNITY_HISTORY_RETENTION_MS = 30_000;
 const publicOpportunityHistory = (now = Date.now()) => filterOpportunityFeed(
   detector.list({ includeDisappeared: true, includeStale: true })
@@ -626,7 +639,7 @@ function updateSettings(payload) {
     if (key === 'alertMinEdge' && value > 0.5) throw new Error(`Invalid setting: ${key}`);
     settings[key] = value;
   }
-  if ('alertsEnabled' in payload) settings.alertsEnabled = payload.alertsEnabled === true;
+  if ('alertsEnabled' in payload) settings.alertsEnabled = settings.alertsHardDisabled ? false : payload.alertsEnabled === true;
   if ('alertVerifiedEnabled' in payload) settings.alertVerifiedEnabled = payload.alertVerifiedEnabled === true;
   if ('alertTestCandidatesEnabled' in payload) settings.alertTestCandidatesEnabled = payload.alertTestCandidatesEnabled === true;
   if ('alertBookmakers' in payload) settings.alertBookmakers = Array.isArray(payload.alertBookmakers) ? payload.alertBookmakers : String(payload.alertBookmakers).split(',').map(s => s.trim()).filter(Boolean);

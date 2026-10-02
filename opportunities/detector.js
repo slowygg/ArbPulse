@@ -285,6 +285,7 @@ export class OpportunityDetector {
           // produced this candidate, when the runtime already recorded one.
           bookmakerQuoteEventId: quote.quoteEventId ?? null,
           marketId: orderbook.id,
+          polymarketEventId: orderbook.eventId ?? null,
           sport: quote.sport,
           sportId: quote.sportId ?? null,
           discipline: quote.discipline ?? null,
@@ -340,6 +341,7 @@ export class OpportunityDetector {
           observedTimestamps: { bookmaker: sourceTime(quote), polymarket: sourceTime(orderbook) },
           receivedTimestamps: { bookmaker: finiteTimestamp(quote.receivedTimestamp), polymarket: finiteTimestamp(orderbook.receivedTimestamp) },
           ...calculation,
+          calculationState: calculation.state,
           status,
           reason
         });
