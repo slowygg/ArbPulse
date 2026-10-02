@@ -512,6 +512,7 @@ export class TelegramNotifier {
       nextRetryAt: this.nextRetryAt || null,
       commandPolling: this.commandPolling,
       telegramInbound: { enabled: this.commandPolling, polling: this.commandPolling, ownerPid: this.receiverLock?.metadata?.pid ?? (this.receiverLock?.owner?.pid ?? null), ownerPort: this.receiverLock?.metadata?.runtimePort ?? (this.receiverLock?.owner?.runtimePort ?? null), lockStatus: this.receiverLockStatus },
+      deliveryEnabled: !this.hardDisabled && this.alertsEnabled,
       lastCommandAt: this.lastCommandAt,
       commandError: this.commandError,
       commandsConfigured: this.commandsConfigured,

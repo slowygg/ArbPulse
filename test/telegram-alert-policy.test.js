@@ -28,4 +28,16 @@ test('Telegram notifier: hard-disable blocks delivery, polling, and preference r
   await assert.rejects(() => notifier.sendConnectionTest(), /hard-disabled/);
   assert.equal(requests.length, 0);
   assert.equal(notifier.getStatus().hardDisabled, true);
+  assert.equal(notifier.getStatus().deliveryEnabled, false);
+  assert.equal(notifier.getStatus().commandPolling, false);
+  assert.equal(notifier.getStatus().telegramInbound.polling, false);
+});
+
+test('Telegram hard-disable remains authoritative after preference updates and restart policy resolution', async () => {
+  const notifier = new TelegramNotifier({ token: 'token', chatId: '42', hardDisabled: true });
+  notifier.setAlertPreferences({ enabled: true, verifiedEnabled: true, testCandidatesEnabled: true });
+  assert.equal(notifier.alertsEnabled, false);
+  assert.equal(notifier.startCommandPolling(), false);
+  assert.deepEqual(notifier.getStatus().telegramInbound, { enabled: false, polling: false, ownerPid: null, ownerPort: null, lockStatus: 'DISABLED' });
+  assert.deepEqual(resolveTelegramAlertPolicy({ environmentValue: 'false', persistedEnabled: true }), { hardDisabled: true, enabled: false });
 });

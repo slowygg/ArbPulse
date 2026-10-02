@@ -767,7 +767,10 @@ for (const signal of ['SIGINT', 'SIGTERM']) {
     void closeEvidenceJournal(signal).finally(() => server.close(() => process.exit(0)));
   });
 }
-notifier.startCommandPolling(() => {
+// A process-level alert hard-disable is an operational safety boundary. Keep
+// the startup path gated as well as the notifier methods so persisted/runtime
+// preferences can never start Telegram polling when it is disabled.
+if (!settings.alertsHardDisabled) notifier.startCommandPolling(() => {
   const opportunities = publicOpportunities(detector.list()).filter((item) => item.lifecycleStatus !== 'DISAPPEARED');
   const bookmaker = bookmakerConnector.getStatus?.() ?? {};
   const polymarket = polymarketConnector.getStatus?.() ?? {};
