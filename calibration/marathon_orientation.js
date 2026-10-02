@@ -9,6 +9,7 @@ const finite = (value) => {
 
 const safe = (value, max = 300) => value === null || value === undefined || value === '' ? null : String(value).slice(0, max);
 const normalize = (value) => String(value ?? '').trim().toLocaleLowerCase('ru-RU').replace(/ё/g, 'е').replace(/\s+/g, ' ');
+const marketIdentity = (value) => String(value ?? 'match-winner').trim().toLowerCase() || 'match-winner';
 
 export const MARATHON_ORIENTATION_CLASSIFICATIONS = Object.freeze([
   'W1_HOME_W2_AWAY',
@@ -26,9 +27,9 @@ const EVENT_VERIFIED_CLASSIFICATIONS = new Set(['W1_HOME_W2_AWAY', 'W1_AWAY_W2_H
  * teams. It intentionally never generalizes an observation to another
  * Marathon event, even when the team names happen to be identical.
  */
-export function createBookmakerEventOrientationResolver(observations = [], { maxQuoteAgeMs = 15_000, bookmakers = BOOKMAKER_ORIENTATION_SLUGS } = {}) {
+export function createBookmakerEventOrientationResolver(observations = [], { bookmakers = BOOKMAKER_ORIENTATION_SLUGS } = {}) {
   const rows = Array.isArray(observations) ? observations.filter((row) => row && typeof row === 'object') : [];
-  return ({ bookmakerSlug, providerEventId, homeTeam, awayTeam, providerOutcomeKey } = {}) => {
+  return ({ bookmakerSlug, providerEventId, homeTeam, awayTeam, marketId, providerOutcomeKey } = {}) => {
     const bookmaker = String(bookmakerSlug ?? '').toLowerCase();
     if (!bookmakers.map((value) => String(value).toLowerCase()).includes(bookmaker)) return null;
     const outcomeKey = String(providerOutcomeKey ?? '').toLowerCase();
@@ -36,17 +37,22 @@ export function createBookmakerEventOrientationResolver(observations = [], { max
     const eventId = String(providerEventId ?? '');
     const home = normalize(homeTeam);
     const away = normalize(awayTeam);
+    const market = marketIdentity(marketId);
     if (!eventId || !home || !away || home === away) return null;
     const valid = rows.filter((row) => {
-      const recordedClassification = String(row.classification ?? '');
-      const age = finite(row.quoteAgeMs);
+      const recordedClassification = String(row.classification ?? classifyMarathonOrientation(row));
+      const w1Team = normalize(row.w1Team ?? (recordedClassification === 'W1_HOME_W2_AWAY' ? row.homeTeam : recordedClassification === 'W1_AWAY_W2_HOME' ? row.awayTeam : null));
+      const w2Team = normalize(row.w2Team ?? (recordedClassification === 'W1_HOME_W2_AWAY' ? row.awayTeam : recordedClassification === 'W1_AWAY_W2_HOME' ? row.homeTeam : null));
       return EVENT_VERIFIED_CLASSIFICATIONS.has(recordedClassification)
         && classifyMarathonOrientation(row) === recordedClassification
+        && row.revoked !== true
         && String(row.bookmakerSlug ?? row.bookmaker ?? 'marathon').toLowerCase() === bookmaker
         && String(row.providerEventId ?? '') === eventId
+        && marketIdentity(row.marketId) === market
         && normalize(row.homeTeam) === home
         && normalize(row.awayTeam) === away
-        && age !== null && age >= 0 && age <= maxQuoteAgeMs;
+        && w1Team && w2Team && w1Team !== w2Team
+        && new Set([home, away]).has(w1Team) && new Set([home, away]).has(w2Team);
     });
     const classifications = new Set(valid.map((row) => row.classification));
     // Contradictory manual observations are evidence of uncertainty, not a
@@ -115,6 +121,7 @@ export function buildBookmakerOrientationCandidates(quotes = [], { now = Date.no
           providerEventId,
           homeTeam: quote.homeTeam,
           awayTeam: quote.awayTeam,
+          marketId,
           providerOutcomeKey: outcomeKey
         })
         : null;
@@ -187,6 +194,10 @@ function sanitizeObservation(input = {}, now = Date.now()) {
     ? input.classification
     : classifyMarathonOrientation(input);
   const recordedAt = finite(input.recordedAt) ?? now;
+  const homeTeam = safe(input.homeTeam);
+  const awayTeam = safe(input.awayTeam);
+  const w1Team = classification === 'W1_HOME_W2_AWAY' ? homeTeam : classification === 'W1_AWAY_W2_HOME' ? awayTeam : null;
+  const w2Team = classification === 'W1_HOME_W2_AWAY' ? awayTeam : classification === 'W1_AWAY_W2_HOME' ? homeTeam : null;
   return {
     schemaVersion: 1,
     observationId: safe(input.observationId) ?? `MAR-ORIENT-${recordedAt}-${safe(input.providerEventId) ?? 'unknown'}`,
@@ -194,10 +205,13 @@ function sanitizeObservation(input = {}, now = Date.now()) {
     verificationTimestamp: finite(input.verificationTimestamp) ?? recordedAt,
     bookmakerSlug: safe(input.bookmakerSlug ?? input.bookmaker)?.toLowerCase() ?? 'marathon',
     providerEventId: safe(input.providerEventId),
+    marketId: safe(input.marketId ?? input.bookmakerMarketId ?? 'match-winner'),
     phase: ['LIVE', 'PREMATCH'].includes(String(input.phase ?? '').toUpperCase()) ? String(input.phase).toUpperCase() : 'UNKNOWN',
     discipline: safe(input.discipline),
-    homeTeam: safe(input.homeTeam),
-    awayTeam: safe(input.awayTeam),
+    homeTeam,
+    awayTeam,
+    w1Team,
+    w2Team,
     w1Odds: finite(input.w1Odds),
     w2Odds: finite(input.w2Odds),
     sourceTimestamp: finite(input.sourceTimestamp),

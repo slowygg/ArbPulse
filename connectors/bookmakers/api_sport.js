@@ -392,6 +392,7 @@ export function mapApiSportWinnerQuotes(match, {
           providerEventId: event.providerEventId,
           homeTeam: event.homeTeam,
           awayTeam: event.awayTeam,
+          marketId: market.id ?? market.marketId ?? market.key ?? 'match-winner',
           providerOutcomeKey: outcomeKey
         })
         : null;

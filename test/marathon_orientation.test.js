@@ -118,8 +118,8 @@ test('manual W1_AWAY_W2_HOME evidence maps the exact event in reverse', () => {
 test('calibration candidate displays a manual mapping only for the verified event', () => {
   withOrientationObservation([{ actualFirstOutcomeTeam: 'Alpha' }], (eventOrientationResolver) => {
     const [candidate] = buildMarathonOrientationCandidates([
-      { bookmakerSlug: 'marathon', providerEventId: 'event-1', marketId: 'result', homeTeam: 'Alpha', awayTeam: 'Beta', providerOutcomeKey: 'w1', odds: 1.8, sourceTimestamp: 9_500, receivedTimestamp: 10_000 },
-      { bookmakerSlug: 'marathon', providerEventId: 'event-1', marketId: 'result', homeTeam: 'Alpha', awayTeam: 'Beta', providerOutcomeKey: 'w2', odds: 2.1, sourceTimestamp: 9_500, receivedTimestamp: 10_000 }
+      { bookmakerSlug: 'marathon', providerEventId: 'event-1', marketId: 'match-winner', homeTeam: 'Alpha', awayTeam: 'Beta', providerOutcomeKey: 'w1', odds: 1.8, sourceTimestamp: 9_500, receivedTimestamp: 10_000 },
+      { bookmakerSlug: 'marathon', providerEventId: 'event-1', marketId: 'match-winner', homeTeam: 'Alpha', awayTeam: 'Beta', providerOutcomeKey: 'w2', odds: 2.1, sourceTimestamp: 9_500, receivedTimestamp: 10_000 }
     ], { now: 10_000, eventOrientationResolver });
     assert.equal(candidate.orientationVerified, true);
     assert.equal(candidate.w1Team, 'Alpha');
@@ -128,11 +128,10 @@ test('calibration candidate displays a manual mapping only for the verified even
   });
 });
 
-test('mismatch, inconclusive, stale, or absent event evidence never verifies Marathon orientation', () => {
+test('mismatch, inconclusive, or absent event evidence never verifies Marathon orientation', () => {
   const inputs = [
     [{ actualFirstOutcomeTeam: 'Other' }],
     [{ actualFirstOutcomeTeam: 'Alpha', actualHomeOdds: null }],
-    [{ actualFirstOutcomeTeam: 'Alpha', quoteAgeMs: 20_000 }],
     []
   ];
   for (const observations of inputs) {
@@ -142,4 +141,13 @@ test('mismatch, inconclusive, stale, or absent event evidence never verifies Mar
       assert.ok(quotes.every((quote) => quote.requiresIndependentOrientation === true));
     });
   }
+});
+
+test('old calibration quote age remains auditable but does not invalidate a later fresh Marathon quote', () => {
+  withOrientationObservation([{ actualFirstOutcomeTeam: 'Alpha', quoteAgeMs: 20_000 }], (eventOrientationResolver) => {
+    const quotes = mapApiSportWinnerQuotes(marathonMatch(), { bookmakers: ['marathon'], observedAt: 10_000, eventOrientationResolver });
+    assert.ok(quotes.every((quote) => quote.orientationVerified === true));
+    assert.ok(quotes.every((quote) => quote.orientationCalibrationQuoteAgeMs === 20_000));
+    assert.ok(quotes.every((quote) => quote.quoteAgeMs < 15_000));
+  });
 });

@@ -9,21 +9,22 @@ import {
   createBookmakerEventOrientationResolver
 } from '../calibration/marathon_orientation.js';
 import { mapApiSportWinnerQuotes } from '../connectors/bookmakers/api_sport.js';
+import { manualVerificationReady } from '../opportunities/manual_verification_ready.js';
 
-function match(bookmaker = 'melbet', id = 'evt-1') {
+function match(bookmaker = 'melbet', id = 'evt-1', home = 'Alpha', away = 'Beta', marketId = null) {
   return {
     id,
     status: 'inprogress',
     startTimestamp: 1_000,
     category: { name: 'Counter Strike 2' },
     tournament: { name: 'Test League' },
-    homeTeam: { name: 'Alpha' },
-    awayTeam: { name: 'Beta' },
+    homeTeam: { name: home },
+    awayTeam: { name: away },
     oddsBk: {
       [bookmaker]: {
         updatedAt: 9_500,
         isBettingActive: true,
-        markets: [{ name: { en: 'Result (2 way)' }, hasArgument: false, stakeKeys: ['w1', 'w2'], stakes: {
+        markets: [{ ...(marketId ? { id: marketId } : {}), name: { en: 'Result (2 way)' }, hasArgument: false, stakeKeys: ['w1', 'w2'], stakes: {
           w1: { name: { en: 'Win1' }, factor: 1.8 },
           w2: { name: { en: 'Win2' }, factor: 2.1 }
         } }]
@@ -55,6 +56,54 @@ test('orientation evidence does not cross bookmaker or provider event identity',
   const otherBookmaker = mapApiSportWinnerQuotes(match('pari', 'evt-1'), { bookmakers: ['pari'], observedAt: 10_000, eventOrientationResolver: resolver });
   assert.ok(sameTeamsOtherEvent.every((quote) => quote.orientationVerified === false));
   assert.ok(otherBookmaker.every((quote) => quote.orientationVerified === false));
+});
+
+test('durable event orientation applies to later fresh quotes without using historical calibration quote age as freshness', () => {
+  const resolver = createBookmakerEventOrientationResolver([{
+    bookmakerSlug: 'melbet', providerEventId: '17235855', marketId: 'match-winner',
+    homeTeam: 'FaZe', awayTeam: 'Astralis', quoteAgeMs: 44_233,
+    actualFirstOutcomeTeam: 'Astralis', actualHomeOdds: 1.55, actualAwayOdds: 2.37
+  }]);
+  const quotes = mapApiSportWinnerQuotes(match('melbet', '17235855', 'FaZe', 'Astralis'), {
+    bookmakers: ['melbet'], observedAt: 10_000, eventOrientationResolver: resolver
+  });
+  assert.deepEqual(quotes.map((quote) => [quote.providerOutcomeKey, quote.outcome]), [['w1', 'Astralis'], ['w2', 'FaZe']]);
+  assert.ok(quotes.every((quote) => quote.orientationVerified === true));
+  assert.ok(quotes.every((quote) => quote.quoteAgeMs < 15_000));
+  assert.ok(quotes.every((quote) => quote.orientationCalibrationQuoteAgeMs === 44_233));
+});
+
+test('event orientation fails closed on participant or market identity mismatch', () => {
+  const resolver = createBookmakerEventOrientationResolver([{
+    bookmakerSlug: 'melbet', providerEventId: 'evt-1', marketId: 'match-winner',
+    homeTeam: 'Alpha', awayTeam: 'Beta', actualFirstOutcomeTeam: 'Alpha', actualHomeOdds: 1.8, actualAwayOdds: 2.1
+  }]);
+  const differentParticipants = mapApiSportWinnerQuotes(match('melbet', 'evt-1', 'Alpha', 'Gamma'), { bookmakers: ['melbet'], observedAt: 10_000, eventOrientationResolver: resolver });
+  const differentMarket = mapApiSportWinnerQuotes(match('melbet', 'evt-1', 'Alpha', 'Beta', 'map-winner'), { bookmakers: ['melbet'], observedAt: 10_000, eventOrientationResolver: resolver });
+  assert.ok(differentParticipants.every((quote) => quote.orientationVerified === false));
+  assert.ok(differentMarket.every((quote) => quote.orientationVerified === false));
+});
+
+test('a valid event orientation never bypasses current bookmaker or Polymarket freshness gates', () => {
+  const now = 100_000;
+  const readyInput = {
+    status: 'UNVERIFIED_MAPPING', calculationState: 'EXECUTABLE', providerEventId: '17235855', polymarketEventId: 'pm-1', bookmakerOutcomeKey: 'w1',
+    bookmaker: { odds: 2.3 }, polymarket: { tokenId: 'pm-token' }, rawArbRoiPct: 3.5, bestAsk: 0.5, vwap: 0.5, availableLiquidityUsdc: 1_000, guaranteedProfitRub: 60
+  };
+  assert.equal(manualVerificationReady({ ...readyInput, sourceTimestamps: { bookmaker: now, polymarket: now } }, { now })?.status, 'MANUAL_VERIFICATION_READY');
+  assert.equal(manualVerificationReady({ ...readyInput, sourceTimestamps: { bookmaker: now - 15_001, polymarket: now } }, { now }), null, 'STALE_BOOKMAKER remains blocked');
+  assert.equal(manualVerificationReady({ ...readyInput, sourceTimestamps: { bookmaker: now, polymarket: now - 15_001 } }, { now }), null, 'STALE_POLYMARKET remains blocked');
+});
+
+test('17235855-style reversed mapping assigns w1 to Astralis, so the hedge must be FaZe', () => {
+  const resolver = createBookmakerEventOrientationResolver([{
+    bookmakerSlug: 'melbet', providerEventId: '17235855', marketId: 'match-winner', homeTeam: 'FaZe', awayTeam: 'Astralis',
+    actualFirstOutcomeTeam: 'Astralis', actualHomeOdds: 1.55, actualAwayOdds: 2.37
+  }]);
+  const [w1] = mapApiSportWinnerQuotes(match('melbet', '17235855', 'FaZe', 'Astralis'), { bookmakers: ['melbet'], observedAt: 10_000, eventOrientationResolver: resolver });
+  assert.equal(w1.providerOutcomeKey, 'w1');
+  assert.equal(w1.outcome, 'Astralis');
+  assert.equal(['FaZe', 'Astralis'].find((team) => team !== w1.outcome), 'FaZe');
 });
 
 test('inconclusive and mismatched observations never verify MelBet or PARI', () => {
