@@ -6,6 +6,7 @@
     <meta name="theme-color" content="#090c11" />
     <title>ArbPulse — Live Arbitrage Terminal</title>
     <link rel="stylesheet" href="/style.css" />
+    <link rel="stylesheet" href="/terminal.css" />
   </head>
   <body>
     <header class="terminal-bar">
@@ -17,46 +18,51 @@
         <button class="nav-link" id="open-settings" type="button">SETTINGS</button>
       </nav>
       <div class="system-strip">
-        <span class="mode-badge" id="mode-label">PAPER MODE</span><span class="system-state" id="system-status"><i></i> CHECKING</span>
-        <span class="top-stat"><small>LIVE</small><b id="top-live-count">0</b></span><span class="top-stat"><small>CONFIRMED</small><b id="top-confirmed-count">0</b></span>
+        <span class="mode-badge" id="mode-label">PAPER MODE</span><span class="runtime-indicator connecting" id="runtime-indicator"><i></i><span id="connection-label">CONNECTING</span></span>
+        <span class="system-state" id="system-status"><i></i> CHECKING</span>
+        <span class="source-indicator waiting" id="top-api-status"><i></i> API-SPORT <b>CHECKING</b></span>
+        <span class="source-indicator waiting" id="top-pm-status"><i></i> POLYMARKET <b>CHECKING</b></span>
+        <span class="top-stat prepared-stat"><small>PREPARED</small><b id="top-prepared-count">— / —</b></span>
+        <span class="top-stat bank-stat"><small>BANK</small><b id="top-bank-value">—</b></span>
+        <span class="top-stat count-stat"><small>LIVE</small><b id="top-live-count">0</b></span><span class="top-stat count-stat"><small>CONFIRMED</small><b id="top-confirmed-count">0</b></span>
         <span class="clock" id="clock-at">—</span><button id="notification-button" class="icon-button" type="button" title="Уведомления" aria-label="Уведомления">●</button><button id="refresh-button" class="icon-button" type="button" title="Обновить" aria-label="Обновить">↻</button>
       </div>
     </header>
 
     <main class="workspace">
       <section class="view active" data-view="live" aria-labelledby="live-title">
-        <div class="page-heading"><div><p class="eyebrow">REAL-TIME MONITORING</p><h1 id="live-title">Live opportunities</h1><p>Verified market pairs, executable economics and source freshness.</p></div><div class="freshness"><span id="connection-label">Connecting</span><small>Last data <b id="updated-at">—</b></small></div></div>
-        <section class="provider-ribbon" id="provider-chips" aria-label="Статус провайдеров"><div class="provider-chip waiting"><i></i><span><b>Providers</b><small>Loading status…</small></span></div></section>
-        <section class="summary-grid" aria-label="Live summary">
-          <article><span>Test / blocked</span><strong id="opportunity-count">0</strong><small>not actionable</small></article><article class="positive"><span>Verified</span><strong id="executable-count">0</strong><small>executable now</small></article><article><span>Bank</span><strong id="bank-value">—</strong><small>RUB equivalent</small></article><article><span>USD/RUB</span><strong id="dashboard-fx-rate">—</strong><small id="dashboard-fx-meta">CBR · unavailable</small></article><article><span>Paper P&amp;L</span><strong id="paper-pnl">—</strong><small>since latest reset</small></article>
-        </section>
-        <section class="filter-bar" aria-label="Live filters">
-          <label>Discipline<select id="filter-discipline"><option value="all">All</option><option value="cs2">CS2</option><option value="dota2">Dota 2</option></select></label>
-          <label>Phase<select id="filter-phase"><option value="all">All</option><option value="live">LIVE</option><option value="prematch">PREMATCH</option></select></label>
-          <label>Bookmaker<select id="filter-bookmaker"><option value="all">All</option><option>BetBoom</option><option>MelBet</option><option>PARI</option><option>Marathon</option></select></label>
-          <label>Min raw edge<div><input id="filter-min-roi" type="number" min="0" step="0.5" value="3" /><span>%</span></div></label>
-          <label>Max quote age<div><input id="filter-max-age" type="number" min="0" step="1" value="15" /><span>s</span></div></label>
-          <label>State<select id="filter-state"><option value="all">All</option><option value="CONFIRMED">Confirmed</option><option value="VERIFYING">Verifying</option><option value="DETECTED">Detected</option><option value="STALE">Stale</option></select></label>
-          <label class="check-filter"><input id="filter-extreme" type="checkbox" /> Extreme only</label>
-          <label>Sort<select id="sort-by"><option value="edge">Guaranteed ROI</option><option value="profit">Guaranteed profit</option><option value="freshness">Freshness</option><option value="time">Lifetime</option></select></label>
-          <button class="ghost-button" id="reset-filters" type="button">Reset</button>
-        </section>
         <section id="arb-workspace" class="arb-workspace" aria-label="Arbitrage workspace">
-          <aside class="workspace-feed panel"><div class="section-head"><div><p class="eyebrow">OPPORTUNITY FEED</p><h2>Markets</h2></div><span id="workspace-feed-count">0</span></div><div id="workspace-feed-list" class="workspace-feed-list"><div class="empty-inline">Waiting for opportunities…</div></div><div class="workspace-history-heading">RECENTLY EXPIRED</div><div id="workspace-history-list" class="workspace-feed-list"><div class="empty-inline">No recently expired opportunities.</div></div></aside>
+          <aside id="workspace-controls" class="workspace-controls panel"><div class="section-head"><div><p class="eyebrow">FILTERS &amp; CONTROLS</p><h2>Scanner</h2></div><span>PAPER</span></div>
+            <section class="filter-bar" aria-label="Live filters">
+              <label>Discipline<select id="filter-discipline"><option value="all">All</option><option value="cs2">CS2</option><option value="dota2">Dota 2</option></select></label>
+              <label>Phase<select id="filter-phase"><option value="all">All</option><option value="live">LIVE</option><option value="prematch">PREMATCH</option></select></label>
+              <label>Bookmaker<select id="filter-bookmaker"><option value="all">All</option><option>BetBoom</option><option>MelBet</option><option>PARI</option><option>Marathon</option></select></label>
+              <label>Min raw edge<div><input id="filter-min-roi" type="number" min="0" step="0.5" value="3" /><span>%</span></div></label>
+              <label>Max quote age<div><input id="filter-max-age" type="number" min="0" step="1" value="15" /><span>s</span></div></label>
+              <label>State<select id="filter-state"><option value="all">All</option><option value="CONFIRMED">Confirmed</option><option value="VERIFYING">Verifying</option><option value="DETECTED">Detected</option><option value="STALE">Stale</option></select></label>
+              <label class="check-filter"><input id="filter-extreme" type="checkbox" /> Extreme only</label>
+              <label>Sort<select id="sort-by"><option value="edge">Guaranteed ROI</option><option value="profit">Guaranteed profit</option><option value="freshness">Freshness</option><option value="time">Lifetime</option></select></label>
+              <button class="ghost-button" id="reset-filters" type="button">Reset filters</button>
+            </section>
+            <section class="capital-controls"><div class="section-head"><div><p class="eyebrow">CALCULATOR</p><h3>Working capital</h3></div></div><label>Bank, ₽<input id="workspace-bank-rub" type="number" min="0" step="100" /></label><label>Minimum raw edge, %<input id="workspace-min-edge" type="number" min="0" step="0.1" /></label><div id="workspace-control-summary" class="workspace-control-summary"></div><button id="workspace-save-controls" class="primary-button" type="button">APPLY CAPITAL</button><p class="workspace-note">Existing sizing, FX, rounding and VWAP logic. Preview only; no order is submitted.</p></section>
+          </aside>
+          <aside class="workspace-feed panel"><div class="section-head"><div><p class="eyebrow">OPPORTUNITY FEED</p><h2>Live markets</h2></div><span id="workspace-feed-count">0</span></div><div id="workspace-feed-list" class="workspace-feed-list"><div class="empty-inline">Waiting for opportunities…</div></div><div class="workspace-history-heading">RECENTLY EXPIRED</div><div id="workspace-history-list" class="workspace-feed-list"><div class="empty-inline">No recently expired opportunities.</div></div></aside>
           <section id="selected-opportunity" class="selected-workspace panel"><div class="empty-inline">Select an opportunity to inspect its two-leg economics.</div></section>
-          <aside id="workspace-controls" class="workspace-controls panel"><div class="section-head"><div><p class="eyebrow">CALCULATOR</p><h2>Controls</h2></div><span>PAPER</span></div><label>Working capital, ₽<input id="workspace-bank-rub" type="number" min="0" step="100" /></label><label>Minimum raw edge, %<input id="workspace-min-edge" type="number" min="0" step="0.1" /></label><div id="workspace-control-summary" class="workspace-control-summary"></div><button id="workspace-save-controls" class="primary-button" type="button">APPLY CAPITAL</button><p class="workspace-note">Uses the existing calculator, FX cache, rounding and VWAP evidence. No order is submitted.</p></aside>
         </section>
-        <section class="panel" aria-label="Event preparation before arbitrage"><div class="section-head"><div><p class="eyebrow">PREPARE BEFORE EDGE</p><h2>Event preparation queue</h2></div><span>PAPER</span></div><div id="prepared-events" class="marathon-orientation-list">Loading matched events…</div></section>
-        <section class="panel" aria-label="Assisted PAPER workspace"><div class="section-head"><div><p class="eyebrow">SHADOW EXECUTION</p><h2>Assisted workspace · PAPER</h2></div><span>No orders</span></div><div id="shadow-workspace">Waiting for a prepared event to pass current gates.</div></section>
-        <section id="marathon-orientation-panel" class="panel marathon-calibration-panel" aria-label="Bookmaker orientation calibration">
-          <div class="section-head"><div><p class="eyebrow">BOOKMAKER CALIBRATION</p><h2>Orientation evidence</h2></div><span id="marathon-orientation-count">0</span></div>
-          <div id="marathon-orientation-list" class="marathon-orientation-list"><div class="empty-inline">No current Marathon Result (2 way) pairs.</div></div>
-        </section>
+        <details class="secondary-panels"><summary>EVENT PREPARATION &amp; EVIDENCE <span>queues · shadow state · provider detail · activity</span></summary>
+          <section class="provider-ribbon" id="provider-chips" aria-label="Detailed provider status"><div class="provider-chip waiting"><i></i><span><b>Providers</b><small>Loading status…</small></span></div></section>
+          <section class="summary-grid" aria-label="Live summary">
+            <article><span>Test / blocked</span><strong id="opportunity-count">0</strong><small>not actionable</small></article><article class="positive"><span>Verified</span><strong id="executable-count">0</strong><small>executable now</small></article><article><span>Bank</span><strong id="bank-value">—</strong><small>RUB equivalent</small></article><article><span>USD/RUB</span><strong id="dashboard-fx-rate">—</strong><small id="dashboard-fx-meta">CBR · unavailable</small></article><article><span>Paper P&amp;L</span><strong id="paper-pnl">—</strong><small>since latest reset</small></article>
+          </section>
+          <section class="panel" aria-label="Event preparation before arbitrage"><div class="section-head"><div><p class="eyebrow">PREPARE BEFORE EDGE</p><h2>Event preparation queue</h2></div><span>PAPER</span></div><div id="prepared-events" class="marathon-orientation-list">Loading matched events…</div></section>
+          <section class="panel" aria-label="Assisted PAPER workspace"><div class="section-head"><div><p class="eyebrow">SHADOW EXECUTION</p><h2>Assisted workspace · PAPER</h2></div><span>No orders</span></div><div id="shadow-workspace">Waiting for a prepared event to pass current gates.</div></section>
+          <section id="marathon-orientation-panel" class="panel marathon-calibration-panel" aria-label="Bookmaker orientation calibration"><div class="section-head"><div><p class="eyebrow">BOOKMAKER CALIBRATION</p><h2>Orientation evidence</h2></div><span id="marathon-orientation-count">0</span></div><div id="marathon-orientation-list" class="marathon-orientation-list"><div class="empty-inline">No current Marathon Result (2 way) pairs.</div></div></section>
+          <section class="activity-panel"><div class="section-head"><div><p class="eyebrow">LIVE ACTIVITY</p><h2>Recent terminal events</h2></div><span>Last 20</span></div><div id="activity-list" class="activity-list"><div class="empty-inline">Waiting for the first update…</div></div></section>
+        </details>
         <div class="results-heading legacy-opportunity-results"><div><h2>Confirmed opportunities</h2><span id="visible-count">0</span></div><small>Guaranteed metrics use backend-calculated stakes, liquidity and fees.</small></div>
         <section id="opportunities" class="opportunity-grid legacy-opportunity-results" aria-live="polite"></section>
         <div class="results-heading legacy-opportunity-results"><div><h2>Theoretical / blocked candidates</h2><span id="blocked-visible-count">0</span></div><small>Diagnostic only. These candidates cannot be executed until every safety check passes.</small></div>
         <section id="blocked-opportunities" class="opportunity-grid legacy-opportunity-results" aria-live="polite"></section>
-        <section class="activity-panel"><div class="section-head"><div><p class="eyebrow">LIVE ACTIVITY</p><h2>Recent terminal events</h2></div><span>Last 20</span></div><div id="activity-list" class="activity-list"><div class="empty-inline">Waiting for the first update…</div></div></section>
       </section>
 
       <section class="view" data-view="history" aria-labelledby="history-title">

@@ -94,6 +94,9 @@ async function refreshPreparation() {
   try {
     const [report, trace] = await Promise.all([api('/api/preparation/summary'), api('/api/shadow/workspace')]);
     const events = report.events;
+    const prepared = Number(report.preparedLiveEvents);
+    const matched = Number(report.matchedLiveEvents);
+    $('#top-prepared-count').textContent = Number.isFinite(prepared) && Number.isFinite(matched) ? `${prepared} / ${matched}` : '— / —';
     queue.innerHTML = renderPreparationQueue(report);
     queue.querySelectorAll('[data-preparation-map]').forEach((button) => button.addEventListener('click', async () => {
       const e = events.find((e) => e.preparationId === button.dataset.preparationMap);
@@ -125,7 +128,7 @@ async function refreshPreparation() {
     workspace.querySelector('a')?.addEventListener('click', () => { void recordOperator('T_BOOKMAKER_OPEN_ACTION'); });
     const prep = events.find((e) => e.preparationId === p.preparedIdentity.preparationId);
     workspace.insertAdjacentHTML('beforeend', `<p>Exact event pre-opened: ${prep?.bookmakerWindowPrepared ? 'OPERATOR CONFIRMED' : 'NOT CONFIRMED'}. Leg ordering is UNPROVEN; no real action is recommended.</p><label>CANARY SIMULATION · total hypothetical capital cap<select id="canary-cap"><option value="">Configured bank</option><option value="100">100 RUB</option><option value="250">250 RUB</option><option value="500">500 RUB</option></select></label><p>Canary retains all configured profit/edge/safety gates. A small cap can be rejected.</p>`);
-    if (paperTradePlan) workspace.insertAdjacentHTML('beforeend', `<section><h3>${escapeHtml(paperTradePlan.state)} · ${paperTradePlan.expiresAt > Date.now() ? 'TTL ACTIVE' : 'EXPIRED / REPRICE REQUIRED'}</h3><p>Plan ${escapeHtml(paperTradePlan.shadowId ?? '—')}: ${escapeHtml(paperTradePlan.detail ?? '')}</p><p>BK ${escapeHtml(paperTradePlan.bookmakerOutcome ?? '—')} · ${moneyOrDash(paperTradePlan.bookmakerStakeRub)} · PM ${escapeHtml(paperTradePlan.outcome ?? '—')} ${numberOrDash(paperTradePlan.shares)} shares · max ${numberOrDash(paperTradePlan.maxPrice)} · cost ${moneyOrDash(paperTradePlan.costRub)}</p><p>Profit ${moneyOrDash(paperTradePlan.guaranteedProfitRub)} · ROI ${pct(paperTradePlan.previewRoiPct)} · no submissions · frozen plan expires ${escapeHtml(paperTradePlan.expiresAt ? new Date(paperTradePlan.expiresAt).toISOString() : 'N/A')}</p></section>`);
+    if (paperTradePlan) workspace.insertAdjacentHTML('beforeend', `${readyPlanMarkup(paperTradePlan)}<section class="plan-summary"><p>Plan ${escapeHtml(paperTradePlan.shadowId ?? '—')}: ${escapeHtml(paperTradePlan.detail ?? '')}</p><p>BK ${escapeHtml(paperTradePlan.bookmakerOutcome ?? '—')} · ${moneyOrDash(paperTradePlan.bookmakerStakeRub)} · PM ${escapeHtml(paperTradePlan.outcome ?? '—')} ${numberOrDash(paperTradePlan.shares)} shares · max ${numberOrDash(paperTradePlan.maxPrice)} · cost ${moneyOrDash(paperTradePlan.costRub)}</p><p>Profit ${moneyOrDash(paperTradePlan.guaranteedProfitRub)} · ROI ${pct(paperTradePlan.previewRoiPct)} · frozen plan expires ${escapeHtml(paperTradePlan.expiresAt ? new Date(paperTradePlan.expiresAt).toISOString() : 'N/A')}</p></section>`);
     if ($('#shadow-prepare')) $('#shadow-prepare').textContent = 'PREPARE TRADE · PAPER ONLY';
     $('#shadow-prepare')?.addEventListener('click', async () => {
       try {
@@ -203,6 +206,7 @@ function renderStats() {
   const confirmed = positive.filter((item) => cardState(item) === 'CONFIRMED');
   const blocked = positive.filter((item) => cardState(item) !== 'CONFIRMED');
   $('#bank-value').textContent = rub.format(state.settings?.bankRub ?? 0);
+  $('#top-bank-value').textContent = rub.format(state.settings?.bankRub ?? 0);
   $('#opportunity-count').textContent = blocked.length;
   $('#executable-count').textContent = confirmed.length;
   $('#top-live-count').textContent = positive.length;
@@ -252,15 +256,20 @@ function renderWorkspace(rows) {
   if (history) history.innerHTML = expired.length ? expired.map((item) => `<div class="workspace-feed-item expired"><span class="workspace-feed-top"><b>${escapeHtml(item.homeTeam ?? '—')} <i>vs</i> ${escapeHtml(item.awayTeam ?? '—')}</b><em class="state-badge stale">EXPIRED</em></span><span class="workspace-feed-bottom"><span>${escapeHtml(item.bookmaker?.name ?? 'Bookmaker')} · peak ${pct(item.peakRawEdgePct ?? item.rawArbRoiPct)}</span><small>lived ${formatAge(item.lifetimeMs)} · last seen ${formatClock(item.lastSeen)}</small></span></div>`).join('') : '<div class="empty-inline">No recently expired opportunities.</div>';
   count.textContent = rows.length;
   if (!rows.length) {
-    feed.innerHTML = '<div class="empty-inline">No opportunities above the 3% raw-edge feed threshold.</div>';
-    detail.innerHTML = '<div class="empty-inline">Waiting for an opportunity that passes the feed filter.</div>';
+    const counts = state.funnel?.current?.counts ?? {};
+    const apiSport = state.health?.services?.bookmaker ?? {};
+    const polymarket = state.health?.services?.polymarket ?? {};
+    const matched = counts.commonEvents ?? counts.matchedEvents ?? state.events?.commonEventCount;
+    feed.innerHTML = `<div class="feed-empty"><b>Scanning markets</b><span>Waiting for an opportunity above ${escapeHtml(rawEdgeLabel())} raw edge.</span><small>Matched events ${Number.isFinite(Number(matched)) ? matched : '—'} · API-Sport ${serviceConnected(apiSport, 'api-sport') ? 'ONLINE' : 'OFFLINE'} · Polymarket ${polymarket.connected ? 'ONLINE' : 'OFFLINE'}</small></div>`;
+    detail.innerHTML = `<div class="detail-empty"><span class="eyebrow">SELECTED OPPORTUNITY</span><h2>No live selection</h2><p>When a market passes the ${escapeHtml(rawEdgeLabel())} feed threshold it will appear here with both legs, sizing and current blockers.</p><b>Scanner is still collecting observations.</b></div>`;
+    populateWorkspaceControls();
     return;
   }
   if (!rows.some((item) => item.id === state.selectedOpportunityId)) state.selectedOpportunityId = rows[0].id;
   feed.innerHTML = rows.map((item) => {
     const selected = item.id === state.selectedOpportunityId;
     const phase = normalizePhase(item.phase, item.startsAt);
-    return `<button type="button" class="workspace-feed-item ${selected ? 'selected' : ''}" data-workspace-select="${escapeHtml(item.id)}"><span class="workspace-feed-top"><b>${escapeHtml(item.homeTeam ?? '—')} <i>vs</i> ${escapeHtml(item.awayTeam ?? '—')}</b><em class="phase-badge ${phase}">${phase.toUpperCase()}</em></span><span class="workspace-feed-bottom"><span>${escapeHtml(item.bookmaker?.name ?? 'Bookmaker')} · ${escapeHtml(bookmakerOutcomeLabel(item))}</span><strong>${pct(item.rawArbRoiPct)}</strong><small>${formatAge(item.quoteAgeMs)} · ${workspaceState(item)}</small></span></button>`;
+    return `<button type="button" class="workspace-feed-item ${selected ? 'selected' : ''}" aria-pressed="${selected}" data-workspace-select="${escapeHtml(item.id)}"><span class="workspace-feed-top"><b>${escapeHtml(item.homeTeam ?? '—')} <i>vs</i> ${escapeHtml(item.awayTeam ?? '—')}</b><em class="phase-badge ${phase}">${phase.toUpperCase()}</em></span><span class="feed-bookmaker">${escapeHtml(item.bookmaker?.name ?? 'Bookmaker')} <i>·</i> ${escapeHtml(disciplineLabel(normalizeDiscipline(item.discipline ?? item.sport)))}</span><span class="feed-market">${escapeHtml(item.marketType ?? 'Match Winner')} · ${escapeHtml(bookmakerOutcomeLabel(item))}</span><span class="workspace-feed-bottom"><span>Raw edge</span><strong>${pct(item.rawArbRoiPct)}</strong><b class="feed-profit">${signedRub(guaranteedProfit(item))}</b></span><span class="feed-state-line"><small>${formatAge(item.quoteAgeMs)} quote age</small><em class="state-badge ${workspaceState(item).toLowerCase()}">${workspaceState(item)}</em></span></button>`;
   }).join('');
   detail.innerHTML = workspaceDetailTemplate(rows.find((item) => item.id === state.selectedOpportunityId));
   feed.querySelectorAll('[data-workspace-select]').forEach((button) => button.addEventListener('click', () => { state.selectedOpportunityId = button.dataset.workspaceSelect; renderWorkspace(rows); }));
@@ -276,10 +285,29 @@ function workspaceDetailTemplate(item) {
   const preview = Number(item.previewRoiPct ?? item.executableGuaranteedRoiPct);
   const bestAsk = Number(item.polymarketPrice ?? item.bestAsk);
   const liquidity = Number(item.availableLiquidityUsdc);
+  const pmCostUsd = Number(item.polymarketCostUsd ?? item.polymarketCostUsdc);
   const canPrepare = canPreparePolymarket(item);
   const link = bookmakerLink(item);
   const polymarketUrl = item.polymarket?.url;
-  return `<div class="selected-head"><div><p class="eyebrow">SELECTED OPPORTUNITY</p><h2>${escapeHtml(item.homeTeam ?? '—')} <span>vs</span> ${escapeHtml(item.awayTeam ?? '—')}</h2><p>${escapeHtml(disciplineLabel(normalizeDiscipline(item.discipline ?? item.sport)))} · ${escapeHtml(item.marketType ?? 'Match Winner')} · ${escapeHtml(bookmakerOutcomeLabel(item))}</p></div><div class="selected-state"><span class="phase-badge ${phase}">${phase.toUpperCase()}</span><b class="workspace-state ${currentState.toLowerCase()}">${currentState}</b></div></div><div class="workspace-metrics"><div><small>RAW EDGE</small><strong>${pct(raw)}</strong></div><div><small>PREVIEW EDGE</small><strong>${Number.isFinite(preview) ? pct(preview) : 'N/A'}</strong></div><div><small>QUOTE AGE</small><strong>${formatAge(item.quoteAgeMs)}</strong></div><div><small>BOOK ODDS</small><strong>${numberOrDash(item.bookmaker?.odds)}</strong></div><div><small>PM PRICE</small><strong>${numberOrDash(bestAsk)}</strong></div><div><small>PM LIQUIDITY</small><strong>${Number.isFinite(liquidity) ? `${decimal.format(liquidity)} USDC` : 'N/A'}</strong></div></div><div class="workspace-panels"><section class="workspace-card"><div class="section-head"><h3>SIZING PREVIEW</h3><span>PAPER ONLY</span></div>${workspaceSizingTemplate(item)}</section><section class="workspace-card"><div class="section-head"><h3>POLYMARKET ORDERBOOK</h3><span>${polymarketUrl ? 'LINK AVAILABLE' : 'LOCAL DATA'}</span></div><div class="workspace-kv"><span>Best ask <b>${numberOrDash(item.bestAsk)}</b></span><span>Depth <b>${Number.isFinite(liquidity) ? `${decimal.format(liquidity)} USDC` : 'N/A'}</b></span><span>VWAP <b>${numberOrDash(item.vwap)}</b></span><span>Required shares <b>${numberOrDash(item.polymarketShares)}</b></span><span>Required cost <b>${Number.isFinite(Number(item.polymarketCostUsd ?? item.polymarketCostUsdc)) ? `${decimal.format(Number(item.polymarketCostUsd ?? item.polymarketCostUsdc))} USD` : 'N/A'}</b></span></div></section></div>${marathonOrientationTemplate(item)}<section class="workspace-actions"><button class="primary-button" data-workspace-action="verify" data-id="${escapeHtml(item.id)}">VERIFY</button><button class="action-button" data-workspace-action="bookmaker" data-id="${escapeHtml(item.id)}" ${link.url ? '' : 'disabled'}>${bookmakerLinkLabel(link)}</button><button class="action-button" data-workspace-action="bet-details" data-id="${escapeHtml(item.id)}">COPY BET DETAILS</button><button class="action-button" data-workspace-action="prepare" data-id="${escapeHtml(item.id)}" ${canPrepare ? '' : 'disabled'}>PREPARE POLYMARKET</button></section><div class="workspace-reason ${currentState === 'BLOCKED' ? 'blocked' : ''}">${currentState === 'BLOCKED' ? `<b>BLOCKED</b> · ${escapeHtml(item.reason ?? 'Safety checks have not passed.')}` : currentState === 'MATH_CHECKED' ? 'Math/freshness check only. Execution has not been verified.' : 'PAPER preview only. No orders are submitted.'}</div>`;
+  return `<div class="selected-head"><div><p class="eyebrow">SELECTED OPPORTUNITY</p><h2>${escapeHtml(item.homeTeam ?? '—')} <span>vs</span> ${escapeHtml(item.awayTeam ?? '—')}</h2><p>${escapeHtml(disciplineLabel(normalizeDiscipline(item.discipline ?? item.sport)))} · ${escapeHtml(item.marketType ?? 'Match Winner')} · ${escapeHtml(bookmakerOutcomeLabel(item))} · ${escapeHtml(item.bookmaker?.name ?? 'Bookmaker')}</p></div><div class="selected-state"><span class="phase-badge ${phase}">${phase.toUpperCase()}</span><b class="workspace-state ${currentState.toLowerCase()}">${currentState}</b></div></div>
+    <div class="workspace-metrics"><div class="primary-metric"><small>RAW EDGE</small><strong>${pct(raw)}</strong></div><div><small>PREVIEW EDGE</small><strong>${Number.isFinite(preview) ? pct(preview) : 'N/A'}</strong></div><div><small>QUOTE AGE</small><strong>${formatAge(item.quoteAgeMs)}</strong></div><div><small>BOOK ODDS</small><strong>${numberOrDash(item.bookmaker?.odds)}</strong></div><div><small>PM PRICE</small><strong>${numberOrDash(bestAsk)}</strong></div><div><small>PM LIQUIDITY</small><strong>${Number.isFinite(liquidity) ? `${decimal.format(liquidity)} USDC` : 'N/A'}</strong></div></div>
+    <div class="workspace-panels"><section class="workspace-card execution-leg bookmaker-leg"><div class="section-head"><h3>BOOKMAKER LEG</h3><span>${escapeHtml(item.bookmaker?.name ?? 'BOOKMAKER')}</span></div><div class="leg-hero"><strong>${escapeHtml(bookmakerOutcomeLabel(item))}</strong><b>${numberOrDash(item.bookmaker?.odds)}</b></div><p>Stake <strong>${moneyOrDash(Number(item.bookmakerStakeRub))}</strong> · quote age ${formatAge(item.quoteAgeMs)}</p></section>
+    <section class="workspace-card execution-leg pm-leg"><div class="section-head"><h3>POLYMARKET LEG</h3><span>${polymarketUrl ? 'MARKET LINK' : 'LOCAL BOOK'}</span></div><div class="leg-hero"><strong>${escapeHtml(item.polymarket?.outcome ?? item.polymarketOutcome ?? 'Hedge outcome')}</strong><b>${numberOrDash(bestAsk)}</b></div><p>VWAP ${numberOrDash(item.vwap)} · ${numberOrDash(item.polymarketShares)} shares · ${formatAge(item.polymarketAgeMs ?? item.pmAgeMs)} age</p></section>
+    <section class="workspace-card economics-card"><div class="section-head"><h3>SIZING &amp; ECONOMICS</h3><span>PAPER PREVIEW</span></div>${workspaceSizingTemplate(item)}</section><section class="workspace-card"><div class="section-head"><h3>ORDERBOOK DEPTH</h3><span>${Number.isFinite(liquidity) ? `${decimal.format(liquidity)} USDC` : 'NOT AVAILABLE'}</span></div><div class="workspace-kv"><span>Best ask <b>${numberOrDash(item.bestAsk)}</b></span><span>VWAP <b>${numberOrDash(item.vwap)}</b></span><span>Required shares <b>${numberOrDash(item.polymarketShares)}</b></span><span>Required cost <b>${Number.isFinite(pmCostUsd) ? `${decimal.format(pmCostUsd)} USD` : 'N/A'}</b></span></div></section></div>
+    ${marathonOrientationTemplate(item)}<section class="workspace-actions"><button class="primary-button" data-workspace-action="verify" data-id="${escapeHtml(item.id)}">VERIFY</button><button class="action-button" data-workspace-action="bookmaker" data-id="${escapeHtml(item.id)}" ${link.url ? '' : 'disabled'}>${bookmakerLinkLabel(link)}</button><button class="action-button" data-workspace-action="bet-details" data-id="${escapeHtml(item.id)}">COPY BET DETAILS</button><button class="action-button" data-workspace-action="prepare" data-id="${escapeHtml(item.id)}" ${canPrepare ? '' : 'disabled'}>PREPARE POLYMARKET</button></section><div class="workspace-reason ${currentState === 'BLOCKED' ? 'blocked' : ''}">${currentState === 'BLOCKED' ? `<b>BLOCKED</b> · ${escapeHtml(item.reason ?? 'Safety checks have not passed.')}` : currentState === 'MATH_CHECKED' ? 'Math/freshness check only. Execution has not been verified.' : 'PAPER preview only. No orders are submitted.'}</div><details class="technical-details"><summary>TECHNICAL DETAILS</summary>${workspaceTechnicalTemplate(item)}</details>`;
+}
+
+function workspaceTechnicalTemplate(item) {
+  const fields = [
+    ['Candidate', item.candidateId ?? item.id], ['Provider event', item.providerEventId], ['Event ID', item.eventId],
+    ['Market', item.marketId ?? item.marketType], ['Source key', item.sourceKey ?? item.providerOutcomeKey],
+    ['Book quote version', item.bookmakerQuoteEventId ?? item.bookmakerQuoteVersionId],
+    ['PM event / market', [item.polymarket?.eventId ?? item.polymarketEventId, item.polymarket?.marketId ?? item.polymarketMarketId].filter(Boolean).join(' / ')],
+    ['PM token', item.polymarket?.tokenId ?? item.tokenId], ['Orientation evidence', item.bookmaker?.orientationObservationId ?? item.bookmaker?.orientationEvidence],
+    ['Source timestamp', item.sourceTimestamps?.bookmaker], ['PM book version', item.polymarketBookEventId ?? item.pmBookVersionId],
+    ['Raw ROI', item.rawArbRoiPct], ['Plan ID', item.planId]
+  ].filter(([, value]) => value !== undefined && value !== null && value !== '');
+  return `<dl>${fields.map(([label, value]) => `<div><dt>${escapeHtml(label)}</dt><dd>${escapeHtml(String(value))}</dd></div>`).join('') || '<p>Technical identifiers are not present in this snapshot.</p>'}</dl>`;
 }
 
 function marathonOrientationTemplate(item) {
@@ -409,6 +437,12 @@ function emptyStateTemplate() {
 function renderProviders() {
   const providers = providerModels();
   $('#provider-chips').innerHTML = providers.length ? providers.map((provider) => `<div class="provider-chip ${provider.tone}"><i></i><span><b>${escapeHtml(provider.name)}</b><small>${escapeHtml(provider.detail)}</small></span><em>${escapeHtml(provider.label)}</em></div>`).join('') : '<div class="provider-chip waiting"><i></i><span><b>Providers</b><small>No provider status reported</small></span><em>WAITING</em></div>';
+  const aggregate = providers.find((provider) => provider.name === 'API-Sport');
+  const apiSport = state.health?.services?.bookmaker ?? {};
+  const apiConnected = aggregate ? aggregate.tone === 'online' : serviceConnected(apiSport, 'api-sport');
+  const pm = providers.find((provider) => provider.name === 'Polymarket');
+  updateSourceIndicator($('#top-api-status'), 'API-SPORT', apiConnected ? 'ONLINE' : (aggregate?.label ?? 'OFFLINE'), apiConnected ? 'online' : (aggregate?.tone ?? 'offline'));
+  updateSourceIndicator($('#top-pm-status'), 'POLYMARKET', pm?.label ?? 'OFFLINE', pm?.tone ?? 'offline');
   const polymarketOnline = providers.some((provider) => provider.name === 'Polymarket' && provider.tone === 'online');
   const actionableBookmakerOnline = providers.some((provider) => provider.name !== 'Polymarket' && provider.tone === 'online');
   const anyProviderOnline = providers.some((provider) => provider.tone === 'online');
@@ -422,6 +456,49 @@ function renderProviders() {
   }
   recordProviderActivity(providers);
 }
+
+function updateSourceIndicator(node, name, status, tone) {
+  if (!node) return;
+  node.className = `source-indicator ${tone}`;
+  node.innerHTML = `<i></i> ${escapeHtml(name)} <b>${escapeHtml(status)}</b>`;
+}
+
+function setRuntimeIndicator(status) {
+  const node = $('#runtime-indicator');
+  if (!node) return;
+  const text = String(status ?? 'CONNECTING');
+  const tone = /connected|live/i.test(text) && !/degraded|reconnect/i.test(text) ? 'live'
+    : /degraded|reconnect/i.test(text) ? 'degraded' : 'connecting';
+  node.className = `runtime-indicator ${tone}`;
+  $('#connection-label').textContent = `RUNTIME ${tone === 'live' ? 'LIVE' : tone === 'degraded' ? 'RECONNECTING' : 'CONNECTING'}`;
+  node.title = text;
+}
+
+function readyPlanMarkup(plan) {
+  const expiresAt = Number(plan?.expiresAt);
+  if (plan?.state !== 'READY_TO_ACT') return `<section class="plan-state-card ${String(plan?.state ?? 'blocked').toLowerCase()}"><b>${escapeHtml(plan?.state ?? 'PLAN')}</b><span>${escapeHtml(plan?.detail ?? 'Current plan is not ready.')}</span></section>`;
+  if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) return '<section class="plan-state-card invalidated"><b>PLAN EXPIRED</b><span>Reprice and prepare again; this snapshot cannot be used.</span></section>';
+  const ttlMs = Math.max(0, Number(plan.ttlMs) || (expiresAt - Number(plan.preparedAt ?? plan.createdAt ?? Date.now())));
+  const latency = Number(plan.systemPreparationLatencyMs ?? plan.shadowToReadyMs);
+  return `<section class="ready-plan-card" data-ready-expiry="${expiresAt}" data-ready-ttl="${ttlMs}"><div class="ready-title"><i></i><b>READY TO ACT</b><span>PAPER · NO ORDER SUBMITTED</span></div><div class="ready-ttl"><strong data-ready-remaining>—</strong><small>PLAN REMAINING TTL</small></div>${ttlMs > 0 ? '<div class="ready-progress" role="progressbar" aria-label="Ready plan time remaining"><span data-ready-progress></span></div>' : ''}${Number.isFinite(latency) ? `<p>Prepared in <b>${escapeHtml(formatDuration(latency))}</b></p>` : ''}</section>`;
+}
+
+function tickReadyPlanCountdown() {
+  document.querySelectorAll('[data-ready-expiry]').forEach((node) => {
+    const remaining = Math.max(0, Number(node.dataset.readyExpiry) - Date.now());
+    const ttl = Number(node.dataset.readyTtl);
+    const label = node.querySelector('[data-ready-remaining]');
+    const bar = node.querySelector('[data-ready-progress]');
+    if (label) label.textContent = remaining > 0 ? formatDuration(remaining) : 'EXPIRED';
+    if (bar && ttl > 0) bar.style.width = `${Math.min(100, remaining / ttl * 100)}%`;
+    if (remaining <= 0) {
+      node.classList.add('invalidated');
+      const title = node.querySelector('.ready-title b');
+      if (title) title.textContent = 'EXPIRED · REPRICE REQUIRED';
+    }
+  });
+}
+setInterval(tickReadyPlanCountdown, 100);
 
 function providerModels() {
   const bookmaker = state.health?.services?.bookmaker ?? {};
@@ -709,8 +786,8 @@ async function sendTelegramTest() {
 function connectWebSocket() {
   if ([WebSocket.OPEN, WebSocket.CONNECTING].includes(state.socket?.readyState)) return;
   const protocol = location.protocol === 'https:' ? 'wss' : 'ws'; const socket = new WebSocket(`${protocol}://${location.host}/ws/opportunities`); state.socket = socket;
-  socket.addEventListener('open', () => { if (state.socket === socket) { state.lastHeartbeatAt = Date.now(); $('#connection-label').textContent = 'Connected'; } });
-  socket.addEventListener('close', () => { if (state.socket === socket) { state.socket = null; $('#connection-label').textContent = 'Reconnecting…'; clearTimeout(state.reconnectTimer); state.reconnectTimer = setTimeout(connectWebSocket, 1500); } });
+  socket.addEventListener('open', () => { if (state.socket === socket) { state.lastHeartbeatAt = Date.now(); setRuntimeIndicator('Connected'); } });
+  socket.addEventListener('close', () => { if (state.socket === socket) { state.socket = null; setRuntimeIndicator('Reconnecting…'); clearTimeout(state.reconnectTimer); state.reconnectTimer = setTimeout(connectWebSocket, 1500); } });
   socket.addEventListener('error', () => socket.close());
   socket.addEventListener('message', (event) => {
     if (state.socket !== socket) return; let message; try { message = JSON.parse(event.data); } catch { return; } state.lastHeartbeatAt = Date.now();
@@ -720,7 +797,7 @@ function connectWebSocket() {
       void refreshPreparation();
     }
     if (message.type === 'heartbeat') {
-      $('#connection-label').textContent = message.data.lastRefreshError ? 'Connected · scan degraded' : message.data.refreshInFlight ? 'Connected · scanning' : 'Connected';
+      setRuntimeIndicator(message.data.lastRefreshError ? 'Connected · scan degraded' : message.data.refreshInFlight ? 'Connected · scanning' : 'Connected');
       if (message.data.services) { state.health = { ...state.health, services: message.data.services }; const notifications = message.data.services.notifications; if (state.settings && notifications) { state.settings.alertsEnabled = notifications.alertsEnabled; state.settings.alertMinEdge = notifications.minAlertEdge; state.settings.alertVerifiedEnabled = notifications.verifiedAlertsEnabled; state.settings.alertTestCandidatesEnabled = notifications.testCandidateAlertsEnabled; if (Array.isArray(notifications.alertBookmakers)) state.settings.alertBookmakers = notifications.alertBookmakers; if (Array.isArray(notifications.alertDisciplines)) state.settings.alertDisciplines = notifications.alertDisciplines; if (Array.isArray(notifications.alertPhases)) state.settings.alertPhases = notifications.alertPhases; } if (state.settings && message.data.services.fx) state.settings.fx = message.data.services.fx; renderProviders(); renderFx(); renderSettingsActions(); populateSettings(); renderActivity(); }
       renderRealtimeClock();
     }
