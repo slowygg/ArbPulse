@@ -280,10 +280,50 @@ test('a harmless PM book version change revalidates and creates a new READY revi
   const updated = f.engine.report().traces[0];
   assert.equal(updated.planState, 'READY_TO_ACT');
   assert.equal(updated.readyPlan.revisionCount, 2);
+  assert.equal(updated.readyPlan.rootPlanId, originalPlan.planId);
+  assert.equal(updated.readyPlan.planId, `${originalPlan.planId}-R2`);
   assert.equal(updated.readyPlan.polymarketBookVersion, 'B-NEW');
   assert.equal(updated.readyPlan.originalReadyAt, originalPlan.createdAt);
   assert.equal(f.events.filter(e => e.type === 'READY_REVALIDATED').length, 1);
   assert.equal(f.events.filter(e => e.type === 'PLAN_INVALIDATED').length, 0);
+});
+
+test('same immutable PM book version skips duplicate READY revision even when observation timestamps change', () => {
+  const f = fixture(); f.engine.sourceChanged({ source: 'bookmaker', quotes: f.quotes });
+  const original = f.engine.report().traces[0].readyPlan;
+  f.advance(1);
+  f.books.get('T1').sourceTimestamp += 1;
+  f.books.get('T1').receivedTimestamp += 1;
+  f.engine.tick();
+  const updated = f.engine.report().traces[0];
+  assert.equal(updated.readyPlan.planId, original.planId);
+  assert.equal(updated.readyPlan.revisionCount, 1);
+  assert.ok(f.engine.report().counts.duplicatePmRevalidationsSkipped > 0);
+  assert.equal(f.events.filter(e => e.type === 'READY_REVALIDATED').length, 0);
+});
+
+test('multiple real PM versions use one stable root and non-cumulative immutable revision IDs', () => {
+  const f = fixture(); f.engine.sourceChanged({ source: 'bookmaker', quotes: f.quotes });
+  const root = f.engine.report().traces[0].readyPlan.planId;
+  f.books.get('T1').bookEventId = 'B-NEW-1'; f.engine.tick();
+  f.books.get('T1').bookEventId = 'B-NEW-2'; f.engine.tick();
+  const plan = f.engine.report().traces[0].readyPlan;
+  assert.equal(plan.rootPlanId, root);
+  assert.equal(plan.planId, `${root}-R3`);
+  assert.equal(plan.revisedFromPlanId, `${root}-R2`);
+  assert.equal(f.events.filter(e => e.type === 'READY_REVALIDATED').length, 2);
+});
+
+test('revised plan invalidation carries explicit canonical shadow and root identity', () => {
+  const f = fixture(); f.engine.sourceChanged({ source: 'bookmaker', quotes: f.quotes });
+  const root = f.engine.report().traces[0].readyPlan.planId;
+  f.books.get('T1').bookEventId = 'B-NEW'; f.engine.tick();
+  f.advance(2000); f.engine.tick();
+  const invalidation = f.events.find(e => e.type === 'PLAN_INVALIDATED').payload;
+  assert.equal(invalidation.shadowId, f.engine.report().traces[0].shadow.shadowId);
+  assert.equal(invalidation.rootPlanId, root);
+  assert.equal(invalidation.originalPlanId, root);
+  assert.equal(invalidation.planId, `${root}-R2`);
 });
 
 test('PM revalidation still invalidates when the new book loses executable economics', () => {

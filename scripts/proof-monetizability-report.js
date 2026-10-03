@@ -1,18 +1,11 @@
 import { normalizeTeamName } from '../normalization/teams.js';
 import { classifyProofRun } from './proof-runner-control.js';
 
-const shadowIdOf = (p) => {
-  if (p?.shadowId || p?.shadow?.shadowId) return p.shadowId ?? p.shadow.shadowId;
-  if (typeof p?.planId === 'string' && p.planId.startsWith('PLAN-SHADOW-')) {
-    const base = p.planId.slice('PLAN-'.length).replace(/-R\d+$/, '');
-    return base;
-  }
-  return null;
-};
+const explicitShadowIdOf = (p) => p?.shadowId ?? p?.shadow?.shadowId ?? null;
 const traceIdOf = (id) => typeof id === 'string' && id.startsWith('SHADOW-') ? id.slice(7) : null;
 
 export function createProofAccumulator(startedAt, durationMsRequested) {
-  return { startedAt, durationMsRequested, runtimePid: null, stopReason: null, cases: new Map(), safetyViolations: [],
+  return { startedAt, durationMsRequested, runtimePid: null, stopReason: null, cases: new Map(), planIdentities: new Map(), safetyViolations: [],
     maxCases: 4096, evidenceTruncated: false, samples: [], missed: { unpreparedOrientationPairs: new Set(), rejectionReasons: {} }, latestHealth: null,
     providerDiagnostics: { toleranceMs: 60_000, providers: {}, transitions: [], outages: [], degraded: false } };
 }
@@ -94,7 +87,15 @@ export function ingestProofEvent(acc, event) {
   }
   if (type === 'EVENT_PREPARED' && p.phase === 'LIVE' && !p.orientationVerified)
     acc.missed.unpreparedOrientationPairs.add([p.bookmakerSlug, p.providerEventId, p.marketId].join(':'));
-  const shadowId = shadowIdOf(p) ?? (typeof p.planId === 'string' && p.planId.startsWith('PLAN-SHADOW-') ? p.planId.slice(5) : null);
+  const explicitShadowId = explicitShadowIdOf(p);
+  if (explicitShadowId) for (const planId of [p.planId, p.rootPlanId, p.originalPlanId, p.previousPlanId]) {
+    if (typeof planId === 'string' && planId) acc.planIdentities.set(planId, explicitShadowId);
+  }
+  const shadowId = explicitShadowId
+    ?? acc.planIdentities.get(p.planId)
+    ?? acc.planIdentities.get(p.rootPlanId)
+    ?? acc.planIdentities.get(p.originalPlanId)
+    ?? null;
   const traceId = p.traceId ?? traceIdOf(shadowId);
   if (!shadowId && !traceId) return;
   const prior = traceId ? [...acc.cases].find(([, item]) => item.traceId === traceId) : null;
@@ -219,9 +220,10 @@ export function finalizeProofReport(acc, endedAt, { minFreeBytes = null, diskBef
     && acc.latestHealth?.safety?.autoExecution === false && acc.latestHealth?.telegram?.deliveryEnabled === false
     && acc.latestHealth?.telegram?.telegramInbound?.polling === false && acc.latestHealth?.telegram?.hardDisabled === true;
   const trackingComplete = ready.every(x => x.invalidationObserved);
-  const pass = independent.size >= 3 && captureable >= 2 && safetyOk && !acc.evidenceTruncated && trackingComplete
+  const evidenceCriteriaPass = independent.size >= 3 && captureable >= 2 && safetyOk && !acc.evidenceTruncated && trackingComplete
     && ready.every(x => x.orientationAndLinkageCorrect);
-  const runClassification = classifyProofRun(acc.stopReason, pass);
+  const runClassification = classifyProofRun(acc.stopReason, evidenceCriteriaPass);
+  const pass = runClassification.result === 'PASS';
   const lives = ready.map(x => x.readyLifetimeMs).filter(Number.isFinite).sort((a,b)=>a-b);
   const percentile = (values, p) => values.length ? values[Math.ceil(p * values.length) - 1] : null;
   const latencyDistribution = values => ({ samples: values.length, values,
@@ -244,7 +246,11 @@ export function finalizeProofReport(acc, endedAt, { minFreeBytes = null, diskBef
       inlineVerifyPass: opportunities.filter(x=>x.inlinePass).length, readyToAct: ready.length, independentReadyCases: independent.size, captureableAssisted: captureable },
     speed: { shadowToReadyMs: latencyDistribution(ready.map(x=>x.shadowToReadyMs).filter(Number.isFinite)),
       shadowToVerifyMs: latencyDistribution(ready.map(x=>x.shadowToVerifyMs).filter(Number.isFinite)) },
-    readyLifetime: { individualMs: ready.map(x=>x.readyLifetimeMs), medianMs: lives.length ? percentile(lives, .5) : null,
+    readyLifetime: { individualMs: ready.map(x=>x.readyLifetimeMs),
+      shortestMs: lives[0] ?? null, p25Ms: lives.length ? percentile(lives, .25) : null,
+      medianMs: lives.length ? percentile(lives, .5) : null, p50Ms: lives.length ? percentile(lives, .5) : null,
+      p75Ms: lives.length ? percentile(lives, .75) : null, p90Ms: lives.length ? percentile(lives, .9) : null,
+      longestMs: lives.at(-1) ?? null,
       thresholds: Object.fromEntries([100,250,500,1000,2000].map(n=>[n+'ms', ready.filter(x=>x.readyLifetimeMs >= n).length])) },
     opportunities, byBookmaker, trackingComplete, evidenceTruncated: acc.evidenceTruncated,
     invalidationBreakdown: ready.reduce((out,x)=>(out[x.exitReason]=(out[x.exitReason]??0)+1,out),{}),
@@ -255,7 +261,7 @@ export function finalizeProofReport(acc, endedAt, { minFreeBytes = null, diskBef
       telegramHardDisabled: acc.latestHealth?.telegram?.hardDisabled ?? null, bookmakerBets: 0, polymarketOrders: 0, telegramActivity: acc.telegramActivity ?? 0 },
     providerDiagnostics: acc.providerDiagnostics ?? null,
     disk: { beforeBytes: diskBefore, afterBytes: diskAfter, minFreeBytes }, runCompletion: runClassification.status,
-    businessGate: { pass, result: runClassification.result, readyForAssistedCanaryDesign: pass,
+    businessGate: { pass, numericTargetsPass: evidenceCriteriaPass, result: runClassification.result, readyForAssistedCanaryDesign: pass,
       primaryBlocker: pass ? null : runClassification.status !== 'COMPLETE' ? runClassification.primaryBlocker : acc.evidenceTruncated ? 'EVIDENCE_CAPTURE_LIMIT' : safetyOk ? opportunities.length === 0 ? 'NO_READY_TO_ACT_CASES'
       : ready.some(x=>!x.orientationAndLinkageCorrect) ? 'ORIENTATION_OR_SOURCE_LINKAGE'
       : !trackingComplete ? 'READY_INVALIDATION_UNOBSERVED'

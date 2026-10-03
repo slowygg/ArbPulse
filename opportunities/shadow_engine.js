@@ -25,7 +25,7 @@ export class ShadowEngine {
   constructor({ getSettings, getQuotes, getMarkets, getBook, calculateDrafts, linkSnapshot = s => ({ bookmakerQuoteEventId: s.bookmakerQuoteEventId, polymarketBookEventId: s.polymarketBookEventId, bookmakerQuoteLinkage: s.bookmakerQuoteLinkage, polymarketBookLinkage: s.polymarketBookLinkage }), emit = () => null, now = Date.now, maxPrepared = 512, maxTraces = 256, sourceConnected = () => true } = {}) {
     Object.assign(this, { getSettings, getQuotes, getMarkets, getBook, calculateDrafts, linkSnapshot, emit, now, maxPrepared, maxTraces, sourceConnected });
     this.prepared = new Map(); this.byToken = new Map(); this.active = new Map(); this.completed = []; this.settling = []; this.timings = [];
-    this.counts = { positiveEntries: 0, thresholdEntries: 0, shadowExecutions: 0, bookmakerDeltas: 0, polymarketDeltas: 0, checkpoints: 0, evidenceFailures: 0, capacityRejected: 0 };
+    this.counts = { positiveEntries: 0, thresholdEntries: 0, shadowExecutions: 0, bookmakerDeltas: 0, polymarketDeltas: 0, checkpoints: 0, evidenceFailures: 0, capacityRejected: 0, duplicatePmRevalidationsSkipped: 0 };
     this.lastPositive = new Set(); this.sequence = 0;
     this.verifyTimings = [];
   }
@@ -394,7 +394,9 @@ export class ShadowEngine {
       const p = result.snapshot, createdAt = this.now();
       const expiresAt = Math.min(createdAt + 2000, Math.min(...Object.values(p.sourceTimestamps)) + this.getSettings().maxQuoteAgeMs);
       if (expiresAt > createdAt) {
-        const plan = { planId: `PLAN-${trace.shadow.shadowId}`, state: 'READY_TO_ACT', paperOnly: true, submitsOrders: false,
+        const rootPlanId = `PLAN-${trace.shadow.shadowId}`;
+        const plan = { planId: rootPlanId, rootPlanId, originalPlanId: rootPlanId, revision: 1, revisionCount: 1,
+          originalReadyAt: createdAt, state: 'READY_TO_ACT', paperOnly: true, submitsOrders: false,
           candidateId: trace.candidateId, shadowId: trace.shadow.shadowId, providerEventId: p.providerEventId, bookmaker: p.bookmaker.name,
           teams: { home: p.homeTeam, away: p.awayTeam }, market: p.preparedIdentity.marketId, orientationEvidenceId: p.bookmaker.orientationObservationId,
           createdAt, preparedAt: createdAt, expiresAt, ttlMs: expiresAt - createdAt, capitalRub: p.workingCapitalRub,
@@ -423,7 +425,11 @@ export class ShadowEngine {
 
   invalidatePlan(trace, reason, detail = null) {
     if (trace.planState !== 'READY_TO_ACT') return;
-    trace.planState = 'PLAN_INVALIDATED'; trace.planInvalidation = { planId: trace.readyPlan.planId, at: this.now(), reason, detail };
+    const rootPlanId = trace.readyPlan.rootPlanId ?? trace.readyPlan.originalPlanId ?? `PLAN-${trace.shadow.shadowId}`;
+    trace.planState = 'PLAN_INVALIDATED'; trace.planInvalidation = {
+      planId: trace.readyPlan.planId, rootPlanId, originalPlanId: rootPlanId,
+      shadowId: trace.shadow.shadowId, at: this.now(), reason, detail
+    };
     this.record('PLAN_INVALIDATED', trace.planInvalidation);
   }
 
@@ -432,7 +438,13 @@ export class ShadowEngine {
     if (this.now() >= trace.readyPlan.expiresAt) return this.invalidatePlan(trace, 'TTL_EXPIRED');
     const result = this.verifySnapshot(trace.readyPlan.snapshot);
     if (!result.pass) this.invalidatePlan(trace, result.reason, result.detail);
-    else if (result.pmVersionChanged) this.reissueReadyPlan(trace, result);
+    else if (result.pmVersionChanged) {
+      const attachedVersion = trace.readyPlan.polymarketBookVersion;
+      const currentVersion = result.snapshot?.polymarketBookEventId;
+      if (attachedVersion != null && currentVersion != null && String(attachedVersion) === String(currentVersion))
+        this.counts.duplicatePmRevalidationsSkipped++;
+      else this.reissueReadyPlan(trace, result);
+    }
   }
 
   reissueReadyPlan(trace, result) {
@@ -440,12 +452,15 @@ export class ShadowEngine {
     const snapshot = result.snapshot;
     const now = this.now();
     const revision = Number(oldPlan.revisionCount ?? oldPlan.revision ?? 1) + 1;
+    const rootPlanId = oldPlan.rootPlanId ?? oldPlan.originalPlanId ?? `PLAN-${trace.shadow.shadowId}`;
     const sourceStamps = Object.values(snapshot.sourceTimestamps ?? {}).map(Number).filter(Number.isFinite);
     const expiresAt = Math.min(now + 2000, (sourceStamps.length ? Math.min(...sourceStamps) : now) + this.getSettings().maxQuoteAgeMs);
     if (!(expiresAt > now)) return this.invalidatePlan(trace, 'STALE_PM');
     const next = {
       ...oldPlan,
-      planId: `${oldPlan.planId}-R${revision}`,
+      planId: `${rootPlanId}-R${revision}`,
+      rootPlanId,
+      originalPlanId: rootPlanId,
       revision,
       revisionCount: revision,
       originalReadyAt: oldPlan.originalReadyAt ?? oldPlan.createdAt,
@@ -489,6 +504,8 @@ export class ShadowEngine {
     trace.planState = 'READY_TO_ACT';
     const details = {
       planId: next.planId,
+      rootPlanId,
+      originalPlanId: rootPlanId,
       previousPlanId: oldPlan.planId,
       shadowId: trace.shadow.shadowId,
       originalReadyAt: next.originalReadyAt,

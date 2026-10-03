@@ -80,3 +80,12 @@ test('provider diagnostics expire only after the bounded outage tolerance', () =
   assert.equal(updateProviderDiagnostics(acc, { bookmaker: { status: 'ONLINE' }, polymarket: { status: 'OFFLINE', lastError: 'down' } }, 61_999).expired, false);
   assert.equal(updateProviderDiagnostics(acc, { bookmaker: { status: 'ONLINE' }, polymarket: { status: 'OFFLINE', lastError: 'down' } }, 62_000).expired, true);
 });
+
+test('provider outage remains INCOMPLETE even when numeric proof targets were already met', () => {
+  assert.deepEqual(classifyProofRun('PROVIDER_OFFLINE', true), {
+    status: 'INCOMPLETE', result: 'INCOMPLETE', primaryBlocker: 'PROVIDER_OFFLINE'
+  });
+  assert.deepEqual(classifyProofRun('DURATION_COMPLETE', true), {
+    status: 'COMPLETE', result: 'PASS', primaryBlocker: null
+  });
+});

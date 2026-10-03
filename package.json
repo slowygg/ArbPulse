@@ -25,6 +25,7 @@
     "paper:bookmaker-verification:report": "node scripts/paper-latency-report.mjs",
     "paper:verification-report": "node scripts/paper-verification-report.mjs",
     "paper:proof-of-monetizability": "node scripts/paper-proof-of-monetizability.mjs",
+    "paper:proof-of-monetizability:rebuild": "node scripts/rebuild-proof-monetizability-report.mjs",
     "runtime:cutover:check": "node scripts/runtime-readiness.mjs cutover:check",
     "runtime:cutover:plan": "node scripts/runtime-readiness.mjs cutover:plan",
     "readiness:real": "node scripts/runtime-readiness.mjs real",

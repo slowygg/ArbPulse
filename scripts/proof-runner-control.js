@@ -12,9 +12,12 @@ export function recordPollResult(failures, endpoint, succeeded) {
 }
 
 export function classifyProofRun(stopReason, pass) {
-  if (pass) return { status: 'COMPLETE', result: 'PASS', primaryBlocker: null };
-  if (stopReason === 'DURATION_COMPLETE') return { status: 'COMPLETE', result: 'FAIL', primaryBlocker: 'NO_READY_TO_ACT_CASES' };
-  if (stopReason === 'BUSINESS_GATE_PASS') return { status: 'COMPLETE', result: 'PASS', primaryBlocker: null };
+  if (stopReason === 'BUSINESS_GATE_PASS') return pass
+    ? { status: 'COMPLETE', result: 'PASS', primaryBlocker: null }
+    : { status: 'INCOMPLETE', result: 'INCOMPLETE', primaryBlocker: 'BUSINESS_GATE_EVIDENCE_INCOMPLETE' };
+  if (stopReason === 'DURATION_COMPLETE') return pass
+    ? { status: 'COMPLETE', result: 'PASS', primaryBlocker: null }
+    : { status: 'COMPLETE', result: 'FAIL', primaryBlocker: 'NO_READY_TO_ACT_CASES' };
   if (stopReason === 'SAFETY_GATE_FAILED' || stopReason === 'STORAGE_PRESSURE' || stopReason === 'DISK_FREE_BELOW_8_GIB')
     return { status: 'SAFETY_STOP', result: 'INCOMPLETE', primaryBlocker: stopReason };
   return { status: 'INCOMPLETE', result: 'INCOMPLETE', primaryBlocker: stopReason ?? 'RUN_NOT_COMPLETED' };
