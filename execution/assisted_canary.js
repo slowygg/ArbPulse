@@ -108,9 +108,25 @@ function economicsGate(calculation, asks) {
   return null;
 }
 
+export class PaperCanarySimulationAdapter {
+  constructor() { this.kind = 'PAPER_SIMULATION'; }
+
+  execute(ticket, outcome = 'FULL_FILL') {
+    if (!ticket?.paperSimulationOnly) throw new Error('PAPER_TICKET_REQUIRED');
+    const normalized = String(outcome).toUpperCase();
+    const base = { orderId: `PAPER-${ticket.ticketId}-${normalized}`, averagePrice: ticket.vwap };
+    if (normalized === 'FULL_FILL') return { ...base, status: 'FILLED', filledShares: ticket.requestedShares };
+    if (normalized === 'PARTIAL_FILL') return { ...base, status: 'PARTIAL', filledShares: ticket.requestedShares / 2 };
+    if (normalized === 'UNKNOWN') return { orderId: null, status: 'UNKNOWN', filledShares: 0, averagePrice: null };
+    if (normalized === 'REJECTED') return { ...base, status: 'REJECTED', filledShares: 0 };
+    throw new Error('UNSUPPORTED_PAPER_SIMULATION_OUTCOME');
+  }
+}
+
 export class AssistedCanaryEngine {
   constructor({
     enabled = false,
+    rehearsalEnabled = false,
     getSettings,
     getTrace,
     verifySnapshot,
@@ -118,9 +134,11 @@ export class AssistedCanaryEngine {
     evidenceHealthy,
     record = () => false,
     now = () => Date.now(),
-    idFactory = (prefix, at) => `${prefix}-${at}-${Math.random().toString(16).slice(2, 10)}`
+    idFactory = (prefix, at) => `${prefix}-${at}-${Math.random().toString(16).slice(2, 10)}`,
+    simulationAdapter = new PaperCanarySimulationAdapter()
   } = {}) {
     this.enabled = enabled === true;
+    this.rehearsalEnabled = rehearsalEnabled === true;
     this.getSettings = getSettings ?? (() => ({}));
     this.getTrace = getTrace ?? (() => null);
     this.verifySnapshot = verifySnapshot ?? (() => ({ pass: false, reason: 'VERIFICATION_UNAVAILABLE' }));
@@ -129,6 +147,10 @@ export class AssistedCanaryEngine {
     this.record = record;
     this.now = now;
     this.idFactory = idFactory;
+    if (simulationAdapter?.kind !== 'PAPER_SIMULATION' || typeof simulationAdapter.execute !== 'function') {
+      throw new Error('PAPER_SIMULATION_ADAPTER_REQUIRED');
+    }
+    this.simulationAdapter = simulationAdapter;
     this.attempts = 0;
     this.current = null;
     this.unresolvedExposure = null;
@@ -136,13 +158,26 @@ export class AssistedCanaryEngine {
 
   isSafePaperMode() {
     const settings = this.getSettings();
+    return (this.canaryAdmitted(settings) || this.rehearsalAdmitted(settings));
+  }
+
+  canaryAdmitted(settings = this.getSettings()) {
     return this.enabled && settings.paperMode === true && settings.liveTradingEnabled !== true && settings.autoExecution !== true;
+  }
+
+  rehearsalAdmitted(settings = this.getSettings()) {
+    return this.rehearsalEnabled && !this.enabled && settings.paperMode === true
+      && settings.liveTradingEnabled !== true && settings.autoExecution !== true
+      && settings.alertsHardDisabled === true && settings.alertsEnabled !== true;
   }
 
   status() {
     return {
       mode: 'ASSISTED_CANARY',
       enabled: this.enabled,
+      rehearsal: this.rehearsalEnabled,
+      canaryArmed: this.canaryAdmitted(),
+      rehearsalArmed: this.rehearsalAdmitted(),
       armed: this.isSafePaperMode(),
       paperSimulationOnly: true,
       realSubmissionSupported: false,
@@ -156,7 +191,13 @@ export class AssistedCanaryEngine {
   }
 
   emit(type, payload = {}) {
-    const event = this.record(type, clone(payload));
+    const rehearsal = this.current?.rehearsal === true || (!this.current && this.rehearsalAdmitted());
+    const event = this.record(type, clone({
+      ...payload,
+      timings: this.current?.timings ?? payload.timings ?? null,
+      rehearsal,
+      effectLayer: rehearsal ? 'PAPER_SIMULATION' : 'CANARY_CONTROLLER'
+    }));
     return event === false ? null : event;
   }
 
@@ -186,8 +227,8 @@ export class AssistedCanaryEngine {
     return { ok: false, error: reason, status: this.status() };
   }
 
-  preflight({ shadowId, displayedOdds } = {}) {
-    if (!this.isSafePaperMode()) return this.reject('ASSISTED_CANARY_DISABLED_OR_UNSAFE');
+  preflight({ shadowId, displayedOdds, readyDisplayedAt = null } = {}) {
+    if (!this.isSafePaperMode()) return this.reject(this.rehearsalEnabled ? 'REHEARSAL_DISABLED_OR_UNSAFE' : 'ASSISTED_CANARY_DISABLED_OR_UNSAFE');
     if (this.unresolvedExposure) return this.reject('UNRESOLVED_EXPOSURE');
     if (this.attempts >= ASSISTED_CANARY_LIMITS.maxAttemptsPerSession) return this.reject('SESSION_ATTEMPT_LIMIT');
     if (this.current && !terminal.has(this.current.state)) return this.reject('CONCURRENT_CANARY_BLOCKED');
@@ -197,6 +238,9 @@ export class AssistedCanaryEngine {
 
     this.attempts += 1;
     const at = this.now();
+    const readyAt = finite(readyPlan.T_READY_TO_ACT ?? readyPlan.createdAt ?? readyPlan.preparedAt) ?? at;
+    const requestedDisplayedAt = finite(readyDisplayedAt);
+    const displayedAt = requestedDisplayedAt !== null && requestedDisplayedAt >= readyAt && requestedDisplayedAt <= at ? requestedDisplayedAt : at;
     this.current = {
       canaryId: this.idFactory('CANARY', at),
       shadowId: readyPlan.shadowId ?? shadowId,
@@ -205,13 +249,16 @@ export class AssistedCanaryEngine {
       createdAt: at,
       updatedAt: at,
       paperOnly: true,
+      rehearsal: this.rehearsalAdmitted(),
       realOrders: 0,
       automaticRetries: false,
-      evidence: {}
+      evidence: {},
+      timings: { readyAt, readyDisplayedAt: displayedAt, preflightAt: at, readyToPreflightMs: at - displayedAt }
     };
     this.transition('PREFLIGHT');
 
     const remainingReadyMs = finite(readyPlan.expiresAt) - at;
+    this.current.timings.remainingReadyAtPreflightMs = remainingReadyMs;
     if (!(remainingReadyMs >= ASSISTED_CANARY_LIMITS.minReadyRemainingMs)) return this.abort('READY_VALIDITY_TOO_SHORT', { remainingReadyMs });
     const displayed = finite(displayedOdds);
     if (!(displayed >= Number(readyPlan.bookmakerOdds))) return this.abort('DISPLAYED_ODDS_BELOW_PLAN', { displayedOdds: displayed, plannedOdds: readyPlan.bookmakerOdds });
@@ -272,7 +319,7 @@ export class AssistedCanaryEngine {
       snapshot: clone(snapshot)
     };
     this.transition('BOOK_PENDING', { plan });
-    const preflightEvidence = this.emit('CANARY_PREFLIGHT', { ...evidence, at, limits: ASSISTED_CANARY_LIMITS, plan: { ...plan, snapshot: undefined } });
+    const preflightEvidence = this.emit('CANARY_PREFLIGHT', { ...evidence, at, timings: this.current.timings, limits: ASSISTED_CANARY_LIMITS, plan: { ...plan, snapshot: undefined } });
     if (!preflightEvidence?.eventId) return this.abort('CRITICAL_EVIDENCE_WRITE_FAILED');
     this.current.evidenceIds = { preflight: preflightEvidence.eventId };
     return { ok: true, status: this.status() };
@@ -282,6 +329,11 @@ export class AssistedCanaryEngine {
     if (!this.current || this.current.canaryId !== canaryId) return this.reject('CANARY_NOT_FOUND');
     if (this.current.state !== 'BOOK_PENDING') return this.reject('INVALID_STATE');
     const acknowledgedAt = this.now();
+    this.current.timings.operatorClickAt = acknowledgedAt;
+    this.current.timings.bookAcceptedAt = acknowledgedAt;
+    this.current.timings.preflightToBookAcceptedMs = acknowledgedAt - this.current.timings.preflightAt;
+    this.current.timings.totalOperatorReactionMs = acknowledgedAt - this.current.timings.readyDisplayedAt;
+    this.current.timings.remainingReadyAtBookAcceptedMs = this.current.plan.readyExpiresAt - acknowledgedAt;
     const acknowledgementEvidence = this.emit('BOOK_OPERATOR_ACK', { ...this.current.evidence, at: acknowledgedAt, path: 'EXACT' });
     const accepted = {
       stakeRub: this.current.plan.bookmakerStakeRub,
@@ -302,7 +354,13 @@ export class AssistedCanaryEngine {
   bookAcceptedDifferent(canaryId, { stakeRub, odds } = {}) {
     if (!this.current || this.current.canaryId !== canaryId) return this.reject('CANARY_NOT_FOUND');
     if (this.current.state !== 'BOOK_PENDING') return this.reject('INVALID_STATE');
-    const actual = { stakeRub: finite(stakeRub), odds: finite(odds), at: this.now() };
+    const at = this.now();
+    this.current.timings.operatorClickAt = at;
+    this.current.timings.bookAcceptedAt = at;
+    this.current.timings.preflightToBookAcceptedMs = at - this.current.timings.preflightAt;
+    this.current.timings.totalOperatorReactionMs = at - this.current.timings.readyDisplayedAt;
+    this.current.timings.remainingReadyAtBookAcceptedMs = this.current.plan.readyExpiresAt - at;
+    const actual = { stakeRub: finite(stakeRub), odds: finite(odds), at };
     this.emit('BOOK_ACCEPTED_DIFFERENT', { ...this.current.evidence, ...actual });
     return this.expose('BOOK_ACCEPTED_DIFFERENT', { bookmaker: actual, polymarket: { filledShares: 0 } }, 'CANARY_PARTIAL');
   }
@@ -315,6 +373,7 @@ export class AssistedCanaryEngine {
 
   revalidateAfterBookAcceptance() {
     const startedAt = this.now();
+    this.current.timings.pmRevalidationStartedAt = startedAt;
     const health = this.getProviderHealth();
     if (!providerOnline(health.polymarket)) return this.expose('PROVIDER_DISCONNECT', { bookmaker: this.current.acceptedBookmaker, polymarket: { filledShares: 0 } });
     const verification = this.verifySnapshot(this.current.plan.snapshot);
@@ -341,6 +400,9 @@ export class AssistedCanaryEngine {
             : hedge.executableGuaranteedProfit < ASSISTED_CANARY_LIMITS.minGuaranteedProfitRub ? 'PROFIT_BELOW_ONE_RUB' : null;
     if (economicsReason) return this.expose(economicsReason, { bookmaker: this.current.acceptedBookmaker, polymarket: { filledShares: 0 }, hedge });
     const completedAt = this.now();
+    this.current.timings.pmRevalidatedAt = completedAt;
+    this.current.timings.bookAcceptedToPmRevalidatedMs = completedAt - this.current.acceptedBookmaker.acknowledgedAt;
+    this.current.timings.pmRevalidationLatencyMs = completedAt - startedAt;
     const latencyMs = completedAt - this.current.acceptedBookmaker.acknowledgedAt;
     if (latencyMs > ASSISTED_CANARY_LIMITS.maxBookToPmMs) return this.expose('BOOK_TO_PM_TIMEOUT', { bookmaker: this.current.acceptedBookmaker, polymarket: { filledShares: 0 }, latencyMs });
     const ticketExpiresAt = Math.min(completedAt + ASSISTED_CANARY_LIMITS.maxBookToPmMs, sourceTimestamp(snapshot, 'polymarket') + ASSISTED_CANARY_LIMITS.maxSourceAgeMs);
@@ -370,11 +432,22 @@ export class AssistedCanaryEngine {
       depth2xFillable: true,
       paperSimulationOnly: true
     };
+    this.current.timings.ticketCreatedAt = completedAt;
+    this.current.timings.pmRevalidatedToTicketMs = completedAt - this.current.timings.pmRevalidatedAt;
+    this.current.timings.ticketCreationLatencyMs = completedAt - startedAt;
+    this.current.timings.remainingReadyAtTicketMs = this.current.plan.readyExpiresAt - completedAt;
     this.transition('PM_REVALIDATED', { pmTicket: ticket });
     const ticketEvidence = this.emit('PM_REVALIDATED', { ...this.current.evidence, ...ticket });
     if (!ticketEvidence?.eventId) return this.expose('CRITICAL_EVIDENCE_WRITE_FAILED', { bookmaker: this.current.acceptedBookmaker, polymarket: { filledShares: 0 }, ticket });
     this.current.evidenceIds = { ...this.current.evidenceIds, pmRevalidated: ticketEvidence.eventId };
     return { ok: true, status: this.status() };
+  }
+
+  simulatePmExecution(canaryId, outcome) {
+    if (!this.current || this.current.canaryId !== canaryId) return this.reject('CANARY_NOT_FOUND');
+    if (this.current.rehearsal !== true || !this.rehearsalAdmitted()) return this.reject('PAPER_REHEARSAL_REQUIRED');
+    const result = this.simulationAdapter.execute(clone(this.current.pmTicket), outcome);
+    return this.simulatePmResult(canaryId, result);
   }
 
   simulatePmResult(canaryId, { status, filledShares = 0, averagePrice = null, orderId = null } = {}) {

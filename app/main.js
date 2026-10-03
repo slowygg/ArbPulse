@@ -247,6 +247,7 @@ shadowEngine = new ShadowEngine({
 });
 assistedCanary = new AssistedCanaryEngine({
   enabled: settings.assistedCanaryEnabled,
+  rehearsalEnabled: settings.assistedCanaryRehearsal,
   getSettings: () => settings,
   getTrace: (shadowId) => [...shadowEngine.active.values()].find((trace) => trace.shadow?.shadowId === shadowId) ?? null,
   verifySnapshot: (snapshot) => shadowEngine.verifySnapshot(snapshot),
@@ -584,7 +585,7 @@ async function handleApi(request, response, url) {
   if (request.method === 'GET' && pathname === '/api/canary') return json(response, 200, assistedCanary.status());
   if (request.method === 'POST' && pathname === '/api/canary/preflight') {
     const payload = await readJson(request);
-    const result = assistedCanary.preflight({ shadowId: String(payload.shadowId ?? ''), displayedOdds: payload.displayedOdds });
+    const result = assistedCanary.preflight({ shadowId: String(payload.shadowId ?? ''), displayedOdds: payload.displayedOdds, readyDisplayedAt: payload.readyDisplayedAt });
     return json(response, result.ok ? 200 : 409, result);
   }
   const canaryAction = pathname.match(/^\/api\/canary\/([^/]+)\/(book-accepted-exact|book-accepted-different|book-rejected|abort|simulate-pm|reconcile)$/);
@@ -597,7 +598,7 @@ async function handleApi(request, response, url) {
     else if (action === 'book-accepted-different') result = assistedCanary.bookAcceptedDifferent(canaryId, payload);
     else if (action === 'book-rejected') result = assistedCanary.bookRejected(canaryId, payload.reason);
     else if (action === 'abort') result = assistedCanary.abortByOperator(canaryId);
-    else if (action === 'simulate-pm') result = assistedCanary.simulatePmResult(canaryId, payload);
+    else if (action === 'simulate-pm') result = assistedCanary.simulatePmExecution(canaryId, payload.outcome);
     else result = assistedCanary.reconcileSettlement(canaryId, payload.note);
     return json(response, result.ok ? 200 : 409, result);
   }

@@ -14,6 +14,7 @@ const state = {
   events: { bookmaker: [], polymarket: [], commonEventCount: 0 }, settings: null, stats: null,
   health: null, funnel: null, plan: null, marathonOrientation: [], socket: null, reconnectTimer: null,
   canary: null,
+  canaryReadyDisplayedAtByPlan: new Map(),
   lastHeartbeatAt: 0, lastDataAt: 0, activity: [], opportunityStates: new Map(), providerStates: new Map(),
   filters: loadStoredFilters(), selectedOpportunityId: null
 };
@@ -115,6 +116,7 @@ async function refreshPreparation() {
       catch (error) { showToast(error.message, true); }
     }));
     if (!trace) return;
+    if (trace.readyPlan?.planId && !state.canaryReadyDisplayedAtByPlan.has(trace.readyPlan.planId)) state.canaryReadyDisplayedAtByPlan.set(trace.readyPlan.planId, Date.now());
     const p = trace.shadow.snapshot;
     const freshnessEnd = Math.min(p.sourceTimestamps.bookmaker, p.sourceTimestamps.polymarket) + (state.settings?.maxQuoteAgeMs ?? 15000);
     const valid = !trace.exit && Date.now() < freshnessEnd;
@@ -131,7 +133,7 @@ async function refreshPreparation() {
     const prep = events.find((e) => e.preparationId === p.preparedIdentity.preparationId);
     workspace.insertAdjacentHTML('beforeend', `<p>Exact event pre-opened: ${prep?.bookmakerWindowPrepared ? 'OPERATOR CONFIRMED' : 'NOT CONFIRMED'}. Leg ordering is UNPROVEN; no real action is recommended.</p><label>CANARY SIMULATION · total hypothetical capital cap<select id="canary-cap"><option value="">Configured bank</option><option value="100">100 RUB</option><option value="250">250 RUB</option><option value="500">500 RUB</option></select></label><p>Canary retains all configured profit/edge/safety gates. A small cap can be rejected.</p>`);
     workspace.insertAdjacentHTML('beforeend', assistedCanaryMarkup(canary, trace));
-    bindAssistedCanaryActions(shadowId, canary);
+    bindAssistedCanaryActions(shadowId, canary, trace?.readyPlan?.planId);
     if (paperTradePlan) workspace.insertAdjacentHTML('beforeend', `${readyPlanMarkup(paperTradePlan)}<section class="plan-summary"><p>Plan ${escapeHtml(paperTradePlan.shadowId ?? '—')}: ${escapeHtml(paperTradePlan.detail ?? '')}</p><p>BK ${escapeHtml(paperTradePlan.bookmakerOutcome ?? '—')} · ${moneyOrDash(paperTradePlan.bookmakerStakeRub)} · PM ${escapeHtml(paperTradePlan.outcome ?? '—')} ${numberOrDash(paperTradePlan.shares)} shares · max ${numberOrDash(paperTradePlan.maxPrice)} · cost ${moneyOrDash(paperTradePlan.costRub)}</p><p>Profit ${moneyOrDash(paperTradePlan.guaranteedProfitRub)} · ROI ${pct(paperTradePlan.previewRoiPct)} · frozen plan expires ${escapeHtml(paperTradePlan.expiresAt ? new Date(paperTradePlan.expiresAt).toISOString() : 'N/A')}</p></section>`);
     if ($('#shadow-prepare')) $('#shadow-prepare').textContent = 'PREPARE TRADE · PAPER ONLY';
     $('#shadow-prepare')?.addEventListener('click', async () => {
@@ -153,28 +155,35 @@ function assistedCanaryMarkup(canary, trace) {
   const plan = current?.plan;
   const ticket = current?.pmTicket;
   const enabled = canary.armed === true;
+  const rehearsal = canary.rehearsalArmed === true;
   const health = state.health?.services ?? {};
   const bookOnline = health.bookmaker?.connected === true && health.bookmaker?.streamNeedsResync !== true;
   const pmOnline = health.polymarket?.connected === true && health.polymarket?.streamNeedsResync !== true;
   const sourceAges = plan ? `${formatAge(plan.bookmakerAgeMs)} / ${formatAge(plan.polymarketAgeMs)}` : '—';
   return `<section class="assisted-canary ${enabled ? 'armed' : 'disabled'}" data-canary-expiry="${escapeHtml(String(ticket?.expiresAt ?? plan?.readyExpiresAt ?? trace?.readyPlan?.expiresAt ?? ''))}">
-    ${enabled ? '<div class="canary-banner">ASSISTED CANARY — 100 RUB MAX</div>' : ''}
-    <div class="section-head"><h3>ASSISTED CANARY</h3><span>${enabled ? escapeHtml(current?.state ?? 'READY FOR PREFLIGHT') : 'HARD DISABLED'}</span></div>
+    ${rehearsal ? '<div class="canary-banner">PAPER CANARY REHEARSAL · NO REAL MONEY</div>' : enabled ? '<div class="canary-banner">ASSISTED CANARY — 100 RUB MAX</div>' : ''}
+    <div class="section-head"><h3>${rehearsal ? 'PAPER CANARY REHEARSAL' : 'ASSISTED CANARY'}</h3><span>${enabled ? escapeHtml(current?.state ?? 'READY FOR PREFLIGHT') : 'HARD DISABLED'}</span></div>
     <div class="workspace-kv"><span>Bookmaker leg <b>${moneyOrDash(plan?.bookmakerStakeRub)}</b></span><span>Planned odds <b>${numberOrDash(plan?.bookmakerOdds ?? trace?.readyPlan?.bookmakerOdds)}</b></span><span>PM hedge <b>${escapeHtml(plan?.polymarketOutcome ?? trace?.readyPlan?.outcome ?? '—')}</b></span><span>PM shares / cost <b>${numberOrDash(ticket?.requestedShares ?? plan?.polymarketShares)} / ${moneyOrDash(ticket?.costRub ?? plan?.polymarketCostRub)}</b></span><span>Max PM price <b>${numberOrDash(ticket?.maxPrice ?? plan?.maxPrice)}</b></span><span>Combined <b>${moneyOrDash(ticket?.totalCapitalRub ?? plan?.totalCapitalRub)}</b></span><span>Guaranteed profit <b>${signedRub(ticket?.guaranteedProfitRub ?? plan?.guaranteedProfitRub)}</b></span><span>READY remaining <b data-canary-countdown>${formatAge(Math.max(0, Number(plan?.readyExpiresAt ?? trace?.readyPlan?.expiresAt ?? 0) - Date.now()))}</b></span><span>Source ages BK / PM <b>${sourceAges}</b></span><span>Providers <b>${bookOnline ? 'BK ONLINE' : 'BK BLOCKED'} · ${pmOnline ? 'PM ONLINE' : 'PM BLOCKED'}</b></span><span>Orientation evidence <b>${escapeHtml(current?.evidence?.orientationEvidenceId ?? trace?.readyPlan?.orientationEvidenceId ?? '—')}</b></span><span>Mode <b>PAPER SIMULATION ONLY</b></span></div>
     ${current?.unresolvedExposure ? `<div class="canary-exposure"><b>UNRESOLVED ONE-LEG EXPOSURE</b><pre>${escapeHtml(JSON.stringify(current.unresolvedExposure, null, 2))}</pre></div>` : ''}
-    <div class="orientation-actions"><label>Displayed bookmaker odds<input type="number" step="0.001" min="1.001" data-canary-displayed-odds value="${escapeHtml(String(trace?.readyPlan?.bookmakerOdds ?? ''))}" /></label><button class="primary-button" data-canary-action="preflight" ${enabled && trace?.planState === 'READY_TO_ACT' && !current ? '' : 'disabled'}>PREFLIGHT</button><button class="primary-button" data-canary-action="exact" ${current?.state === 'BOOK_PENDING' ? '' : 'disabled'}>BOOK ACCEPTED EXACT</button><button class="action-button" data-canary-action="different" ${current?.state === 'BOOK_PENDING' ? '' : 'disabled'}>BOOK ACCEPTED DIFFERENT</button><button class="action-button" data-canary-action="abort" ${current && !['CANARY_ABORT','CANARY_PARTIAL','CANARY_FAIL','SETTLEMENT_PENDING'].includes(current.state) ? '' : 'disabled'}>ABORT</button></div>
+    <div class="orientation-actions"><label>Displayed bookmaker odds<input type="number" step="0.001" min="1.001" data-canary-displayed-odds value="${escapeHtml(String(trace?.readyPlan?.bookmakerOdds ?? ''))}" /></label><button class="primary-button" data-canary-action="preflight" ${enabled && trace?.planState === 'READY_TO_ACT' && !current ? '' : 'disabled'}>PREFLIGHT</button><button class="primary-button" data-canary-action="exact" ${current?.state === 'BOOK_PENDING' ? '' : 'disabled'}>${rehearsal ? 'SIMULATE BOOK ACCEPTED EXACT' : 'BOOK ACCEPTED EXACT'}</button><button class="action-button" data-canary-action="different" ${current?.state === 'BOOK_PENDING' ? '' : 'disabled'}>${rehearsal ? 'SIMULATE BOOK ACCEPTED DIFFERENT' : 'BOOK ACCEPTED DIFFERENT'}</button><button class="action-button" data-canary-action="abort" ${current && !['CANARY_ABORT','CANARY_PARTIAL','CANARY_FAIL','SETTLEMENT_PENDING'].includes(current.state) ? '' : 'disabled'}>ABORT</button></div>
     <p class="workspace-note">No bookmaker automation and no Polymarket submission are connected. FAK may partially fill, so any future real enablement requires explicit partial reconciliation and separate operator review.</p>
   </section>`;
 }
 
-function bindAssistedCanaryActions(shadowId, canary) {
+function bindAssistedCanaryActions(shadowId, canary, planId) {
   document.querySelector('[data-canary-action="preflight"]')?.addEventListener('click', async () => {
     const displayedOdds = Number(document.querySelector('[data-canary-displayed-odds]')?.value);
-    try { await api('/api/canary/preflight', { method: 'POST', body: JSON.stringify({ shadowId, displayedOdds }) }); await refreshPreparation(); }
+    try { await api('/api/canary/preflight', { method: 'POST', body: JSON.stringify({ shadowId, displayedOdds, readyDisplayedAt: state.canaryReadyDisplayedAtByPlan.get(planId) ?? Date.now() }) }); await refreshPreparation(); }
     catch (error) { showToast(error.message, true); await refreshPreparation(); }
   });
   document.querySelector('[data-canary-action="exact"]')?.addEventListener('click', async () => {
-    try { await api(`/api/canary/${encodeURIComponent(canary.current.canaryId)}/book-accepted-exact`, { method: 'POST', body: '{}' }); await refreshPreparation(); }
+    try {
+      const result = await api(`/api/canary/${encodeURIComponent(canary.current.canaryId)}/book-accepted-exact`, { method: 'POST', body: '{}' });
+      if (canary.rehearsalArmed === true && result.status?.current?.state === 'PM_REVALIDATED') {
+        await api(`/api/canary/${encodeURIComponent(canary.current.canaryId)}/simulate-pm`, { method: 'POST', body: JSON.stringify({ outcome: 'FULL_FILL' }) });
+      }
+      await refreshPreparation();
+    }
     catch (error) { showToast(error.message, true); await refreshPreparation(); }
   });
   document.querySelector('[data-canary-action="different"]')?.addEventListener('click', async () => {

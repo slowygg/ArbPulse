@@ -57,6 +57,7 @@ export const settings = {
   // Independent, fail-closed operator workflow. Existing live/auto flags can
   // never arm it; the first implementation remains PAPER simulation only.
   assistedCanaryEnabled: booleanSetting('ARBPULSE_ASSISTED_CANARY_ENABLED', false),
+  assistedCanaryRehearsal: booleanSetting('ASSISTED_CANARY_REHEARSAL', booleanSetting('ARBPULSE_ASSISTED_CANARY_REHEARSAL', false)),
   polymarketMode: choiceSetting('ARBPULSE_POLYMARKET_MODE', ['live', 'mock'], 'live'),
   polymarketMarketLimit: numberSetting('ARBPULSE_POLYMARKET_MARKET_LIMIT', 100),
   apiSportApiKey: process.env.API_SPORT_API_KEY ?? '',
@@ -110,6 +111,7 @@ export const publicSettings = (current, runtime = {}) => ({
   autoExecution: current.autoExecution,
   assistedCanary: {
     enabled: current.assistedCanaryEnabled === true,
+    rehearsal: current.assistedCanaryRehearsal === true,
     realSubmissionSupported: false,
     maxTotalRub: 100,
     maxLegRub: 70,

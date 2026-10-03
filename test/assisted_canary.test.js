@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { AssistedCanaryEngine, ASSISTED_CANARY_LIMITS } from '../execution/assisted_canary.js';
+import { AssistedCanaryEngine, ASSISTED_CANARY_LIMITS, PaperCanarySimulationAdapter } from '../execution/assisted_canary.js';
 import { settings, publicSettings } from '../config/settings.js';
 
 function fixture(overrides = {}) {
@@ -27,14 +27,16 @@ function fixture(overrides = {}) {
   let id = 0;
   const engine = new AssistedCanaryEngine({
     enabled: overrides.enabled ?? true,
-    getSettings: () => ({ ...settings, paperMode: true, liveTradingEnabled: false, autoExecution: false, usdcRubRate: 100, polymarketFeeRate: 0.002, ...overrides.settings }),
+    rehearsalEnabled: overrides.rehearsalEnabled ?? false,
+    getSettings: () => ({ ...settings, paperMode: true, liveTradingEnabled: false, autoExecution: false, alertsEnabled: false, alertsHardDisabled: true, usdcRubRate: 100, polymarketFeeRate: 0.002, ...overrides.settings }),
     getTrace: (shadowId) => shadowId === 'SHADOW-1' ? trace : null,
     verifySnapshot: (expected) => verify(expected),
     getProviderHealth: () => health,
     evidenceHealthy: () => overrides.evidenceHealthy ?? true,
     record: (type, payload) => { const event = { eventId: `E-${events.length + 1}`, type, payload }; events.push(event); return event; },
     now: () => now,
-    idFactory: (prefix) => `${prefix}-${++id}`
+    idFactory: (prefix) => `${prefix}-${++id}`,
+    simulationAdapter: overrides.simulationAdapter
   });
   return {
     engine, events, trace,
@@ -56,12 +58,72 @@ function preflight(f) {
 
 test('assisted canary is independently disabled by default and exposes immutable limits', () => {
   assert.equal(settings.assistedCanaryEnabled, false);
+  assert.equal(settings.assistedCanaryRehearsal, false);
   const exposed = publicSettings({ ...settings, liveTradingEnabled: true, autoExecution: true });
   assert.equal(exposed.assistedCanary.enabled, false);
+  assert.equal(exposed.assistedCanary.rehearsal, false);
   assert.equal(exposed.assistedCanary.realSubmissionSupported, false);
   assert.equal(exposed.assistedCanary.maxTotalRub, 100);
   const f = fixture({ enabled: false });
   assert.equal(f.engine.preflight({ shadowId: 'SHADOW-1', displayedOdds: 2.2 }).error, 'ASSISTED_CANARY_DISABLED_OR_UNSAFE');
+});
+
+test('A-E rehearsal admission is separate and requires every PAPER safety gate', () => {
+  const off = fixture({ enabled: false, rehearsalEnabled: false });
+  assert.equal(off.engine.preflight({ shadowId: 'SHADOW-1', displayedOdds: 2.2 }).error, 'ASSISTED_CANARY_DISABLED_OR_UNSAFE');
+
+  const admitted = fixture({ enabled: false, rehearsalEnabled: true });
+  assert.equal(admitted.engine.status().enabled, false);
+  assert.equal(admitted.engine.status().rehearsalArmed, true);
+  assert.equal(preflight(admitted), admitted.engine.status().current.canaryId);
+  assert.equal(admitted.events[0].payload.rehearsal, true);
+
+  for (const unsafe of [
+    { paperMode: false },
+    { liveTradingEnabled: true },
+    { autoExecution: true },
+    { alertsHardDisabled: false },
+    { alertsEnabled: true }
+  ]) {
+    const f = fixture({ enabled: false, rehearsalEnabled: true, settings: unsafe });
+    assert.equal(f.engine.preflight({ shadowId: 'SHADOW-1', displayedOdds: 2.2 }).error, 'REHEARSAL_DISABLED_OR_UNSAFE');
+  }
+});
+
+test('F-H rehearsal simulation adapter reaches full fill without any real connector', () => {
+  let simulationCalls = 0;
+  const adapter = new PaperCanarySimulationAdapter();
+  const execute = adapter.execute.bind(adapter);
+  adapter.execute = (...args) => { simulationCalls++; return execute(...args); };
+  const f = fixture({ enabled: false, rehearsalEnabled: true, simulationAdapter: adapter });
+  const id = preflight(f);
+  assert.equal(f.engine.bookAcceptedExact(id).ok, true);
+  assert.equal(f.engine.simulatePmExecution(id, 'FULL_FILL').ok, true);
+  assert.equal(f.engine.status().current.state, 'SETTLEMENT_PENDING');
+  assert.equal(simulationCalls, 1);
+  assert.equal(f.engine.status().current.realOrders, 0);
+  assert.ok(f.events.every((event) => event.payload.rehearsal === true));
+  assert.ok(f.events.every((event) => event.payload.effectLayer === 'PAPER_SIMULATION'));
+  assert.ok(Number.isFinite(f.engine.status().current.timings.readyAt));
+  assert.ok(Number.isFinite(f.engine.status().current.timings.preflightAt));
+  assert.ok(Number.isFinite(f.engine.status().current.timings.operatorClickAt));
+  assert.ok(Number.isFinite(f.engine.status().current.timings.pmRevalidationLatencyMs));
+  assert.ok(f.events.some((event) => event.type === 'PM_ORDER_RESULT' && event.payload.finalStatus === 'FILLED'));
+
+  assert.throws(() => fixture({ simulationAdapter: { kind: 'REAL_CONNECTOR', execute() {} } }), /PAPER_SIMULATION_ADAPTER_REQUIRED/);
+});
+
+test('rehearsal partial and unknown results surface terminal exposure states', () => {
+  const partial = fixture({ enabled: false, rehearsalEnabled: true });
+  const partialId = preflight(partial); partial.engine.bookAcceptedExact(partialId);
+  assert.equal(partial.engine.simulatePmExecution(partialId, 'PARTIAL_FILL').error, 'PM_PARTIAL_FILL');
+  assert.equal(partial.engine.status().current.state, 'CANARY_PARTIAL');
+
+  const unknown = fixture({ enabled: false, rehearsalEnabled: true });
+  const unknownId = preflight(unknown); unknown.engine.bookAcceptedExact(unknownId);
+  assert.equal(unknown.engine.simulatePmExecution(unknownId, 'UNKNOWN').error, 'PM_STATUS_UNKNOWN');
+  assert.equal(unknown.engine.status().current.state, 'CANARY_FAIL');
+  assert.equal(unknown.engine.status().current.realOrders, 0);
 });
 
 test('A exact bookmaker acceptance reaches PAPER PM fill and settlement pending', () => {
