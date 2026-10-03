@@ -4,15 +4,16 @@ import { mkdir, open, stat, statfs, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { createProofAccumulator, finalizeProofReport, ingestProofEvent, registerPlanCheckpoint, simulateBankSizes } from './proof-monetizability-report.js';
+import { gracefulStopChild, resolveProofDurationMs, recordPollResult } from './proof-runner-control.js';
 
 const args = Object.fromEntries(process.argv.slice(2).map(x => { const [k, ...v] = x.replace(/^--/, '').split('='); return [k, v.join('=')]; }));
-const MAX_DURATION_MS = 4 * 60 * 60_000, durationMs = Math.min(MAX_DURATION_MS, Math.max(60_000, Number(args['duration-ms']) || MAX_DURATION_MS));
+const durationMs = resolveProofDurationMs(args['duration-ms']);
 const port = Math.max(1, Math.min(65535, Number(args.port) || 8787));
 const minFreeBytes = 8 * 1024 ** 3, startedAt = Date.now();
 const stamp = new Date(startedAt).toISOString().replace(/[:.]/g, '-'), reportDir = resolve('data', 'reports');
 const base = 'http://127.0.0.1:' + port, acc = createProofAccumulator(startedAt, durationMs);
 let child, journalPath, diskBefore = null, lastHealthSampleAt = 0, lastPrepAt = 0, cursor = 0, partial = '', decoder = new StringDecoder('utf8');
-let checkpointJobs = [], scheduledPlans = new Set(), tailHandle = null;
+let checkpointJobs = [], scheduledPlans = new Set(), tailHandle = null, pollFailures = {};
 let interrupted = null;
 process.once('SIGINT', () => { interrupted = 'SIGINT'; });
 process.once('SIGTERM', () => { interrupted = 'SIGTERM'; });
@@ -110,12 +111,7 @@ function sampleState(h, p, storage, settings) {
   acc.latestSettings = settings;
 }
 async function gracefulStop() {
-  if (!child || child.exitCode !== null) return;
-  const exited = new Promise(resolveExit => child.once('exit', resolveExit));
-  if (child.connected) child.send({ type: 'paper-validation-stop' });
-  let timedOut = false;
-  await Promise.race([exited, sleep(60_000).then(() => { timedOut = true; })]);
-  if (timedOut && child.exitCode === null) { child.kill(); acc.forcedStop = true; await exited; }
+  await gracefulStopChild(child, { onForcedStop: () => { acc.forcedStop = true; } });
 }
 
 try {
@@ -151,7 +147,8 @@ try {
     } catch (error) { if (error.message === 'SAFETY_GATE_FAILED') throw error; }
   }
   if (!ready) throw new Error('STARTUP_HEALTH_TIMEOUT');
-  const initialSettings = await local('/api/settings');
+  let initialSettings = null;
+  try { initialSettings = await local('/api/settings'); } catch { /* Settings are informational; runtime safety is checked separately. */ }
   const deadline = startedAt + durationMs;
   while (Date.now() < deadline && !interrupted) {
     if (child.exitCode !== null) throw new Error('RUNTIME_EXITED');
@@ -160,14 +157,40 @@ try {
     const freeBytes = await checkFree();
     if (freeBytes <= minFreeBytes) { acc.stopReason = 'DISK_FREE_BELOW_8_GIB'; break; }
     if (Date.now() - lastHealthSampleAt >= 5000) {
-      const [h, p, storage] = await Promise.all([local('/api/health'), local('/api/preparation/summary'), local('/api/diagnostics/storage')]);
+      lastHealthSampleAt = Date.now();
+      const results = await Promise.allSettled([local('/api/health'), local('/api/preparation/summary'), local('/api/diagnostics/storage')]);
+      const healthResult = results[0];
+      if (healthResult.status === 'rejected') {
+        const tracked = recordPollResult(pollFailures, 'health', false);
+        pollFailures = tracked.failures;
+        if (tracked.exhausted) { acc.stopReason = 'RUNNER_HEALTH_POLL_TIMEOUT'; break; }
+        await sleep(100);
+        continue;
+      }
+      const h = healthResult.value;
       if (!safeHealth(h)) { acc.safetyViolations.push('SAFETY_STATE_CHANGED'); throw new Error('SAFETY_GATE_FAILED'); }
       if (h.services?.bookmaker?.status !== 'ONLINE' || h.services?.polymarket?.status !== 'ONLINE') throw new Error('PROVIDER_OFFLINE');
+      pollFailures = recordPollResult(pollFailures, 'health', true).failures;
+      let otherPollFailed = false;
+      for (const [index, endpoint] of [[1, 'preparation'], [2, 'storage']]) {
+        const tracked = recordPollResult(pollFailures, endpoint, results[index].status === 'fulfilled');
+        pollFailures = tracked.failures;
+        if (tracked.exhausted) { acc.stopReason = 'RUNNER_' + endpoint.toUpperCase() + '_POLL_TIMEOUT'; otherPollFailed = true; break; }
+        if (results[index].status === 'rejected') otherPollFailed = true;
+      }
+      if (otherPollFailed) {
+        if (acc.stopReason) break;
+        continue;
+      }
+      const p = results[1].value, storage = results[2].value;
       if (storage.storagePressure || storage.freeBytes <= minFreeBytes) { acc.stopReason = 'STORAGE_PRESSURE'; break; }
       if (h.services?.evidenceJournal?.failures || h.services?.evidenceJournal?.droppedEvents) throw new Error('EVIDENCE_JOURNAL_UNHEALTHY');
-      const currentSettings = Date.now() - lastPrepAt > 60_000 ? await local('/api/settings') : initialSettings;
+      let currentSettings = initialSettings;
+      if (Date.now() - lastPrepAt > 60_000) {
+        try { currentSettings = await local('/api/settings'); initialSettings = currentSettings; } catch { /* Keep last known settings; they are not a safety input. */ }
+      }
       sampleState(h, p, storage, currentSettings);
-      lastHealthSampleAt = Date.now(); lastPrepAt = Date.now();
+      lastPrepAt = Date.now();
       acc.telegramActivity = (h.services.notifications.lastAttemptAt == null && h.services.notifications.lastSuccessAt == null
         && h.services.notifications.lastCommandAt == null) ? 0 : 1;
       if (acc.telegramActivity) { acc.safetyViolations.push('TELEGRAM_ACTIVITY'); throw new Error('SAFETY_GATE_FAILED'); }

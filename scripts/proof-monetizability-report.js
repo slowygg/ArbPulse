@@ -1,4 +1,5 @@
 import { normalizeTeamName } from '../normalization/teams.js';
+import { classifyProofRun } from './proof-runner-control.js';
 
 const shadowIdOf = (p) => p?.shadowId ?? p?.shadow?.shadowId ?? null;
 const traceIdOf = (id) => typeof id === 'string' && id.startsWith('SHADOW-') ? id.slice(7) : null;
@@ -163,6 +164,7 @@ export function finalizeProofReport(acc, endedAt, { minFreeBytes = null, diskBef
   const trackingComplete = ready.every(x => x.invalidationObserved);
   const pass = independent.size >= 3 && captureable >= 2 && safetyOk && !acc.evidenceTruncated && trackingComplete
     && ready.every(x => x.orientationAndLinkageCorrect);
+  const runClassification = classifyProofRun(acc.stopReason, pass);
   const lives = ready.map(x => x.readyLifetimeMs).filter(Number.isFinite).sort((a,b)=>a-b);
   const percentile = (values, p) => values.length ? values[Math.ceil(p * values.length) - 1] : null;
   const latencyDistribution = values => ({ samples: values.length, values,
@@ -194,9 +196,9 @@ export function finalizeProofReport(acc, endedAt, { minFreeBytes = null, diskBef
       liveTradingEnabled: acc.latestHealth?.safety?.liveTradingEnabled ?? null, autoExecution: acc.latestHealth?.safety?.autoExecution ?? null,
       telegramDelivery: acc.latestHealth?.telegram?.deliveryEnabled ?? null, telegramPolling: acc.latestHealth?.telegram?.telegramInbound?.polling ?? null,
       telegramHardDisabled: acc.latestHealth?.telegram?.hardDisabled ?? null, bookmakerBets: 0, polymarketOrders: 0, telegramActivity: acc.telegramActivity ?? 0 },
-    disk: { beforeBytes: diskBefore, afterBytes: diskAfter, minFreeBytes },
-    businessGate: { pass, result: pass ? 'PASS' : 'FAIL', readyForAssistedCanaryDesign: pass,
-      primaryBlocker: pass ? null : acc.evidenceTruncated ? 'EVIDENCE_CAPTURE_LIMIT' : safetyOk ? opportunities.length === 0 ? 'NO_READY_TO_ACT_CASES'
+    disk: { beforeBytes: diskBefore, afterBytes: diskAfter, minFreeBytes }, runCompletion: runClassification.status,
+    businessGate: { pass, result: runClassification.result, readyForAssistedCanaryDesign: pass,
+      primaryBlocker: pass ? null : runClassification.status !== 'COMPLETE' ? runClassification.primaryBlocker : acc.evidenceTruncated ? 'EVIDENCE_CAPTURE_LIMIT' : safetyOk ? opportunities.length === 0 ? 'NO_READY_TO_ACT_CASES'
       : ready.some(x=>!x.orientationAndLinkageCorrect) ? 'ORIENTATION_OR_SOURCE_LINKAGE'
       : !trackingComplete ? 'READY_INVALIDATION_UNOBSERVED'
       : captureable < 2 ? ready.every(x=>x.planCheckpoints.length === 0) ? 'READY_LIFETIME_UNOBSERVED' : 'READY_LIFETIME_UNDER_500MS'

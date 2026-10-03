@@ -35,6 +35,7 @@ test('proof report joins same-episode READY, exit, plan checkpoints, and indepen
 
 test('a historical READY without its shadow cannot satisfy the proof gate', () => {
   const a = createProofAccumulator(1, 1000);
+  a.stopReason = 'DURATION_COMPLETE';
   a.latestHealth = { safety: { paperMode: true, liveTradingEnabled: false, autoExecution: false },
     telegram: { deliveryEnabled: false, telegramInbound: { polling: false }, hardDisabled: true } };
   ingestProofEvent(a, { seq: 1, eventType: 'READY_TO_ACT', payload: linkedPlan });
