@@ -13,6 +13,7 @@ const state = {
   opportunities: [], opportunityHistory: [], diagnostics: [], quality: { stats: {}, records: [] }, executions: [],
   events: { bookmaker: [], polymarket: [], commonEventCount: 0 }, settings: null, stats: null,
   health: null, funnel: null, plan: null, marathonOrientation: [], socket: null, reconnectTimer: null,
+  canary: null,
   lastHeartbeatAt: 0, lastDataAt: 0, activity: [], opportunityStates: new Map(), providerStates: new Map(),
   filters: loadStoredFilters(), selectedOpportunityId: null
 };
@@ -92,7 +93,8 @@ async function refreshPreparation() {
   const queue = $('#prepared-events'), workspace = $('#shadow-workspace');
   if (!queue || !workspace) return;
   try {
-    const [report, trace] = await Promise.all([api('/api/preparation/summary'), api('/api/shadow/workspace')]);
+    const [report, trace, canary] = await Promise.all([api('/api/preparation/summary'), api('/api/shadow/workspace'), api('/api/canary').catch(() => null)]);
+    state.canary = canary;
     const events = report.events;
     const prepared = Number(report.preparedLiveEvents);
     const matched = Number(report.matchedLiveEvents);
@@ -128,6 +130,8 @@ async function refreshPreparation() {
     workspace.querySelector('a')?.addEventListener('click', () => { void recordOperator('T_BOOKMAKER_OPEN_ACTION'); });
     const prep = events.find((e) => e.preparationId === p.preparedIdentity.preparationId);
     workspace.insertAdjacentHTML('beforeend', `<p>Exact event pre-opened: ${prep?.bookmakerWindowPrepared ? 'OPERATOR CONFIRMED' : 'NOT CONFIRMED'}. Leg ordering is UNPROVEN; no real action is recommended.</p><label>CANARY SIMULATION · total hypothetical capital cap<select id="canary-cap"><option value="">Configured bank</option><option value="100">100 RUB</option><option value="250">250 RUB</option><option value="500">500 RUB</option></select></label><p>Canary retains all configured profit/edge/safety gates. A small cap can be rejected.</p>`);
+    workspace.insertAdjacentHTML('beforeend', assistedCanaryMarkup(canary, trace));
+    bindAssistedCanaryActions(shadowId, canary);
     if (paperTradePlan) workspace.insertAdjacentHTML('beforeend', `${readyPlanMarkup(paperTradePlan)}<section class="plan-summary"><p>Plan ${escapeHtml(paperTradePlan.shadowId ?? '—')}: ${escapeHtml(paperTradePlan.detail ?? '')}</p><p>BK ${escapeHtml(paperTradePlan.bookmakerOutcome ?? '—')} · ${moneyOrDash(paperTradePlan.bookmakerStakeRub)} · PM ${escapeHtml(paperTradePlan.outcome ?? '—')} ${numberOrDash(paperTradePlan.shares)} shares · max ${numberOrDash(paperTradePlan.maxPrice)} · cost ${moneyOrDash(paperTradePlan.costRub)}</p><p>Profit ${moneyOrDash(paperTradePlan.guaranteedProfitRub)} · ROI ${pct(paperTradePlan.previewRoiPct)} · frozen plan expires ${escapeHtml(paperTradePlan.expiresAt ? new Date(paperTradePlan.expiresAt).toISOString() : 'N/A')}</p></section>`);
     if ($('#shadow-prepare')) $('#shadow-prepare').textContent = 'PREPARE TRADE · PAPER ONLY';
     $('#shadow-prepare')?.addEventListener('click', async () => {
@@ -141,6 +145,49 @@ async function refreshPreparation() {
       catch (error) { showToast(error.message, true); }
     });
   } catch { /* Read-only workspace is optional during reconnect. */ }
+}
+
+function assistedCanaryMarkup(canary, trace) {
+  if (!canary) return '';
+  const current = canary.current;
+  const plan = current?.plan;
+  const ticket = current?.pmTicket;
+  const enabled = canary.armed === true;
+  const health = state.health?.services ?? {};
+  const bookOnline = health.bookmaker?.connected === true && health.bookmaker?.streamNeedsResync !== true;
+  const pmOnline = health.polymarket?.connected === true && health.polymarket?.streamNeedsResync !== true;
+  const sourceAges = plan ? `${formatAge(plan.bookmakerAgeMs)} / ${formatAge(plan.polymarketAgeMs)}` : '—';
+  return `<section class="assisted-canary ${enabled ? 'armed' : 'disabled'}" data-canary-expiry="${escapeHtml(String(ticket?.expiresAt ?? plan?.readyExpiresAt ?? trace?.readyPlan?.expiresAt ?? ''))}">
+    ${enabled ? '<div class="canary-banner">ASSISTED CANARY — 100 RUB MAX</div>' : ''}
+    <div class="section-head"><h3>ASSISTED CANARY</h3><span>${enabled ? escapeHtml(current?.state ?? 'READY FOR PREFLIGHT') : 'HARD DISABLED'}</span></div>
+    <div class="workspace-kv"><span>Bookmaker leg <b>${moneyOrDash(plan?.bookmakerStakeRub)}</b></span><span>Planned odds <b>${numberOrDash(plan?.bookmakerOdds ?? trace?.readyPlan?.bookmakerOdds)}</b></span><span>PM hedge <b>${escapeHtml(plan?.polymarketOutcome ?? trace?.readyPlan?.outcome ?? '—')}</b></span><span>PM shares / cost <b>${numberOrDash(ticket?.requestedShares ?? plan?.polymarketShares)} / ${moneyOrDash(ticket?.costRub ?? plan?.polymarketCostRub)}</b></span><span>Max PM price <b>${numberOrDash(ticket?.maxPrice ?? plan?.maxPrice)}</b></span><span>Combined <b>${moneyOrDash(ticket?.totalCapitalRub ?? plan?.totalCapitalRub)}</b></span><span>Guaranteed profit <b>${signedRub(ticket?.guaranteedProfitRub ?? plan?.guaranteedProfitRub)}</b></span><span>READY remaining <b data-canary-countdown>${formatAge(Math.max(0, Number(plan?.readyExpiresAt ?? trace?.readyPlan?.expiresAt ?? 0) - Date.now()))}</b></span><span>Source ages BK / PM <b>${sourceAges}</b></span><span>Providers <b>${bookOnline ? 'BK ONLINE' : 'BK BLOCKED'} · ${pmOnline ? 'PM ONLINE' : 'PM BLOCKED'}</b></span><span>Orientation evidence <b>${escapeHtml(current?.evidence?.orientationEvidenceId ?? trace?.readyPlan?.orientationEvidenceId ?? '—')}</b></span><span>Mode <b>PAPER SIMULATION ONLY</b></span></div>
+    ${current?.unresolvedExposure ? `<div class="canary-exposure"><b>UNRESOLVED ONE-LEG EXPOSURE</b><pre>${escapeHtml(JSON.stringify(current.unresolvedExposure, null, 2))}</pre></div>` : ''}
+    <div class="orientation-actions"><label>Displayed bookmaker odds<input type="number" step="0.001" min="1.001" data-canary-displayed-odds value="${escapeHtml(String(trace?.readyPlan?.bookmakerOdds ?? ''))}" /></label><button class="primary-button" data-canary-action="preflight" ${enabled && trace?.planState === 'READY_TO_ACT' && !current ? '' : 'disabled'}>PREFLIGHT</button><button class="primary-button" data-canary-action="exact" ${current?.state === 'BOOK_PENDING' ? '' : 'disabled'}>BOOK ACCEPTED EXACT</button><button class="action-button" data-canary-action="different" ${current?.state === 'BOOK_PENDING' ? '' : 'disabled'}>BOOK ACCEPTED DIFFERENT</button><button class="action-button" data-canary-action="abort" ${current && !['CANARY_ABORT','CANARY_PARTIAL','CANARY_FAIL','SETTLEMENT_PENDING'].includes(current.state) ? '' : 'disabled'}>ABORT</button></div>
+    <p class="workspace-note">No bookmaker automation and no Polymarket submission are connected. FAK may partially fill, so any future real enablement requires explicit partial reconciliation and separate operator review.</p>
+  </section>`;
+}
+
+function bindAssistedCanaryActions(shadowId, canary) {
+  document.querySelector('[data-canary-action="preflight"]')?.addEventListener('click', async () => {
+    const displayedOdds = Number(document.querySelector('[data-canary-displayed-odds]')?.value);
+    try { await api('/api/canary/preflight', { method: 'POST', body: JSON.stringify({ shadowId, displayedOdds }) }); await refreshPreparation(); }
+    catch (error) { showToast(error.message, true); await refreshPreparation(); }
+  });
+  document.querySelector('[data-canary-action="exact"]')?.addEventListener('click', async () => {
+    try { await api(`/api/canary/${encodeURIComponent(canary.current.canaryId)}/book-accepted-exact`, { method: 'POST', body: '{}' }); await refreshPreparation(); }
+    catch (error) { showToast(error.message, true); await refreshPreparation(); }
+  });
+  document.querySelector('[data-canary-action="different"]')?.addEventListener('click', async () => {
+    const stakeRub = Number(prompt('Actual accepted bookmaker stake, RUB'));
+    const odds = Number(prompt('Actual accepted bookmaker odds'));
+    if (!(stakeRub > 0) || !(odds > 1)) return showToast('Explicit accepted stake and odds are required.', true);
+    try { await api(`/api/canary/${encodeURIComponent(canary.current.canaryId)}/book-accepted-different`, { method: 'POST', body: JSON.stringify({ stakeRub, odds }) }); await refreshPreparation(); }
+    catch (error) { showToast(error.message, true); await refreshPreparation(); }
+  });
+  document.querySelector('[data-canary-action="abort"]')?.addEventListener('click', async () => {
+    try { await api(`/api/canary/${encodeURIComponent(canary.current.canaryId)}/abort`, { method: 'POST', body: '{}' }); await refreshPreparation(); }
+    catch (error) { showToast(error.message, true); await refreshPreparation(); }
+  });
 }
 setInterval(() => { if (!document.hidden) void refreshPreparation(); }, 2000);
 void refreshPreparation();
@@ -497,6 +544,11 @@ function tickReadyPlanCountdown() {
       if (title) title.textContent = 'EXPIRED · REPRICE REQUIRED';
     }
   });
+  document.querySelectorAll('[data-canary-expiry]').forEach((node) => {
+    const expiry = Number(node.dataset.canaryExpiry);
+    const label = node.querySelector('[data-canary-countdown]');
+    if (label && Number.isFinite(expiry)) label.textContent = expiry > Date.now() ? formatDuration(expiry - Date.now()) : 'EXPIRED';
+  });
 }
 setInterval(tickReadyPlanCountdown, 100);
 
@@ -796,6 +848,7 @@ function connectWebSocket() {
       showToast(`PAPER SHADOW · ${p.bookmaker.name} · ${p.homeTeam} — ${p.awayTeam} · ${p.bookmaker.outcome} · ${moneyOrDash(p.bookmakerStakeRub)} · PM ${p.polymarket.outcome} · ${signedRub(p.guaranteedProfitRub)} · ${pct(p.previewRoiPct)}`);
       void refreshPreparation();
     }
+    if (message.type === 'shadow-plan') void refreshPreparation();
     if (message.type === 'heartbeat') {
       setRuntimeIndicator(message.data.lastRefreshError ? 'Connected · scan degraded' : message.data.refreshInFlight ? 'Connected · scanning' : 'Connected');
       if (message.data.services) { state.health = { ...state.health, services: message.data.services }; const notifications = message.data.services.notifications; if (state.settings && notifications) { state.settings.alertsEnabled = notifications.alertsEnabled; state.settings.alertMinEdge = notifications.minAlertEdge; state.settings.alertVerifiedEnabled = notifications.verifiedAlertsEnabled; state.settings.alertTestCandidatesEnabled = notifications.testCandidateAlertsEnabled; if (Array.isArray(notifications.alertBookmakers)) state.settings.alertBookmakers = notifications.alertBookmakers; if (Array.isArray(notifications.alertDisciplines)) state.settings.alertDisciplines = notifications.alertDisciplines; if (Array.isArray(notifications.alertPhases)) state.settings.alertPhases = notifications.alertPhases; } if (state.settings && message.data.services.fx) state.settings.fx = message.data.services.fx; renderProviders(); renderFx(); renderSettingsActions(); populateSettings(); renderActivity(); }

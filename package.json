@@ -26,6 +26,7 @@
     "paper:verification-report": "node scripts/paper-verification-report.mjs",
     "paper:proof-of-monetizability": "node scripts/paper-proof-of-monetizability.mjs",
     "paper:proof-of-monetizability:rebuild": "node scripts/rebuild-proof-monetizability-report.mjs",
+    "paper:assisted-canary:dry-run": "node scripts/paper-assisted-canary-dry-run.mjs",
     "runtime:cutover:check": "node scripts/runtime-readiness.mjs cutover:check",
     "runtime:cutover:plan": "node scripts/runtime-readiness.mjs cutover:plan",
     "readiness:real": "node scripts/runtime-readiness.mjs real",

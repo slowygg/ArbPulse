@@ -54,6 +54,9 @@ export const settings = {
   paperMode: booleanSetting('ARBPULSE_PAPER_MODE', true),
   liveTradingEnabled: booleanSetting('ARBPULSE_LIVE_TRADING_ENABLED', false),
   autoExecution: booleanSetting('ARBPULSE_AUTO_EXECUTION', false),
+  // Independent, fail-closed operator workflow. Existing live/auto flags can
+  // never arm it; the first implementation remains PAPER simulation only.
+  assistedCanaryEnabled: booleanSetting('ARBPULSE_ASSISTED_CANARY_ENABLED', false),
   polymarketMode: choiceSetting('ARBPULSE_POLYMARKET_MODE', ['live', 'mock'], 'live'),
   polymarketMarketLimit: numberSetting('ARBPULSE_POLYMARKET_MARKET_LIMIT', 100),
   apiSportApiKey: process.env.API_SPORT_API_KEY ?? '',
@@ -105,6 +108,18 @@ export const publicSettings = (current, runtime = {}) => ({
   paperMode: current.paperMode,
   liveTradingEnabled: current.liveTradingEnabled,
   autoExecution: current.autoExecution,
+  assistedCanary: {
+    enabled: current.assistedCanaryEnabled === true,
+    realSubmissionSupported: false,
+    maxTotalRub: 100,
+    maxLegRub: 70,
+    maxAttemptsPerSession: 1,
+    maxConcurrent: 1,
+    sessionLossLimitRub: 100,
+    minExecutableRoiPct: 3,
+    maxExecutableRoiPct: 10,
+    minGuaranteedProfitRub: 1
+  },
   polymarketTradingConfigured: Boolean(current.polymarketPrivateKey),
   polymarketTradingReady: Boolean(current.polymarketPrivateKey && (current.polymarketAccountType !== 'magic' || current.polymarketWallet)),
   polymarketAccountType: current.polymarketAccountType,

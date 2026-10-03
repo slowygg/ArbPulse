@@ -20,6 +20,7 @@ import { summarizeShadowReport } from '../opportunities/shadow_report.js';
 import { createShadowRefreshScheduler } from './shadow_refresh_scheduler.js';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { OperatorTiming } from '../diagnostics/operator_timing.js';
+import { AssistedCanaryEngine } from '../execution/assisted_canary.js';
 
 let stopping = false;
 let hotDecisionScheduler = null;
@@ -110,6 +111,7 @@ const marathonOrientationStore = new MarathonOrientationStore();
 const bookmakerOrientationStore = new BookmakerOrientationStore();
 let polymarketRefreshScheduler = null;
 let shadowEngine = null;
+let assistedCanary = null;
 const apiSportConnector = new ApiSportBookmakerConnector({
   apiKey: settings.apiSportApiKey,
   bookmakers: settings.apiSportBookmakers,
@@ -242,6 +244,22 @@ shadowEngine = new ShadowEngine({
     if ((type === 'READY_TO_ACT' && event?.eventId) || type === 'PLAN_INVALIDATED') broadcast({ type: 'shadow-plan', data: payload });
     return event;
   }
+});
+assistedCanary = new AssistedCanaryEngine({
+  enabled: settings.assistedCanaryEnabled,
+  getSettings: () => settings,
+  getTrace: (shadowId) => [...shadowEngine.active.values()].find((trace) => trace.shadow?.shadowId === shadowId) ?? null,
+  verifySnapshot: (snapshot) => shadowEngine.verifySnapshot(snapshot),
+  getProviderHealth: () => ({
+    bookmaker: bookmakerConnector.getStatus?.() ?? null,
+    polymarket: polymarketConnector.getStatus?.() ?? null
+  }),
+  evidenceHealthy: () => {
+    const status = evidenceJournal.getStatus();
+    return status.enabled === true && status.active === true && status.failures === 0
+      && status.droppedEvents === 0 && !status.lastError;
+  },
+  record: (type, payload) => evidenceJournal.recordEvent(type, payload, { source: 'assisted-canary' })
 });
 detector.onDecision = () => {
   if (stopping) return;
@@ -563,6 +581,26 @@ async function handleApi(request, response, url) {
   }
   if (request.method === 'GET' && pathname === '/api/shadow/report') return json(response, 200, shadowEngine.report());
   if (request.method === 'GET' && pathname === '/api/shadow/summary') return json(response, 200, summarizeShadowReport(shadowEngine.report()));
+  if (request.method === 'GET' && pathname === '/api/canary') return json(response, 200, assistedCanary.status());
+  if (request.method === 'POST' && pathname === '/api/canary/preflight') {
+    const payload = await readJson(request);
+    const result = assistedCanary.preflight({ shadowId: String(payload.shadowId ?? ''), displayedOdds: payload.displayedOdds });
+    return json(response, result.ok ? 200 : 409, result);
+  }
+  const canaryAction = pathname.match(/^\/api\/canary\/([^/]+)\/(book-accepted-exact|book-accepted-different|book-rejected|abort|simulate-pm|reconcile)$/);
+  if (request.method === 'POST' && canaryAction) {
+    const canaryId = decodeURIComponent(canaryAction[1]);
+    const action = canaryAction[2];
+    const payload = await readJson(request);
+    let result;
+    if (action === 'book-accepted-exact') result = assistedCanary.bookAcceptedExact(canaryId);
+    else if (action === 'book-accepted-different') result = assistedCanary.bookAcceptedDifferent(canaryId, payload);
+    else if (action === 'book-rejected') result = assistedCanary.bookRejected(canaryId, payload.reason);
+    else if (action === 'abort') result = assistedCanary.abortByOperator(canaryId);
+    else if (action === 'simulate-pm') result = assistedCanary.simulatePmResult(canaryId, payload);
+    else result = assistedCanary.reconcileSettlement(canaryId, payload.note);
+    return json(response, result.ok ? 200 : 409, result);
+  }
   if (request.method === 'GET' && pathname === '/api/preparation') return json(response, 200, shadowEngine.preparationReport().events);
   if (request.method === 'GET' && pathname === '/api/preparation/summary') return json(response, 200, shadowEngine.preparationReport());
   if (request.method === 'POST' && pathname === '/api/preparation/orientation') {

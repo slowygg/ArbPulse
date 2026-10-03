@@ -39,6 +39,62 @@ export function calculateExecutableOutcomeMetrics({
 }
 
 /**
+ * Rebuilds the Polymarket hedge after a bookmaker leg has been accepted at a
+ * fixed stake and price. This intentionally reuses the same order-book walker
+ * and settlement P&L model as the normal calculator; it does not infer a new
+ * bookmaker stake or bypass fees/FX.
+ */
+export function calculateFixedBookmakerHedge({
+  bookmakerStakeRub,
+  bookmakerOdds,
+  asks,
+  usdcRubRate,
+  polymarketFeeRate = 0
+} = {}) {
+  const stake = Number(bookmakerStakeRub);
+  const odds = Number(bookmakerOdds);
+  const fx = Number(usdcRubRate);
+  const feeRate = Number(polymarketFeeRate);
+  const normalizedAsks = Array.isArray(asks) ? asks
+    .map((level) => ({ price: Number(level?.price), shares: Number(level?.shares ?? level?.size) }))
+    .filter((level) => Number.isFinite(level.price) && level.price > 0 && level.price <= 1
+      && Number.isFinite(level.shares) && level.shares > 0) : [];
+  if (!(stake > 0) || !(odds > 1) || !(fx > 0) || !(feeRate >= 0) || !normalizedAsks.length) {
+    return { state: 'INVALID', reason: 'Invalid accepted bookmaker leg, FX, fees, or order book.' };
+  }
+  const bookmakerPayoutRub = stake * odds;
+  const polymarketShares = bookmakerPayoutRub / fx;
+  const order = calculateVwap(normalizedAsks, polymarketShares);
+  if (!order.fillable) return { state: 'UNFILLABLE', reason: 'Insufficient order-book liquidity.', polymarketShares, order };
+  const polymarketCostRub = order.costUsdc * fx;
+  const feesRub = polymarketCostRub * feeRate;
+  const metrics = calculateExecutableOutcomeMetrics({
+    bookmakerStakeRub: stake,
+    polymarketCostRub,
+    feesRub,
+    bookmakerPayoutRub,
+    polymarketPayoutRub: polymarketShares * fx
+  });
+  if (!metrics) return { state: 'INVALID', reason: 'Invalid fixed-leg settlement metrics.' };
+  return {
+    state: 'CALCULATED',
+    bookmakerStakeRub: stake,
+    bookmakerOdds: odds,
+    bookmakerPayoutRub,
+    polymarketShares,
+    polymarketCostUsd: order.costUsdc,
+    polymarketCostRub,
+    feesRub,
+    bestAsk: Math.min(...normalizedAsks.map((level) => level.price)),
+    vwap: order.vwap,
+    maxPrice: order.levelsUsed.at(-1)?.price ?? order.vwap,
+    levelsUsed: order.levelsUsed,
+    availableShares: availableShares(normalizedAsks),
+    ...metrics
+  };
+}
+
+/**
  * All final P&L values are denominated in RUB. A book stake pays `odds` RUB
  * for each RUB staked. One Polymarket share pays 1 USDC and is converted at
  * `usdcRubRate`, making the two settlement legs comparable.
