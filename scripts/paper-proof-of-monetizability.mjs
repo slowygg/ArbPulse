@@ -3,7 +3,7 @@ import { createServer } from 'node:net';
 import { mkdir, open, stat, statfs, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
-import { createProofAccumulator, finalizeProofReport, ingestProofEvent, registerPlanCheckpoint, simulateBankSizes } from './proof-monetizability-report.js';
+import { createProofAccumulator, finalizeProofReport, ingestProofEvent, registerPlanCheckpoint, simulateBankSizes, updateProviderDiagnostics } from './proof-monetizability-report.js';
 import { gracefulStopChild, resolveProofDurationMs, recordPollResult } from './proof-runner-control.js';
 
 const args = Object.fromEntries(process.argv.slice(2).map(x => { const [k, ...v] = x.replace(/^--/, '').split('='); return [k, v.join('=')]; }));
@@ -77,7 +77,10 @@ function schedulePlanCheckpoints(plan) {
         const currentPlan = trace?.readyPlan;
         registerPlanCheckpoint(acc, plan.shadowId, {
           requestedOffsetMs: offsetMs, elapsedMs: Date.now() - readyAt, observedAt: Date.now(),
-          stillValid: currentPlan?.planId === plan.planId && trace.planState === 'READY_TO_ACT',
+          stillValid: currentPlan?.state === 'READY_TO_ACT'
+            && currentPlan?.shadowId === plan.shadowId
+            && (currentPlan?.originalReadyAt ?? currentPlan?.createdAt) === (plan.originalReadyAt ?? plan.createdAt)
+            && trace.planState === 'READY_TO_ACT',
           bookmakerOdds: trace?.last?.bookmaker?.odds ?? null, pmVwap: trace?.last?.vwap ?? null,
           guaranteedProfitRub: trace?.last?.guaranteedProfitRub ?? null, roiPct: trace?.last?.previewRoiPct ?? null
         });
@@ -142,6 +145,7 @@ try {
         && h.services?.evidenceJournal?.active === true && h.services?.evidenceJournal?.failures === 0) {
         journalPath = resolve('data', 'evidence', h.services.evidenceJournal.sessionId + '.jsonl');
         acc.latestHealth = { safety: h.runtime.safety, telegram: h.services.notifications };
+        updateProviderDiagnostics(acc, { bookmaker: h.services?.bookmaker, polymarket: h.services?.polymarket }, Date.now());
         ready = true;
       }
     } catch (error) { if (error.message === 'SAFETY_GATE_FAILED') throw error; }
@@ -169,7 +173,11 @@ try {
       }
       const h = healthResult.value;
       if (!safeHealth(h)) { acc.safetyViolations.push('SAFETY_STATE_CHANGED'); throw new Error('SAFETY_GATE_FAILED'); }
-      if (h.services?.bookmaker?.status !== 'ONLINE' || h.services?.polymarket?.status !== 'ONLINE') throw new Error('PROVIDER_OFFLINE');
+      const providerState = updateProviderDiagnostics(acc, {
+        bookmaker: h.services?.bookmaker,
+        polymarket: h.services?.polymarket
+      }, Date.now());
+      if (providerState.expired) { acc.stopReason = 'PROVIDER_OFFLINE'; break; }
       pollFailures = recordPollResult(pollFailures, 'health', true).failures;
       let otherPollFailed = false;
       for (const [index, endpoint] of [[1, 'preparation'], [2, 'storage']]) {

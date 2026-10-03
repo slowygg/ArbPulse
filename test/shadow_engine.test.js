@@ -249,7 +249,7 @@ test('executable PREPARED entry automatically verifies and creates immutable REA
 });
 
 for (const [mode, expected] of [
-  ['bookVersion', 'BOOKMAKER_CHANGED'], ['pmVersion', 'PM_CHANGED'],
+  ['bookVersion', 'BOOKMAKER_CHANGED'],
   ['bookStale', 'STALE_BOOKMAKER'], ['pmStale', 'STALE_PM'],
   ['orientation', 'ORIENTATION_INVALID'], ['disconnected', 'OTHER'],
   ['liquidity', 'LIQUIDITY_CHANGED'], ['sizing', 'SIZING_INVALID']
@@ -269,6 +269,32 @@ for (const [mode, expected] of [
   assert.equal(f.engine.active.get(t.candidateId).planState, 'PLAN_INVALIDATED');
   assert.equal(f.engine.active.get(t.candidateId).planInvalidation.reason, expected);
   assert.notEqual(f.engine.prepareTrade(t.shadow.shadowId).state, 'READY_TO_ACT');
+});
+
+test('a harmless PM book version change revalidates and creates a new READY revision', () => {
+  const f = fixture(); f.engine.sourceChanged({ source: 'bookmaker', quotes: f.quotes });
+  const trace = f.engine.report().traces[0];
+  const originalPlan = trace.readyPlan;
+  f.books.get('T1').bookEventId = 'B-NEW';
+  f.engine.tick();
+  const updated = f.engine.report().traces[0];
+  assert.equal(updated.planState, 'READY_TO_ACT');
+  assert.equal(updated.readyPlan.revisionCount, 2);
+  assert.equal(updated.readyPlan.polymarketBookVersion, 'B-NEW');
+  assert.equal(updated.readyPlan.originalReadyAt, originalPlan.createdAt);
+  assert.equal(f.events.filter(e => e.type === 'READY_REVALIDATED').length, 1);
+  assert.equal(f.events.filter(e => e.type === 'PLAN_INVALIDATED').length, 0);
+});
+
+test('PM revalidation still invalidates when the new book loses executable economics', () => {
+  const f = fixture(); f.engine.sourceChanged({ source: 'bookmaker', quotes: f.quotes });
+  f.books.get('T1').bookEventId = 'B-DEPTH-NEW';
+  f.books.get('T1').asks = [{ price: 0.45, shares: 1 }, { price: 0.99, shares: 10_000 }];
+  f.engine.tick();
+  const trace = f.engine.report().traces[0];
+  assert.notEqual(trace.planState, 'READY_TO_ACT');
+  assert.equal(f.events.filter(e => e.type === 'READY_REVALIDATED').length, 0);
+  assert.ok(['EDGE_GONE', 'VWAP_CHANGED', 'SIZING_INVALID', 'LIQUIDITY_CHANGED'].includes(trace.planInvalidation.reason));
 });
 
 test('TTL expiry is terminal, and API/legacy preparation cannot silently renew it', () => {

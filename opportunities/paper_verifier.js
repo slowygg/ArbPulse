@@ -27,7 +27,13 @@ export function verifyPaperSnapshot({ expected, row, quotes, getBook, calculateD
   const market = row.markets.find(m => m.tokenId === tokenId), book = getBook(tokenId);
   const pmStamp = book?.sourceTimestamp ?? book?.timestamp;
   if (!book || !fresh(pmStamp)) return fail('STALE_PM');
-  if (pmStamp !== expected.sourceTimestamps.polymarket || book.receivedTimestamp !== expected.receivedTimestamps.polymarket) return fail('PM_CHANGED', 'OBSERVATION_VERSION_CHANGED');
+  // A new immutable PM book version is not, by itself, an economic failure.
+  // Rebuild the exact planned size against the current in-memory book below;
+  // the returned snapshot will carry the new immutable version.  Bookmaker
+  // versions remain strict because the bookmaker leg is not re-priced here.
+  const pmVersionChanged = pmStamp !== expected.sourceTimestamps.polymarket
+    || book.receivedTimestamp !== expected.receivedTimestamps.polymarket
+    || (expected.polymarketBookEventId != null && book.bookEventId !== expected.polymarketBookEventId);
   if (book.conditionId && market?.conditionId && book.conditionId !== market.conditionId) return fail('PM_CHANGED', 'MARKET_IDENTITY_CHANGED');
   if (!market || !Array.isArray(book.asks) || !book.asks.some(a => Number(a.shares) > 0 && Number(a.price) > 0)) return fail('LIQUIDITY_CHANGED');
   const p = calculateDrafts([q], [{ ...market, ...book, tokenId, id: market.id, sourceTimestamp: pmStamp }], now)
@@ -35,8 +41,7 @@ export function verifyPaperSnapshot({ expected, row, quotes, getBook, calculateD
   if (!p) return fail('EDGE_GONE');
   if (p.rawArbRoiPct < settings.minOpportunityEdge * 100) return fail('EDGE_GONE');
   if (q.odds !== expected.bookmaker.odds) return fail('BOOKMAKER_CHANGED', 'ODDS_CHANGED');
-  if (p.bestAsk !== expected.bestAsk) return fail('PM_CHANGED', 'EXECUTABLE_PRICE_CHANGED');
-  if (!Number.isFinite(p.vwap) || Math.abs(p.vwap - expected.vwap) > 1e-10) return fail('VWAP_CHANGED');
+  if (!Number.isFinite(p.vwap)) return fail('VWAP_CHANGED');
   if (p.status !== 'EXECUTABLE') return fail(/liquidity|depth|fillable/i.test(p.reason ?? p.sizingPreviewUnavailableReason ?? '') ? 'LIQUIDITY_CHANGED' : 'SIZING_INVALID', p.reason ?? p.status);
   for (const field of ['bookmakerStakeRub', 'polymarketShares', 'polymarketCostRub', 'feesRub', 'workingCapitalRub']) {
     if (!Number.isFinite(p[field]) || !Number.isFinite(expected[field]) || Math.abs(p[field] - expected[field]) > 1e-7) return fail('SIZING_INVALID', field);
@@ -47,7 +52,24 @@ export function verifyPaperSnapshot({ expected, row, quotes, getBook, calculateD
   if (!linked.bookmakerQuoteEventId || !expected.bookmakerQuoteEventId) return fail('OTHER', 'BOOKMAKER_LINKAGE_MISSING');
   if (linked.bookmakerQuoteEventId !== expected.bookmakerQuoteEventId) return fail('BOOKMAKER_CHANGED', 'VERSION_CHANGED');
   if (!linked.polymarketBookEventId || !expected.polymarketBookEventId) return fail('OTHER', 'PM_LINKAGE_MISSING');
-  if (linked.polymarketBookEventId !== expected.polymarketBookEventId) return fail('PM_CHANGED', 'VERSION_CHANGED');
   if (linked.bookmakerQuoteLinkage !== 'EXACT' || linked.polymarketBookLinkage !== 'EXACT') return fail('OTHER', 'LINKAGE_NOT_EXACT');
-  return { pass: true, state: 'VERIFY_PASS', paperOnly: true, snapshot: linked };
+  return {
+    pass: true,
+    state: 'VERIFY_PASS',
+    paperOnly: true,
+    snapshot: linked,
+    pmVersionChanged,
+    revalidation: {
+      oldBookVersion: expected.polymarketBookEventId ?? null,
+      newBookVersion: linked.polymarketBookEventId ?? null,
+      oldBestAsk: expected.bestAsk ?? null,
+      newBestAsk: linked.bestAsk ?? null,
+      oldVwap: expected.vwap ?? null,
+      newVwap: linked.vwap ?? null,
+      oldExecutableRoiPct: expected.previewRoiPct ?? null,
+      newExecutableRoiPct: linked.previewRoiPct ?? null,
+      oldGuaranteedProfitRub: expected.guaranteedProfitRub ?? null,
+      newGuaranteedProfitRub: linked.guaranteedProfitRub ?? null
+    }
+  };
 }

@@ -154,7 +154,10 @@ export class ShadowEngine {
             trace.checkpoints = [];
           }
           if (trace.readyPlan && trace.planState === 'READY_TO_ACT') this.validatePlan(trace);
-          const exactPlan = trace.shadow ? this.planSurvival(trace.shadow.snapshot, snapshot, q, executable) : null;
+          // Once a READY revision has been issued, survival is measured from
+          // that newest immutable plan, never from the original PM book.
+          const survivalPlan = trace.readyPlan?.snapshot ?? trace.shadow?.snapshot;
+          const exactPlan = trace.shadow ? this.planSurvival(survivalPlan, snapshot, q, executable) : null;
           const survived = trace.shadow ? exactPlan.survived : executable;
           if (survived) trace.lastExecutableAt = now;
           let reason = this.exitReason(trace.last, snapshot, q, row, now, valid, executable);
@@ -429,6 +432,74 @@ export class ShadowEngine {
     if (this.now() >= trace.readyPlan.expiresAt) return this.invalidatePlan(trace, 'TTL_EXPIRED');
     const result = this.verifySnapshot(trace.readyPlan.snapshot);
     if (!result.pass) this.invalidatePlan(trace, result.reason, result.detail);
+    else if (result.pmVersionChanged) this.reissueReadyPlan(trace, result);
+  }
+
+  reissueReadyPlan(trace, result) {
+    const oldPlan = trace.readyPlan;
+    const snapshot = result.snapshot;
+    const now = this.now();
+    const revision = Number(oldPlan.revisionCount ?? oldPlan.revision ?? 1) + 1;
+    const sourceStamps = Object.values(snapshot.sourceTimestamps ?? {}).map(Number).filter(Number.isFinite);
+    const expiresAt = Math.min(now + 2000, (sourceStamps.length ? Math.min(...sourceStamps) : now) + this.getSettings().maxQuoteAgeMs);
+    if (!(expiresAt > now)) return this.invalidatePlan(trace, 'STALE_PM');
+    const next = {
+      ...oldPlan,
+      planId: `${oldPlan.planId}-R${revision}`,
+      revision,
+      revisionCount: revision,
+      originalReadyAt: oldPlan.originalReadyAt ?? oldPlan.createdAt,
+      revisedAt: now,
+      revisedFromPlanId: oldPlan.planId,
+      createdAt: now,
+      preparedAt: now,
+      T_READY_TO_ACT: now,
+      expiresAt,
+      ttlMs: expiresAt - now,
+      bookmakerOutcome: snapshot.bookmaker?.outcome,
+      bookmakerOdds: snapshot.bookmaker?.odds,
+      bookmakerStakeRub: snapshot.bookmakerStakeRub,
+      bookmakerQuoteVersion: snapshot.bookmakerQuoteEventId,
+      bookmakerQuoteAgeMs: snapshot.ages?.bookmaker,
+      polymarketEventId: snapshot.polymarketEventId,
+      polymarketMarketId: snapshot.polymarketMarketId,
+      tokenId: snapshot.polymarket?.tokenId,
+      outcome: snapshot.polymarket?.outcome,
+      bestAsk: snapshot.bestAsk,
+      vwap: snapshot.vwap,
+      shares: snapshot.polymarketShares,
+      maxCostUsd: snapshot.polymarketCostUsd,
+      costRub: snapshot.polymarketCostRub,
+      polymarketBookVersion: snapshot.polymarketBookEventId,
+      polymarketBookAgeMs: snapshot.ages?.polymarket,
+      feesRub: snapshot.feesRub,
+      previewRoiPct: snapshot.previewRoiPct,
+      rawArbRoiPct: snapshot.rawArbRoiPct,
+      guaranteedProfitRub: snapshot.guaranteedProfitRub,
+      availableLiquidityUsdc: snapshot.availableLiquidityUsdc,
+      profitIfBookmakerWinsRub: snapshot.profitIfBookmakerWinsRub,
+      profitIfPolymarketWinsRub: snapshot.profitIfPolymarketWinsRub,
+      sourceTimestamps: snapshot.sourceTimestamps,
+      snapshot: clone(snapshot),
+      shadowToReadyMs: oldPlan.shadowToReadyMs,
+      revisionShadowToReadyMs: now - (oldPlan.T_SHADOW ?? now),
+      revalidationLatencyMs: now - (oldPlan.revisedAt ?? oldPlan.createdAt)
+    };
+    trace.readyPlan = deepFreeze(next);
+    trace.planState = 'READY_TO_ACT';
+    const details = {
+      planId: next.planId,
+      previousPlanId: oldPlan.planId,
+      shadowId: trace.shadow.shadowId,
+      originalReadyAt: next.originalReadyAt,
+      revalidatedAt: now,
+      revision,
+      revalidationLatencyMs: next.revalidationLatencyMs,
+      ...result.revalidation
+    };
+    const evidence = this.record('READY_REVALIDATED', details);
+    this.record('READY_TO_ACT', next);
+    if (evidence === false || this.counts.evidenceFailures > 0) this.invalidatePlan(trace, 'OTHER', 'CRITICAL_EVIDENCE_UNAVAILABLE');
   }
 
   invalidatePlans() {

@@ -65,3 +65,17 @@ test('evidence accumulator stops admitting cases at its explicit bound', () => {
   assert.equal(a.cases.size, 1);
   assert.equal(a.evidenceTruncated, true);
 });
+
+test('proof report keeps original READY time and PM revalidation revisions', () => {
+  const a = createProofAccumulator(1, 1000);
+  ingestProofEvent(a, { seq: 1, eventType: 'SHADOW_EXECUTION', payload: { shadowId: 'SHADOW-TRACE1', planAt: 100, snapshot: { candidateId: 'C1' } } });
+  ingestProofEvent(a, { seq: 2, eventType: 'READY_TO_ACT', payload: { ...linkedPlan, T_READY_TO_ACT: 120, createdAt: 120, originalReadyAt: 120, revisionCount: 1 } });
+  ingestProofEvent(a, { seq: 3, eventType: 'READY_REVALIDATED', payload: { shadowId: 'SHADOW-TRACE1', previousPlanId: 'PLAN-SHADOW-TRACE1', planId: 'PLAN-SHADOW-TRACE1-R2', revision: 2, revalidatedAt: 200, oldBookVersion: 'P1', newBookVersion: 'P2' } });
+  ingestProofEvent(a, { seq: 4, eventType: 'READY_TO_ACT', payload: { ...linkedPlan, planId: 'PLAN-SHADOW-TRACE1-R2', T_READY_TO_ACT: 200, createdAt: 200, originalReadyAt: 120, revisionCount: 2 } });
+  ingestProofEvent(a, { seq: 5, eventType: 'PLAN_INVALIDATED', payload: { planId: 'PLAN-SHADOW-TRACE1-R2', at: 900, reason: 'PM_CHANGED' } });
+  const r = finalizeProofReport(a, 1000);
+  assert.equal(r.opportunities[0].readyRevisionCount, 2);
+  assert.equal(r.opportunities[0].revalidationCount, 1);
+  assert.equal(r.opportunities[0].economicReadyLifetimeMs, 780);
+  assert.equal(r.opportunities[0].revalidations[0].newBookVersion, 'P2');
+});

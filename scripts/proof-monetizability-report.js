@@ -1,12 +1,66 @@
 import { normalizeTeamName } from '../normalization/teams.js';
 import { classifyProofRun } from './proof-runner-control.js';
 
-const shadowIdOf = (p) => p?.shadowId ?? p?.shadow?.shadowId ?? null;
+const shadowIdOf = (p) => {
+  if (p?.shadowId || p?.shadow?.shadowId) return p.shadowId ?? p.shadow.shadowId;
+  if (typeof p?.planId === 'string' && p.planId.startsWith('PLAN-SHADOW-')) {
+    const base = p.planId.slice('PLAN-'.length).replace(/-R\d+$/, '');
+    return base;
+  }
+  return null;
+};
 const traceIdOf = (id) => typeof id === 'string' && id.startsWith('SHADOW-') ? id.slice(7) : null;
 
 export function createProofAccumulator(startedAt, durationMsRequested) {
   return { startedAt, durationMsRequested, runtimePid: null, stopReason: null, cases: new Map(), safetyViolations: [],
-    maxCases: 4096, evidenceTruncated: false, samples: [], missed: { unpreparedOrientationPairs: new Set(), rejectionReasons: {} }, latestHealth: null };
+    maxCases: 4096, evidenceTruncated: false, samples: [], missed: { unpreparedOrientationPairs: new Set(), rejectionReasons: {} }, latestHealth: null,
+    providerDiagnostics: { toleranceMs: 60_000, providers: {}, transitions: [], outages: [], degraded: false } };
+}
+
+function providerHealthState(service = {}) {
+  const status = service.status ?? 'UNKNOWN';
+  const dataStatus = service.dataStatus ?? null;
+  const healthy = status === 'ONLINE' && service.connected !== false && dataStatus !== 'SOURCE_DOWN';
+  return { status, dataStatus, healthy, reason: service.lastError ?? dataStatus ?? status,
+    lastFreshAt: service.lastSuccessAt ?? service.lastOrderBookUpdateAt ?? service.lastWsUpdateAt ?? null };
+}
+
+/** Track provider transitions independently from the business funnel. */
+export function updateProviderDiagnostics(acc, health = {}, at = Date.now(), toleranceMs = 60_000) {
+  const diagnostics = acc.providerDiagnostics ??= { toleranceMs, providers: {}, transitions: [], outages: [], degraded: false };
+  diagnostics.toleranceMs = toleranceMs;
+  let expired = false;
+  for (const [name, service] of Object.entries({ bookmaker: health.bookmaker, polymarket: health.polymarket })) {
+    const current = providerHealthState(service ?? {});
+    const state = diagnostics.providers[name] ?? { provider: name, status: 'UNKNOWN', lastFreshAt: null, outage: null };
+    if (current.healthy) {
+      const freshAt = Number.isFinite(Number(current.lastFreshAt)) && Number(current.lastFreshAt) > 0 ? Number(current.lastFreshAt) : at;
+      state.lastFreshAt = freshAt;
+      if (state.outage) {
+        const outage = { ...state.outage, reconnectAt: at, outageDurationMs: Math.max(0, at - state.outage.offlineAt), recoverySucceeded: true };
+        diagnostics.outages.push(outage);
+        diagnostics.transitions.push({ provider: name, state: 'ONLINE', at, reconnectAt: at, outageDurationMs: outage.outageDurationMs });
+        state.outage = null;
+      }
+      state.status = 'ONLINE'; state.dataStatus = current.dataStatus; state.lastReason = null;
+    } else {
+      diagnostics.degraded = true;
+      if (!state.outage) {
+        state.outage = { provider: name, offlineAt: at, lastFreshAt: state.lastFreshAt, reason: current.reason,
+          status: current.status, dataStatus: current.dataStatus, recoverySucceeded: false };
+        diagnostics.transitions.push({ provider: name, state: 'OFFLINE', at, offlineAt: at, lastFreshAt: state.lastFreshAt, reason: current.reason,
+          status: current.status, dataStatus: current.dataStatus });
+      } else {
+        state.outage.lastObservedAt = at;
+        state.outage.reason ??= current.reason;
+      }
+      state.status = current.status; state.dataStatus = current.dataStatus; state.lastReason = current.reason;
+      if (at - state.outage.offlineAt >= toleranceMs) expired = true;
+    }
+    diagnostics.providers[name] = state;
+  }
+  diagnostics.degraded = Object.values(diagnostics.providers).some((state) => state.outage);
+  return { degraded: diagnostics.degraded, expired, diagnostics };
 }
 
 function compactSnapshot(s) {
@@ -51,6 +105,7 @@ export function ingestProofEvent(acc, event) {
   if (type === 'INLINE_VERIFY_RESULT') c.inline = { pass: p.pass, T_INLINE_VERIFY_START: p.T_INLINE_VERIFY_START,
     T_INLINE_VERIFY_END: p.T_INLINE_VERIFY_END, shadowToVerifyMs: p.shadowToVerifyMs, reason: p.reason, detail: p.detail };
   if (type === 'READY_TO_ACT') c.ready = { ...p, snapshot: compactSnapshot(p.snapshot) };
+  if (type === 'READY_REVALIDATED') (c.revalidations ??= []).push(p);
   if (type === 'PLAN_INVALIDATED' && !c.invalidation) c.invalidation = p;
   if (type === 'OPPORTUNITY_EXITED' && (!c.traceId || c.traceId === p.traceId)) {
     c.traceId = p.traceId; c.exit = { traceId: p.traceId, at: p.at, lifetimeMs: p.lifetimeMs, firstExitReason: p.firstExitReason };
@@ -126,7 +181,7 @@ export function finalizeProofReport(acc, endedAt, { minFreeBytes = null, diskBef
   const opportunities = cases.map(c => {
     const ready = c.ready, plan = ready?.snapshot ? ready : null;
     const shadowAt = c.shadow?.planAt ?? c.shadow?.snapshot?.decisionAt ?? null;
-    const readyAt = ready?.T_READY_TO_ACT ?? ready?.createdAt ?? ready?.preparedAt ?? null;
+    const readyAt = ready?.originalReadyAt ?? ready?.T_READY_TO_ACT ?? ready?.createdAt ?? ready?.preparedAt ?? null;
     const exitAt = c.invalidation?.at ?? c.exit?.at ?? null;
     const sameEpisode = Boolean(ready && shadowAt && readyAt >= shadowAt
       && (!c.exit || (c.evidenceOrder.READY_TO_ACT ?? Infinity) < (c.evidenceOrder.OPPORTUNITY_EXITED ?? Infinity)));
@@ -141,6 +196,8 @@ export function finalizeProofReport(acc, endedAt, { minFreeBytes = null, diskBef
       inlineEnd: c.inline?.T_INLINE_VERIFY_END ?? null, readyAt, exitAt, invalidationObserved: Boolean(c.invalidation || c.exit),
       shadowToVerifyMs: c.inline?.shadowToVerifyMs ?? null,
       shadowToReadyMs: ready && shadowAt ? readyAt - shadowAt : null, readyLifetimeMs: lifetimeMs,
+      economicReadyLifetimeMs: lifetimeMs, readyRevisionCount: ready?.revisionCount ?? ready?.revision ?? 1,
+      revalidationCount: c.revalidations?.length ?? 0, revalidations: c.revalidations ?? [],
       exitReason: normalizeExit(c.invalidation?.reason ?? c.exit?.firstExitReason, c.invalidation?.detail),
       planCheckpoints: c.planCheckpoints, captureableAssisted: Boolean(sameEpisode && validEvidence && survived500),
       bookmaker: snap.bookmaker?.name ?? ready?.bookmaker ?? null, bookmakerSlug: snap.bookmaker?.slug ?? null,
@@ -196,6 +253,7 @@ export function finalizeProofReport(acc, endedAt, { minFreeBytes = null, diskBef
       liveTradingEnabled: acc.latestHealth?.safety?.liveTradingEnabled ?? null, autoExecution: acc.latestHealth?.safety?.autoExecution ?? null,
       telegramDelivery: acc.latestHealth?.telegram?.deliveryEnabled ?? null, telegramPolling: acc.latestHealth?.telegram?.telegramInbound?.polling ?? null,
       telegramHardDisabled: acc.latestHealth?.telegram?.hardDisabled ?? null, bookmakerBets: 0, polymarketOrders: 0, telegramActivity: acc.telegramActivity ?? 0 },
+    providerDiagnostics: acc.providerDiagnostics ?? null,
     disk: { beforeBytes: diskBefore, afterBytes: diskAfter, minFreeBytes }, runCompletion: runClassification.status,
     businessGate: { pass, result: runClassification.result, readyForAssistedCanaryDesign: pass,
       primaryBlocker: pass ? null : runClassification.status !== 'COMPLETE' ? runClassification.primaryBlocker : acc.evidenceTruncated ? 'EVIDENCE_CAPTURE_LIMIT' : safetyOk ? opportunities.length === 0 ? 'NO_READY_TO_ACT_CASES'

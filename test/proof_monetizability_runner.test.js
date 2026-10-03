@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { classifyProofRun, gracefulStopChild, recordPollResult, resolveProofDurationMs } from '../scripts/proof-runner-control.js';
-import { createProofAccumulator, finalizeProofReport } from '../scripts/proof-monetizability-report.js';
+import { createProofAccumulator, finalizeProofReport, updateProviderDiagnostics } from '../scripts/proof-monetizability-report.js';
 
 test('proof runner defaults to four hours and honors explicit bounded duration', () => {
   assert.equal(resolveProofDurationMs(undefined), 4 * 60 * 60_000);
@@ -51,4 +51,32 @@ test('proof runner requests graceful stop and waits for runtime exit', async () 
   child.kill = () => assert.fail('normal stop must not kill runtime');
   await gracefulStopChild(child, { timeoutMs: 10 });
   assert.equal(child.exitCode, 0);
+});
+
+test('provider diagnostics tolerate a recoverable outage and persist transition details', () => {
+  const acc = createProofAccumulator(1, 10_000);
+  updateProviderDiagnostics(acc, { bookmaker: { status: 'ONLINE' }, polymarket: { status: 'ONLINE', dataStatus: 'FRESH' } }, 1000);
+  const degraded = updateProviderDiagnostics(acc, {
+    bookmaker: { status: 'ONLINE' },
+    polymarket: { status: 'ONLINE', dataStatus: 'SOURCE_DOWN', lastError: 'timeout' }
+  }, 2000);
+  assert.equal(degraded.expired, false);
+  assert.equal(acc.providerDiagnostics.providers.polymarket.outage.reason, 'timeout');
+  const recovered = updateProviderDiagnostics(acc, {
+    bookmaker: { status: 'ONLINE' }, polymarket: { status: 'ONLINE', dataStatus: 'FRESH' }
+  }, 3000);
+  assert.equal(recovered.degraded, false);
+  assert.deepEqual(acc.providerDiagnostics.outages[0], {
+    provider: 'polymarket', offlineAt: 2000, lastFreshAt: 1000, reason: 'timeout', status: 'ONLINE',
+    dataStatus: 'SOURCE_DOWN', recoverySucceeded: true,
+    reconnectAt: 3000, outageDurationMs: 1000
+  });
+});
+
+test('provider diagnostics expire only after the bounded outage tolerance', () => {
+  const acc = createProofAccumulator(1, 10_000);
+  updateProviderDiagnostics(acc, { bookmaker: { status: 'ONLINE' }, polymarket: { status: 'ONLINE' } }, 1000);
+  assert.equal(updateProviderDiagnostics(acc, { bookmaker: { status: 'ONLINE' }, polymarket: { status: 'OFFLINE', lastError: 'down' } }, 2_000).expired, false);
+  assert.equal(updateProviderDiagnostics(acc, { bookmaker: { status: 'ONLINE' }, polymarket: { status: 'OFFLINE', lastError: 'down' } }, 61_999).expired, false);
+  assert.equal(updateProviderDiagnostics(acc, { bookmaker: { status: 'ONLINE' }, polymarket: { status: 'OFFLINE', lastError: 'down' } }, 62_000).expired, true);
 });
