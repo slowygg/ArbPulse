@@ -9,7 +9,7 @@ import { CbrFxProvider } from '../fx/cbr.js';
 import { createWsOddsRefreshScheduler } from './ws_refresh_scheduler.js';
 import { createRealtimeRefreshState } from './realtime_refresh_state.js';
 import { filterOpportunityFeed } from '../utils/opportunity-feed.js';
-import { MarathonOrientationStore, BookmakerOrientationStore, buildBookmakerOrientationCandidates, createBookmakerEventOrientationResolver } from '../calibration/marathon_orientation.js';
+import { MarathonOrientationStore, BookmakerOrientationStore, buildBookmakerOrientationCandidates, createBookmakerEventOrientationResolver, validateEventOrientationConfirmation } from '../calibration/marathon_orientation.js';
 import { normalizeBrowserTiming, summarizeBrowserTimings } from '../diagnostics/browser_timing.js';
 import { EvidenceStoreMaintenance } from '../storage/evidence_store_maintenance.js';
 import { StoragePressureGuard } from '../storage/disk_guard.js';
@@ -609,16 +609,25 @@ async function handleApi(request, response, url) {
     const payload = await readJson(request);
     const event = shadowEngine.preparationReport().events.find((e) => e.preparationId === payload.preparationId);
     if (!event) return json(response, 404, { error: 'EXACT_PREPARATION_NOT_FOUND' });
-    if (payload.operatorConfirmed !== true || ![event.homeTeam, event.awayTeam].includes(payload.w1Team)
-      || ![event.homeTeam, event.awayTeam].includes(payload.w2Team) || payload.w1Team === payload.w2Team)
-      return json(response, 409, { error: 'EXPLICIT_TWO_TEAM_OBSERVATION_REQUIRED' });
+    const confirmation = validateEventOrientationConfirmation(event, payload);
+    if (!confirmation.ok) return json(response, 409, { error: confirmation.error });
     const store = event.bookmakerSlug === 'marathon' ? marathonOrientationStore : bookmakerOrientationStore;
-    const observation = store.append({ ...event, w1Team: payload.w1Team, w2Team: payload.w2Team,
-      manualMappingConfirmed: true, actualFirstOutcomeTeam: payload.w1Team, verificationTimestamp: Date.now(), note: 'Operator explicitly confirmed both participant identities before edge.' });
-    bookmakerConnector.refreshOrientationEvidence?.();
-    shadowEngine.prepare();
-    shadowEngine.evaluate(new Set(shadowEngine.prepared.keys()));
-    return json(response, 200, { observation, scope: 'BOOKMAKER_EVENT_MARKET_TEAMS', executionEnabled: false });
+    const observation = store.append({ ...event, w1Team: confirmation.w1Team, w2Team: confirmation.w2Team,
+      manualMappingConfirmed: true, actualFirstOutcomeTeam: confirmation.w1Team, verificationTimestamp: Date.now(), note: 'Operator explicitly confirmed both participant identities for this exact event/market/bookmaker.' });
+    let refreshed = false;
+    try {
+      const refreshedQuotes = bookmakerConnector.refreshOrientationEvidence?.() ?? [];
+      const exactQuotes = refreshedQuotes.filter((quote) => String(quote.bookmakerSlug ?? '').toLowerCase() === String(event.bookmakerSlug ?? '').toLowerCase()
+        && String(quote.providerEventId ?? '') === String(event.providerEventId ?? '')
+        && String(quote.marketId ?? '') === String(event.marketId ?? '')
+        && String(quote.homeTeam ?? '') === String(event.homeTeam ?? '')
+        && String(quote.awayTeam ?? '') === String(event.awayTeam ?? ''));
+      if (exactQuotes.length) await detector.refresh({ scopedQuotes: exactQuotes });
+      shadowEngine.prepare();
+      shadowEngine.evaluate(new Set(shadowEngine.prepared.keys()));
+      refreshed = exactQuotes.length > 0;
+    } catch { /* Durable evidence remains valid; the next normal refresh reapplies it. */ }
+    return json(response, 200, { observation, scope: 'BOOKMAKER_EVENT_MARKET_TEAMS', refreshed, executionEnabled: false });
   }
   if (request.method === 'POST' && pathname === '/api/preparation/window') {
     const payload = await readJson(request);
@@ -703,6 +712,8 @@ async function handleApi(request, response, url) {
       : bookmakerOrientationCandidates();
     const candidate = candidates.find((row) => row.candidateId === String(payload.candidateId ?? ''));
     if (!candidate || (requestedBookmaker && candidate.bookmakerSlug !== requestedBookmaker)) return json(response, 404, { error: 'ORIENTATION_CANDIDATE_NOT_FOUND' });
+    if ([candidate.homeTeam, candidate.awayTeam].includes(payload.actualFirstOutcomeTeam) && payload.operatorConfirmed !== true)
+      return json(response, 409, { error: 'OPERATOR_CONFIRMATION_REQUIRED' });
     const store = candidate.bookmakerSlug === 'marathon' ? marathonOrientationStore : bookmakerOrientationStore;
     const row = store.append({
       ...candidate,

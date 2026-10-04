@@ -6,7 +6,8 @@ import { join } from 'node:path';
 import {
   BookmakerOrientationStore,
   buildBookmakerOrientationCandidates,
-  createBookmakerEventOrientationResolver
+  createBookmakerEventOrientationResolver,
+  validateEventOrientationConfirmation
 } from '../calibration/marathon_orientation.js';
 import { mapApiSportWinnerQuotes } from '../connectors/bookmakers/api_sport.js';
 import { manualVerificationReady } from '../opportunities/manual_verification_ready.js';
@@ -112,6 +113,37 @@ test('inconclusive and mismatched observations never verify MelBet or PARI', () 
     const quotes = mapApiSportWinnerQuotes(match(bookmaker), { bookmakers: [bookmaker], observedAt: 10_000, eventOrientationResolver: resolver });
     assert.ok(quotes.every((quote) => quote.orientationVerified === false && quote.requiresIndependentOrientation === true));
   }
+});
+
+test('inconclusive manual observation remains unverified', () => {
+  const resolver = createBookmakerEventOrientationResolver([{
+    bookmakerSlug: 'pari', providerEventId: 'evt-1', marketId: 'match-winner',
+    homeTeam: 'Alpha', awayTeam: 'Beta', actualFirstOutcomeTeam: '', actualHomeOdds: null, actualAwayOdds: null
+  }]);
+  const quotes = mapApiSportWinnerQuotes(match('pari'), { bookmakers: ['pari'], observedAt: 10_000, eventOrientationResolver: resolver });
+  assert.ok(quotes.every((quote) => quote.orientationVerified === false && quote.orientationEvidence === 'NONE'));
+});
+
+test('operator confirmation is bound to the exact displayed event identity', () => {
+  const event = {
+    bookmakerSlug: 'pari', providerEventId: 'evt-1', marketId: 'match-winner',
+    homeTeam: 'Alpha', awayTeam: 'Beta', normalizedTeams: { home: 'alpha', away: 'beta' }
+  };
+  const payload = {
+    operatorConfirmed: true, w1Team: 'Beta', w2Team: 'Alpha',
+    expectedIdentity: {
+      bookmakerSlug: 'pari', providerEventId: 'evt-1', marketId: 'match-winner',
+      homeTeam: 'Alpha', awayTeam: 'Beta', normalizedHomeTeam: 'alpha', normalizedAwayTeam: 'beta'
+    }
+  };
+  assert.deepEqual(validateEventOrientationConfirmation(event, payload), { ok: true, w1Team: 'Beta', w2Team: 'Alpha' });
+  for (const expectedIdentity of [
+    { ...payload.expectedIdentity, providerEventId: 'evt-2' },
+    { ...payload.expectedIdentity, bookmakerSlug: 'melbet' },
+    { ...payload.expectedIdentity, marketId: 'map-winner' },
+    { ...payload.expectedIdentity, homeTeam: 'Alpha Academy', normalizedHomeTeam: 'alpha academy' }
+  ]) assert.equal(validateEventOrientationConfirmation(event, { ...payload, expectedIdentity }).error, 'EVENT_IDENTITY_CHANGED');
+  assert.equal(validateEventOrientationConfirmation(event, { ...payload, operatorConfirmed: false }).ok, false);
 });
 
 test('generic orientation candidates are built before Polymarket matching', () => {

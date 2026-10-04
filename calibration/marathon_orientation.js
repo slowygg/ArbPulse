@@ -23,6 +23,39 @@ export const BOOKMAKER_ORIENTATION_SLUGS = Object.freeze(['marathon', 'melbet', 
 const EVENT_VERIFIED_CLASSIFICATIONS = new Set(['W1_HOME_W2_AWAY', 'W1_AWAY_W2_HOME']);
 
 /**
+ * Validate the operator's confirmation against the exact preparation snapshot
+ * that was displayed.  This is deliberately stricter than team membership:
+ * a changed bookmaker, event, market, or normalized participant pair requires
+ * a new confirmation instead of reusing the old click.
+ */
+export function validateEventOrientationConfirmation(event, payload = {}) {
+  if (!event || payload.operatorConfirmed !== true) return { ok: false, error: 'EXPLICIT_TWO_TEAM_OBSERVATION_REQUIRED' };
+  const expected = payload.expectedIdentity;
+  if (!expected || typeof expected !== 'object') return { ok: false, error: 'EXACT_EVENT_IDENTITY_REQUIRED' };
+  const expectedMarketId = String(expected.marketId ?? '').trim();
+  const eventMarketId = String(event.marketId ?? '').trim();
+  const identityMatches = expectedMarketId && eventMarketId
+    && String(expected.bookmakerSlug ?? '').toLowerCase() === String(event.bookmakerSlug ?? '').toLowerCase()
+    && String(expected.providerEventId ?? '') === String(event.providerEventId ?? '')
+    && marketIdentity(expectedMarketId) === marketIdentity(eventMarketId)
+    && normalize(expected.homeTeam) === normalize(event.homeTeam)
+    && normalize(expected.awayTeam) === normalize(event.awayTeam)
+    && normalize(expected.normalizedHomeTeam) === normalize(event.normalizedTeams?.home ?? event.homeTeam)
+    && normalize(expected.normalizedAwayTeam) === normalize(event.normalizedTeams?.away ?? event.awayTeam);
+  if (!identityMatches) return { ok: false, error: 'EVENT_IDENTITY_CHANGED' };
+  const w1Team = safe(payload.w1Team);
+  const w2Team = safe(payload.w2Team);
+  const home = normalize(event.homeTeam);
+  const away = normalize(event.awayTeam);
+  if (!home || !away || home === away || !w1Team || !w2Team
+    || new Set([normalize(w1Team), normalize(w2Team)]).size !== 2
+    || ![home, away].includes(normalize(w1Team)) || ![home, away].includes(normalize(w2Team))) {
+    return { ok: false, error: 'EXPLICIT_TWO_TEAM_OBSERVATION_REQUIRED' };
+  }
+  return { ok: true, w1Team, w2Team };
+}
+
+/**
  * Produces a resolver scoped to exact provider event identity and its two event
  * teams. It intentionally never generalizes an observation to another
  * Marathon event, even when the team names happen to be identical.

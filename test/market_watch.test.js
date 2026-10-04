@@ -101,4 +101,20 @@ test('Market Watch labels, placeholders, and source contain no corrupted UI lite
   assert.doesNotMatch(`${app}\n${html}\n${css}`, /[ÃÂâ�]/);
   assert.doesNotMatch(app, />\s*pp\s*</i);
   assert.match(app, /WORKING CAPITAL[\s\S]*'—'/);
+  for (const label of ['VERIFY OUTCOME MAPPING', 'CONFIRM EVENT MAPPING', 'ORIENTATION VERIFIED', 'EVENT-SPECIFIC']) assert.match(app, new RegExp(label));
+  const selectionStage = app.slice(app.indexOf('async function stageMarketWatchOrientation'), app.indexOf('async function confirmMarketWatchOrientation'));
+  assert.doesNotMatch(selectionStage, /\/api\/preparation\/orientation/, 'choosing W1 must not persist evidence before confirmation');
+  const confirmationStage = app.slice(app.indexOf('async function confirmMarketWatchOrientation'), app.indexOf('async function verifyMarathonOrientation'));
+  assert.match(confirmationStage, /\/api\/preparation\/orientation/);
+});
+
+test('event orientation endpoint remains PAPER-only and cannot prepare the bookmaker window', async () => {
+  const source = await readFile(new URL('app/main.js', new URL('../', import.meta.url)), 'utf8');
+  const start = source.indexOf("pathname === '/api/preparation/orientation'");
+  const end = source.indexOf("pathname === '/api/preparation/window'", start);
+  const route = source.slice(start, end);
+  assert.match(route, /shadowEngine\.safe\(\)/);
+  assert.match(route, /executionEnabled: false/);
+  assert.doesNotMatch(route, /acknowledgeWindow|bookmakerWindowPrepared\s*=\s*true/);
+  assert.match(source, /OPERATOR_CONFIRMATION_REQUIRED/);
 });
