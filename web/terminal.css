@@ -223,3 +223,805 @@ button, select, input { -webkit-tap-highlight-color: transparent; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; transition-duration: .01ms !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; }
 }
+
+
+/* =========================================================
+   ARBPULSE MARKET UI V3
+   ========================================================= */
+
+.workspace-phase-tabs {
+  display: flex;
+  gap: 6px;
+  padding: 5px;
+  margin: 0 0 10px;
+  background: #0b1118;
+  border: 1px solid #263342;
+  border-radius: 9px;
+}
+
+.workspace-phase-tab {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 32px;
+  padding: 0 12px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: #8391a3;
+  font: inherit;
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: .05em;
+  cursor: pointer;
+}
+
+.workspace-phase-tab:hover {
+  color: #dbe6f2;
+  background: #111a24;
+}
+
+.workspace-phase-tab.active {
+  color: #65dfb5;
+  background: #10251f;
+  border-color: #315c51;
+}
+
+.workspace-phase-tab span {
+  opacity: .65;
+  font-size: 10px;
+}
+
+.workspace-feed-item[data-watch-status="arb-gate"] {
+  border-color: #2f8069;
+  background: #0d211b;
+}
+
+.workspace-feed-item[data-watch-status="near-arb"] {
+  border-color: #806c35;
+  background: #1a1810;
+}
+
+.workspace-feed-item[data-watch-status="watching"] {
+  border-color: #2b3a49;
+}
+
+.workspace-feed-item[data-watch-status="unprepared"] {
+  border-color: #343f4c;
+}
+
+.workspace-feed-item[data-watch-status="stale"] {
+  opacity: .62;
+}
+
+.workspace-feed-item[data-watch-status="arb-gate"] .feed-profit {
+  color: #65dfb5;
+}
+
+.workspace-feed-item[data-watch-status="near-arb"] .feed-profit {
+  color: #e6bf63;
+}
+
+.workspace-feed-item[data-watch-status="watching"] .feed-profit {
+  color: #93b7d9;
+}
+
+.workspace-feed-item[data-watch-status="unprepared"] .feed-profit {
+  color: #a4afbb;
+}
+
+.workspace-feed-item[data-watch-status="stale"] .feed-profit {
+  color: #788491;
+}
+
+
+/* =========================================================
+   ARBPULSE ACTIONABILITY UI V4
+   ========================================================= */
+
+/* Selection is neutral. Selection != executable arb. */
+.workspace-feed-item.selected[data-watch-status] {
+  border-color: #3b5268;
+  background: #101922;
+  box-shadow: 0 0 0 1px rgba(92,132,168,.12) inset;
+}
+
+/* Real ARB gate */
+.workspace-feed-item.selected[data-watch-status="arb-gate"],
+.workspace-feed-item[data-watch-status="arb-gate"] {
+  border-color: #2e8067;
+  background: #0d211a;
+  opacity: 1;
+}
+
+.workspace-feed-item[data-watch-status="arb-gate"]
+.workspace-feed-bottom strong,
+.workspace-feed-item[data-watch-status="arb-gate"]
+.feed-profit {
+  color: #61dfb2;
+}
+
+/* Near arb */
+.workspace-feed-item.selected[data-watch-status="near-arb"],
+.workspace-feed-item[data-watch-status="near-arb"] {
+  border-color: #806b34;
+  background: #1a1810;
+  opacity: 1;
+}
+
+.workspace-feed-item[data-watch-status="near-arb"]
+.workspace-feed-bottom strong,
+.workspace-feed-item[data-watch-status="near-arb"]
+.feed-profit {
+  color: #dfba61;
+}
+
+/* Unprepared */
+.workspace-feed-item.selected[data-watch-status="unprepared"],
+.workspace-feed-item[data-watch-status="unprepared"] {
+  border-color: #46515e;
+  background: #11171e;
+  opacity: .8;
+}
+
+.workspace-feed-item[data-watch-status="unprepared"]
+.workspace-feed-bottom strong,
+.workspace-feed-item[data-watch-status="unprepared"]
+.feed-profit {
+  color: #9aa6b2;
+}
+
+/* Stale */
+.workspace-feed-item.selected[data-watch-status="stale"],
+.workspace-feed-item[data-watch-status="stale"] {
+  border-color: #3d4650;
+  background: #10151b;
+  opacity: .62;
+  box-shadow: none;
+}
+
+.workspace-feed-item[data-watch-status="stale"]
+.workspace-feed-bottom strong,
+.workspace-feed-item[data-watch-status="stale"]
+.feed-profit {
+  color: #7f8b98;
+}
+
+
+/* RIGHT PANEL: STALE */
+
+#selected-opportunity[data-watch-status="stale"]
+.workspace-metrics .primary-metric {
+  border-color: #3d4650;
+  background: #11171d;
+}
+
+#selected-opportunity[data-watch-status="stale"]
+.workspace-metrics .primary-metric strong {
+  color: #8793a0;
+}
+
+
+/* RIGHT PANEL: UNPREPARED */
+
+#selected-opportunity[data-watch-status="unprepared"]
+.workspace-metrics .primary-metric {
+  border-color: #46515e;
+  background: #121820;
+}
+
+#selected-opportunity[data-watch-status="unprepared"]
+.workspace-metrics .primary-metric strong {
+  color: #a1acb8;
+}
+
+
+/* RIGHT PANEL: NEAR ARB */
+
+#selected-opportunity[data-watch-status="near-arb"]
+.workspace-metrics .primary-metric {
+  border-color: #806b34;
+  background: #1b1810;
+}
+
+#selected-opportunity[data-watch-status="near-arb"]
+.workspace-metrics .primary-metric strong {
+  color: #dfba61;
+}
+
+
+/* RIGHT PANEL: ARB GATE */
+
+#selected-opportunity[data-watch-status="arb-gate"]
+.workspace-metrics .primary-metric {
+  border-color: #2e8067;
+  background: #0e211b;
+}
+
+#selected-opportunity[data-watch-status="arb-gate"]
+.workspace-metrics .primary-metric strong {
+  color: #61dfb2;
+}
+
+
+/* Non-actionable banner */
+
+#selected-opportunity .workspace-reason.blocked {
+  border-color: #4a535e;
+  background: #181d23;
+  color: #9ea9b5;
+}
+
+#selected-opportunity .workspace-reason.blocked b {
+  color: #d4dbe2;
+  letter-spacing: .06em;
+}
+
+
+/* =========================================================
+   ARBPULSE COMPACT MARKET FEED V5
+   ========================================================= */
+
+/* Tighter spacing between WATCH cards */
+#workspace-feed-list {
+  gap: 6px;
+}
+
+
+/* Only matched WATCH markets.
+   Real opportunity cards remain untouched. */
+.workspace-feed-item[data-watch-status] {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 145px;
+  grid-template-areas:
+    "title edge"
+    "source edge"
+    "market state";
+  column-gap: 14px;
+  row-gap: 3px;
+
+  min-height: 0;
+  padding: 9px 11px;
+}
+
+
+/* ---------------------------------------------------------
+   LEFT SIDE
+   --------------------------------------------------------- */
+
+.workspace-feed-item[data-watch-status] .workspace-feed-top {
+  grid-area: title;
+
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 8px;
+
+  min-width: 0;
+}
+
+.workspace-feed-item[data-watch-status] .workspace-feed-top b {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+
+  font-size: 13px;
+  line-height: 1.25;
+  font-weight: 800;
+}
+
+.workspace-feed-item[data-watch-status] .workspace-feed-top b i {
+  opacity: .45;
+  font-size: 10px;
+  font-style: normal;
+  font-weight: 600;
+}
+
+
+/* PREMATCH / LIVE becomes a small secondary badge */
+.workspace-feed-item[data-watch-status] .phase-badge {
+  flex: 0 0 auto;
+  margin-left: auto;
+
+  padding: 2px 6px;
+  font-size: 8px;
+  line-height: 1.3;
+}
+
+
+.workspace-feed-item[data-watch-status] .feed-bookmaker {
+  grid-area: source;
+
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+
+  font-size: 10px;
+  line-height: 1.3;
+  opacity: .88;
+}
+
+
+.workspace-feed-item[data-watch-status] .feed-market {
+  grid-area: market;
+
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+
+  margin: 0;
+  padding: 0;
+  border: 0;
+
+  font-size: 9px;
+  line-height: 1.3;
+  opacity: .62;
+}
+
+
+/* ---------------------------------------------------------
+   RIGHT SIDE ? EDGE / STATUS
+   --------------------------------------------------------- */
+
+.workspace-feed-item[data-watch-status] .workspace-feed-bottom {
+  grid-area: edge;
+
+  align-self: center;
+  justify-self: end;
+
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  justify-content: center;
+  gap: 1px;
+
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+
+/* Hide redundant "EDGE VS GATE" on every single card */
+.workspace-feed-item[data-watch-status]
+.workspace-feed-bottom > span {
+  display: none;
+}
+
+
+.workspace-feed-item[data-watch-status]
+.workspace-feed-bottom > strong {
+  margin: 0;
+
+  font-size: 18px;
+  line-height: 1;
+  font-weight: 850;
+  letter-spacing: -.02em;
+}
+
+
+/* ARB GATE / STALE / WATCHING */
+.workspace-feed-item[data-watch-status] .feed-profit {
+  margin-top: 4px;
+
+  font-size: 9px;
+  line-height: 1;
+  font-weight: 850;
+  letter-spacing: .06em;
+}
+
+
+/* ---------------------------------------------------------
+   FRESHNESS / ORIENTATION
+   --------------------------------------------------------- */
+
+.workspace-feed-item[data-watch-status] .feed-state-line {
+  grid-area: state;
+
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  justify-content: end;
+  gap: 2px;
+
+  margin: 0;
+  padding: 0;
+  border: 0;
+
+  text-align: right;
+}
+
+.workspace-feed-item[data-watch-status] .feed-state-line small {
+  font-size: 8px;
+  line-height: 1.2;
+  opacity: .58;
+}
+
+.workspace-feed-item[data-watch-status] .feed-state-line em {
+  max-width: 145px;
+
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+
+  font-size: 8px;
+  line-height: 1.2;
+  font-style: normal;
+  font-weight: 750;
+
+  opacity: .68;
+}
+
+
+/* Replace loud orientation text with quieter visual hierarchy */
+.workspace-feed-item[data-watch-status="stale"]
+.feed-state-line em,
+.workspace-feed-item[data-watch-status="unprepared"]
+.feed-state-line em {
+  color: #8d99a6;
+}
+
+
+/* ---------------------------------------------------------
+   STATUS EMPHASIS
+   --------------------------------------------------------- */
+
+.workspace-feed-item[data-watch-status="arb-gate"]
+.workspace-feed-bottom > strong {
+  font-size: 20px;
+}
+
+.workspace-feed-item[data-watch-status="near-arb"]
+.workspace-feed-bottom > strong {
+  font-size: 19px;
+}
+
+
+/* Selected stale market stays visible without looking active */
+.workspace-feed-item.selected[data-watch-status="stale"] {
+  opacity: .78;
+}
+
+
+/* Slightly denser phase tabs */
+.workspace-phase-tabs {
+  min-height: 38px;
+  margin-bottom: 7px;
+  padding: 4px;
+}
+
+.workspace-phase-tab {
+  min-height: 28px;
+}
+
+
+/* ---------------------------------------------------------
+   Narrow screens
+   --------------------------------------------------------- */
+
+@media (max-width: 1250px) {
+  .workspace-feed-item[data-watch-status] {
+    grid-template-columns: minmax(0, 1fr) 120px;
+  }
+
+  .workspace-feed-item[data-watch-status]
+  .workspace-feed-bottom > strong {
+    font-size: 16px;
+  }
+
+  .workspace-feed-item[data-watch-status]
+  .feed-state-line em {
+    max-width: 120px;
+  }
+}
+
+
+
+/* =========================================================
+   ARBPULSE COMPACT FEED FIX V6
+   ========================================================= */
+
+#workspace-feed-list {
+  gap: 7px;
+}
+
+.workspace-feed-item[data-watch-status] {
+  height: auto !important;
+  min-height: 68px !important;
+  max-height: none !important;
+
+  grid-template-columns: minmax(0, 1fr) 150px;
+  grid-template-rows: auto auto auto;
+
+  padding: 9px 11px !important;
+  overflow: hidden;
+}
+
+
+/* Teams */
+.workspace-feed-item[data-watch-status] .workspace-feed-top {
+  min-height: 17px;
+}
+
+.workspace-feed-item[data-watch-status] .workspace-feed-top b {
+  font-size: 12px;
+  line-height: 17px;
+}
+
+
+/* Source */
+.workspace-feed-item[data-watch-status] .feed-bookmaker {
+  min-height: 13px;
+  font-size: 9px;
+  line-height: 13px;
+}
+
+
+/* Market + odds */
+.workspace-feed-item[data-watch-status] .feed-market {
+  min-height: 13px;
+  font-size: 9px;
+  line-height: 13px;
+}
+
+
+/* Right edge number */
+.workspace-feed-item[data-watch-status] .workspace-feed-bottom {
+  min-height: 34px;
+  padding-top: 2px;
+}
+
+.workspace-feed-item[data-watch-status]
+.workspace-feed-bottom > strong {
+  display: block;
+  font-size: 17px;
+  line-height: 19px;
+}
+
+.workspace-feed-item[data-watch-status] .feed-profit {
+  display: block;
+  margin-top: 4px;
+  font-size: 8px;
+  line-height: 10px;
+}
+
+
+/* Bottom-right freshness */
+.workspace-feed-item[data-watch-status] .feed-state-line {
+  min-height: 22px;
+  justify-content: center;
+}
+
+.workspace-feed-item[data-watch-status] .feed-state-line small,
+.workspace-feed-item[data-watch-status] .feed-state-line em {
+  display: block;
+  line-height: 10px;
+}
+
+
+/* PREMATCH / LIVE badge */
+.workspace-feed-item[data-watch-status] .phase-badge {
+  position: static !important;
+  transform: none !important;
+
+  padding: 2px 7px;
+  font-size: 8px;
+  line-height: 11px;
+}
+
+
+/* Keep stale readable instead of almost invisible */
+.workspace-feed-item[data-watch-status="stale"] {
+  opacity: .72;
+}
+
+.workspace-feed-item.selected[data-watch-status="stale"] {
+  opacity: .88;
+}
+
+
+/* Strong opportunities remain visually dominant */
+.workspace-feed-item[data-watch-status="arb-gate"] {
+  min-height: 72px !important;
+  opacity: 1;
+}
+
+.workspace-feed-item[data-watch-status="near-arb"] {
+  opacity: 1;
+}
+
+
+
+/* =========================================================
+   ARBPULSE WATCH COCKPIT V7
+   ========================================================= */
+
+.watch-cockpit-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  margin: 10px 0;
+}
+
+.watch-cockpit-strip > div {
+  min-width: 0;
+  padding: 10px 11px;
+
+  border: 1px solid #293642;
+  border-radius: 8px;
+  background: #0d1319;
+}
+
+.watch-cockpit-strip small {
+  display: block;
+  margin-bottom: 5px;
+
+  color: #748396;
+  font-size: 8px;
+  font-weight: 750;
+  letter-spacing: .06em;
+}
+
+.watch-cockpit-strip strong {
+  display: block;
+
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+
+  color: #dce5ee;
+  font-size: 13px;
+  line-height: 1.2;
+}
+
+.watch-cockpit-strip strong.ready {
+  color: #60dfb1;
+}
+
+.watch-cockpit-strip strong.blocked {
+  color: #a7b1bc;
+}
+
+
+/* BLOCKERS */
+
+.watch-blockers-card {
+  margin-bottom: 10px;
+}
+
+.watch-blockers {
+  display: grid;
+  gap: 6px;
+}
+
+.watch-blockers > span {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+
+  min-height: 25px;
+  padding: 5px 8px;
+
+  border: 1px solid #343e49;
+  border-radius: 6px;
+  background: #131920;
+
+  color: #a9b3be;
+  font-size: 9px;
+  font-weight: 750;
+  letter-spacing: .035em;
+}
+
+.watch-blockers > span i {
+  flex: 0 0 auto;
+
+  width: 6px;
+  height: 6px;
+
+  border-radius: 50%;
+  background: #7d8792;
+}
+
+.watch-blockers > span.clear {
+  border-color: #2d6657;
+  background: #0e1e19;
+  color: #60d8ac;
+}
+
+.watch-blockers > span.clear i {
+  background: #60d8ac;
+}
+
+
+/* Raw edge remains neutral on stale/unprepared markets */
+
+#selected-opportunity[data-watch-status="stale"]
+.primary-metric strong,
+#selected-opportunity[data-watch-status="unprepared"]
+.primary-metric strong {
+  color: #939fac;
+}
+
+
+/* More useful use of the right-hand panel */
+
+#selected-opportunity .workspace-panels {
+  margin-top: 0;
+}
+
+
+/* Smaller displays */
+
+@media (max-width: 1350px) {
+  .watch-cockpit-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+
+/* =========================================================
+   ARBPULSE EXECUTION PREVIEW V10
+   ========================================================= */
+
+.watch-execution-preview {
+  margin-bottom: 10px;
+}
+
+.watch-preview-state {
+  padding: 10px;
+
+  border: 1px solid #343e49;
+  border-radius: 7px;
+  background: #11171d;
+}
+
+.watch-preview-state strong {
+  display: block;
+
+  color: #aeb8c3;
+  font-size: 10px;
+  letter-spacing: .055em;
+}
+
+.watch-preview-state p {
+  margin: 6px 0 0;
+
+  color: #748292;
+  font-size: 9px;
+  line-height: 1.45;
+}
+
+.watch-preview-grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 6px;
+
+  margin-top: 8px;
+}
+
+.watch-preview-grid span {
+  min-width: 0;
+  padding: 8px;
+
+  border: 1px solid #293540;
+  border-radius: 6px;
+  background: #0d1319;
+
+  color: #738293;
+  font-size: 7px;
+  font-weight: 750;
+  letter-spacing: .045em;
+}
+
+.watch-preview-grid b {
+  display: block;
+  margin-top: 5px;
+
+  color: #d9e1e9;
+  font-size: 12px;
+}
+
+@media (max-width: 1450px) {
+  .watch-preview-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}

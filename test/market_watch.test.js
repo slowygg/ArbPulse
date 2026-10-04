@@ -1,0 +1,98 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import { buildMarketWatchPreview, finiteWatchNumber, marketWatchRawEdge, preparationMatchesOpportunity } from '../web/market_watch.js';
+
+const preparation = {
+  providerEventId: '17242111', bookmaker: 'MelBet', bookmakerSlug: 'melbet', marketId: 'result-2-way', market: 'MATCH_WINNER',
+  polymarketEventId: 'pm-event', polymarketMarketId: 'pm-market', homeTeam: 'fnatic', awayTeam: 'Alliance',
+  phase: 'LIVE', discipline: 'cs2', startsAt: '2026-10-04T15:00:00.000Z', currentRawEdgeProximityPct: 4.25
+};
+
+const opportunity = {
+  id: 'OP-1', providerEventId: '17242111', bookmakerSlug: 'melbet', bookmakerMarketId: 'result-2-way', marketType: 'MATCH_WINNER',
+  polymarketEventId: 'pm-event', polymarketMarketId: 'pm-market', homeTeam: 'fnatic', awayTeam: 'Alliance',
+  phase: 'LIVE', discipline: 'cs2', startsAt: '2026-10-04T15:00:00.000Z', status: 'EXECUTABLE', quoteAgeMs: 250,
+  bookmaker: { slug: 'melbet', name: 'MelBet', odds: 2.2, orientationVerified: true },
+  workingCapitalRub: 2_000, bookmakerStakeRub: 900, polymarketCostRub: 1_080, polymarketCostUsd: 12.5,
+  polymarketShares: 18, guaranteedProfitRub: 72, previewRoiPct: 3.64, rawArbRoiPct: 4.25, bestAsk: 0.6, vwap: 0.61
+};
+
+test('WATCH market without an opportunity never invents economics', () => {
+  const preview = buildMarketWatchPreview(preparation, []);
+  assert.equal(preview.state, 'WAITING');
+  assert.equal(preview.actionable, false);
+  assert.equal(preview.economics, null);
+});
+
+test('null and empty raw edge stay unavailable rather than becoming zero or the gate', () => {
+  assert.equal(finiteWatchNumber(null), null);
+  assert.equal(finiteWatchNumber(''), null);
+  assert.equal(marketWatchRawEdge({ currentRawEdgeProximityPct: null }), null);
+  assert.equal(marketWatchRawEdge(preparation), 4.25);
+});
+
+test('canonical matched market binds to its exact server opportunity', () => {
+  assert.equal(preparationMatchesOpportunity(preparation, opportunity), true);
+  const preview = buildMarketWatchPreview(preparation, [opportunity]);
+  assert.equal(preview.state, 'READY');
+  assert.deepEqual(preview.economics, {
+    workingCapitalRub: 2_000, bookmakerStakeRub: 900, polymarketCostRub: 1_080, polymarketCostUsd: 12.5,
+    polymarketShares: 18, guaranteedProfitRub: 72, previewRoiPct: 3.64, bookmakerOdds: 2.2,
+    bestAsk: 0.6, vwap: 0.61, quoteAgeMs: 250, expiresAt: null
+  });
+});
+
+test('similar teams cannot borrow economics from another event, bookmaker, or market', () => {
+  for (const changed of [
+    { providerEventId: 'other-event' },
+    { bookmakerSlug: 'pari', bookmaker: { ...opportunity.bookmaker, slug: 'pari', name: 'PARI' } },
+    { bookmakerMarketId: 'map-1-winner' },
+    { polymarketMarketId: 'other-pm-market' }
+  ]) {
+    const foreign = { ...opportunity, ...changed };
+    assert.equal(preparationMatchesOpportunity(preparation, foreign), false);
+    assert.equal(buildMarketWatchPreview(preparation, [foreign]).state, 'WAITING');
+  }
+});
+
+test('stale and unverified opportunities remain blocked with no actionable preview', () => {
+  const stale = buildMarketWatchPreview(preparation, [{ ...opportunity, status: 'STALE', quoteAgeMs: 15_001 }]);
+  assert.equal(stale.state, 'BLOCKED');
+  assert.equal(stale.economics, null);
+  assert.ok(stale.blockers.includes('OPPORTUNITY STALE'));
+
+  const unverified = buildMarketWatchPreview(preparation, [{ ...opportunity, status: 'UNVERIFIED_MAPPING', bookmaker: { ...opportunity.bookmaker, orientationVerified: false } }]);
+  assert.equal(unverified.state, 'BLOCKED');
+  assert.equal(unverified.economics, null);
+  assert.ok(unverified.blockers.includes('ORIENTATION NOT VERIFIED'));
+});
+
+test('verified current preview displays server fields without frontend economics', () => {
+  const preview = buildMarketWatchPreview(preparation, [opportunity]);
+  assert.equal(preview.actionable, true);
+  assert.equal(preview.economics.bookmakerStakeRub, opportunity.bookmakerStakeRub);
+  assert.equal(preview.economics.polymarketCostRub, opportunity.polymarketCostRub);
+  assert.equal(preview.economics.guaranteedProfitRub, opportunity.guaranteedProfitRub);
+  assert.equal(preview.economics.previewRoiPct, opportunity.previewRoiPct);
+});
+
+test('Market Watch helper cannot alter PAPER or execution settings', () => {
+  assert.equal('paperMode' in opportunity, false);
+  assert.equal('liveTradingEnabled' in preparation, false);
+  assert.equal('autoExecution' in preparation, false);
+});
+
+test('Market Watch labels, placeholders, and source contain no corrupted UI literals', async () => {
+  const root = new URL('../', import.meta.url);
+  const [app, html, css] = await Promise.all([
+    readFile(new URL('web/app.js', root), 'utf8'),
+    readFile(new URL('web/index.html', root), 'utf8'),
+    readFile(new URL('web/terminal.css', root), 'utf8')
+  ]);
+  assert.match(html, /Arb edge gate/);
+  assert.match(html, /Freshness gate/);
+  assert.doesNotMatch(`${app}\n${html}\n${css}`, /[ÃÂâ�]/);
+  assert.doesNotMatch(app, />\s*pp\s*</i);
+  assert.match(app, /WORKING CAPITAL[\s\S]*'—'/);
+});

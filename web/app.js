@@ -2,6 +2,7 @@ import { acceptSnapshot, isPositiveOpportunity, withFreshness } from './realtime
 import { bookmakerProviderModel, meaningfulProviderTransition, polymarketProviderModel } from './provider-status.js';
 import { KNOWN_BOOKMAKERS, KNOWN_DISCIPLINES, KNOWN_PHASES, getBookmakerLabel, getDisciplineLabel, matchesBookmakerFilter, matchesDisciplineFilter } from '../utils/alert-filters.js';
 import { DEFAULT_MIN_OPPORTUNITY_EDGE, meetsMinimumRawEdge } from '../utils/opportunity-feed.js';
+import { buildMarketWatchPreview, finiteWatchNumber, marketWatchRawEdge } from './market_watch.js';
 import { workspaceState, canPreparePolymarket } from './workspace_state.js';
 import { renderPreparationQueue } from './preparation.js';
 
@@ -14,6 +15,9 @@ const state = {
   events: { bookmaker: [], polymarket: [], commonEventCount: 0 }, settings: null, stats: null,
   health: null, funnel: null, plan: null, marathonOrientation: [], socket: null, reconnectTimer: null,
   canary: null,
+  preparationEvents: [],
+  selectedWorkspaceKey: null,
+  workspacePhase: 'all',
   canaryReadyDisplayedAtByPlan: new Map(),
   lastHeartbeatAt: 0, lastDataAt: 0, activity: [], opportunityStates: new Map(), providerStates: new Map(),
   filters: loadStoredFilters(), selectedOpportunityId: null
@@ -21,8 +25,8 @@ const state = {
 const $ = (selector) => document.querySelector(selector);
 const rub = new Intl.NumberFormat('ru-RU', { style: 'currency', currency: 'RUB', maximumFractionDigits: 0 });
 const decimal = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 4 });
-const pct = (value) => Number.isFinite(Number(value)) ? `${Number(value) >= 0 ? '+' : ''}${Number(value).toFixed(2)}%` : '—';
-const ratioPct = (value) => Number.isFinite(Number(value)) ? pct(Number(value) * 100) : '—';
+const pct = (value) => { const number = finiteWatchNumber(value); return number === null ? '—' : `${number >= 0 ? '+' : ''}${number.toFixed(2)}%`; };
+const ratioPct = (value) => { const number = finiteWatchNumber(value); return number === null ? '—' : pct(number * 100); };
 const opportunityNotificationState = new Map();
 let browserAlertsEnabled = localStorage.getItem('arbpulse.browserAlerts') === 'enabled';
 let alertAudioContext = null;
@@ -96,11 +100,13 @@ async function refreshPreparation() {
   try {
     const [report, trace, canary] = await Promise.all([api('/api/preparation/summary'), api('/api/shadow/workspace'), api('/api/canary').catch(() => null)]);
     state.canary = canary;
-    const events = report.events;
+    const events = Array.isArray(report.events) ? report.events : [];
+    state.preparationEvents = events;
     const prepared = Number(report.preparedLiveEvents);
     const matched = Number(report.matchedLiveEvents);
     $('#top-prepared-count').textContent = Number.isFinite(prepared) && Number.isFinite(matched) ? `${prepared} / ${matched}` : '— / —';
     queue.innerHTML = renderPreparationQueue(report);
+    renderWorkspace(filteredOpportunities());
     queue.querySelectorAll('[data-preparation-map]').forEach((button) => button.addEventListener('click', async () => {
       const e = events.find((e) => e.preparationId === button.dataset.preparationMap);
       const reversed = button.dataset.reverse === 'true';
@@ -204,16 +210,47 @@ void refreshPreparation();
 function renderFx() {
   const fx = state.settings?.fx ?? state.health?.services?.fx ?? null;
   const rate = Number(fx?.rate);
-  const node = $('#fx-rate');
-  if (!node) return;
-  node.textContent = Number.isFinite(rate) && rate > 0 ? rate.toFixed(2) : '—';
-  $('#fx-source').textContent = fx?.source ?? 'CBR';
-  $('#fx-status').dataset.state = fx?.status ?? 'UNAVAILABLE';
-  $('#fx-updated').textContent = fx?.updatedAt ? `updated ${formatClock(fx.updatedAt)}${fx.status === 'STALE' ? ' · cached' : ''}` : 'no CBR rate received yet';
+
+  const rateNode = $('#fx-rate');
+  if (rateNode) {
+    rateNode.textContent =
+      Number.isFinite(rate) && rate > 0 ? rate.toFixed(2) : '—';
+  }
+
+  const sourceNode = $('#fx-source');
+  if (sourceNode) {
+    sourceNode.textContent = fx?.source ?? 'CBR';
+  }
+
+  const statusNode = $('#fx-status');
+  if (statusNode) {
+    statusNode.dataset.state = fx?.status ?? 'UNAVAILABLE';
+  }
+
+  const updatedNode = $('#fx-updated');
+  if (updatedNode) {
+    updatedNode.textContent = fx?.updatedAt
+      ? `updated ${formatClock(fx.updatedAt)}${fx.status === 'STALE' ? ' · cached' : ''}`
+      : 'no CBR rate received yet';
+  }
+
   const dashboardRate = $('#dashboard-fx-rate');
-  if (dashboardRate) dashboardRate.textContent = Number.isFinite(rate) && rate > 0 ? rate.toFixed(2) : '—';
+  if (dashboardRate) {
+    dashboardRate.textContent =
+      Number.isFinite(rate) && rate > 0 ? rate.toFixed(2) : '—';
+  }
+
   const dashboardMeta = $('#dashboard-fx-meta');
-  if (dashboardMeta) dashboardMeta.textContent = `${fx?.source ?? 'CBR'} · ${fx?.status === 'STALE' ? 'STALE' : fx?.updatedAt ? `updated ${formatClock(fx.updatedAt)}` : 'unavailable'}`;
+  if (dashboardMeta) {
+    dashboardMeta.textContent =
+      `${fx?.source ?? 'CBR'} · ${
+        fx?.status === 'STALE'
+          ? 'STALE'
+          : fx?.updatedAt
+            ? `updated ${formatClock(fx.updatedAt)}`
+            : 'unavailable'
+      }`;
+  }
 }
 
 function renderSettingsActions() {
@@ -261,14 +298,20 @@ function renderStats() {
   const positive = baseOpportunities().filter((item) => item.lifecycleStatus !== 'DISAPPEARED');
   const confirmed = positive.filter((item) => cardState(item) === 'CONFIRMED');
   const blocked = positive.filter((item) => cardState(item) !== 'CONFIRMED');
-  $('#bank-value').textContent = rub.format(state.settings?.bankRub ?? 0);
-  $('#top-bank-value').textContent = rub.format(state.settings?.bankRub ?? 0);
-  $('#opportunity-count').textContent = blocked.length;
-  $('#executable-count').textContent = confirmed.length;
-  $('#top-live-count').textContent = positive.length;
-  $('#top-confirmed-count').textContent = confirmed.length;
-  $('#paper-pnl').textContent = signedRub(state.stats?.paperPnlRub ?? 0);
-  $('#mode-label').textContent = state.settings?.paperMode === false ? 'READ ONLY' : 'PAPER MODE';
+
+  const setText = (selector, value) => {
+    const node = $(selector);
+    if (node) node.textContent = value;
+  };
+
+  setText('#bank-value', rub.format(state.settings?.bankRub ?? 0));
+  setText('#top-bank-value', rub.format(state.settings?.bankRub ?? 0));
+  setText('#opportunity-count', blocked.length);
+  setText('#executable-count', confirmed.length);
+  setText('#top-live-count', positive.length);
+  setText('#top-confirmed-count', confirmed.length);
+  setText('#paper-pnl', signedRub(state.stats?.paperPnlRub ?? 0));
+  setText('#mode-label', state.settings?.paperMode === false ? 'READ ONLY' : 'PAPER MODE');
 }
 
 function syncRawEdgeSetting(value) {
@@ -308,16 +351,667 @@ function renderWorkspace(rows) {
   const detail = $('#selected-opportunity');
   const count = $('#workspace-feed-count');
   if (!feed || !detail) return;
+
+  delete detail.dataset.watchStatus;
   const expired = Array.isArray(state.opportunityHistory) ? state.opportunityHistory : [];
   if (history) history.innerHTML = expired.length ? expired.map((item) => `<div class="workspace-feed-item expired"><span class="workspace-feed-top"><b>${escapeHtml(item.homeTeam ?? '—')} <i>vs</i> ${escapeHtml(item.awayTeam ?? '—')}</b><em class="state-badge stale">EXPIRED</em></span><span class="workspace-feed-bottom"><span>${escapeHtml(item.bookmaker?.name ?? 'Bookmaker')} · peak ${pct(item.peakRawEdgePct ?? item.rawArbRoiPct)}</span><small>lived ${formatAge(item.lifetimeMs)} · last seen ${formatClock(item.lastSeen)}</small></span></div>`).join('') : '<div class="empty-inline">No recently expired opportunities.</div>';
   count.textContent = rows.length;
-  if (!rows.length) {
+  if (Array.isArray(state.preparationEvents)) {
+    // ARBPULSE_MATCHED_MARKET_WATCH_V2
+    const workspacePhase = state.workspacePhase ?? 'all';
+
+    const allMatchedRows = Array.isArray(state.preparationEvents)
+      ? [...state.preparationEvents]
+      : [];
+
+    const liveCount = allMatchedRows.filter(
+      (item) => normalizePhase(item.phase, item.startsAt) === 'live'
+    ).length;
+
+    const prematchCount = allMatchedRows.filter(
+      (item) => normalizePhase(item.phase, item.startsAt) === 'prematch'
+    ).length;
+
+    const matchedRows = allMatchedRows.filter((item) => {
+      const phase = normalizePhase(item.phase, item.startsAt);
+
+      return workspacePhase === 'all' || phase === workspacePhase;
+    });
+
+    let phaseTabs = document.querySelector('#workspace-phase-tabs');
+
+    if (!phaseTabs && feed.parentElement) {
+      phaseTabs = document.createElement('div');
+      phaseTabs.id = 'workspace-phase-tabs';
+      phaseTabs.className = 'workspace-phase-tabs';
+
+      feed.parentElement.insertBefore(phaseTabs, feed);
+    }
+
+    if (phaseTabs) {
+      phaseTabs.innerHTML = `
+        <button
+          type="button"
+          class="workspace-phase-tab ${workspacePhase === 'all' ? 'active' : ''}"
+          data-workspace-phase="all"
+        >
+          ALL <span>${allMatchedRows.length}</span>
+        </button>
+
+        <button
+          type="button"
+          class="workspace-phase-tab ${workspacePhase === 'live' ? 'active' : ''}"
+          data-workspace-phase="live"
+        >
+          LIVE <span>${liveCount}</span>
+        </button>
+
+        <button
+          type="button"
+          class="workspace-phase-tab ${workspacePhase === 'prematch' ? 'active' : ''}"
+          data-workspace-phase="prematch"
+        >
+          PREMATCH <span>${prematchCount}</span>
+        </button>
+      `;
+
+      phaseTabs
+        .querySelectorAll('[data-workspace-phase]')
+        .forEach((button) => {
+          button.addEventListener('click', () => {
+            state.workspacePhase = button.dataset.workspacePhase;
+            state.selectedWorkspaceKey = null;
+            renderWorkspace(rows);
+          });
+        });
+    }
+
+    if (matchedRows.length) {
+      const watchKey = (item, index) =>
+        `prep:${item.preparationId ?? item.providerEventId ?? index}`;
+
+      const watchOdds = (value) => {
+        const number = Number(value);
+        return Number.isFinite(number) ? number.toFixed(2) : '—';
+      };
+
+      const watchNumber = finiteWatchNumber;
+      const edgeGatePct = finiteWatchNumber(
+        Number(state.settings?.minOpportunityEdge ?? DEFAULT_MIN_OPPORTUNITY_EDGE) * 100
+      );
+      const watchRawEdge = marketWatchRawEdge;
+
+      const watchStatus = (item) => {
+        const rawEdge = watchRawEdge(item);
+
+        if (item.bookmakerFresh === false || item.polymarketFresh === false) {
+          return 'STALE';
+        }
+
+        if (item.orientationVerified !== true) {
+          return 'UNPREPARED';
+        }
+
+        if (rawEdge !== null && edgeGatePct !== null && rawEdge >= edgeGatePct) {
+          return 'ARB GATE';
+        }
+
+        if (rawEdge !== null && edgeGatePct !== null && rawEdge >= edgeGatePct - 1) {
+          return 'NEAR ARB';
+        }
+
+        return 'WATCHING';
+      };
+
+      const statusRank = {
+        'ARB GATE': 0,
+        'NEAR ARB': 1,
+        'WATCHING': 2,
+        'UNPREPARED': 3,
+        'STALE': 4
+      };
+
+      matchedRows.sort((a, b) => {
+        const aStatus = watchStatus(a);
+        const bStatus = watchStatus(b);
+
+        const statusDifference =
+          (statusRank[aStatus] ?? 9) -
+          (statusRank[bStatus] ?? 9);
+
+        if (statusDifference !== 0) {
+          return statusDifference;
+        }
+
+        const aPhase = normalizePhase(a.phase, a.startsAt);
+        const bPhase = normalizePhase(b.phase, b.startsAt);
+
+        if (aPhase !== bPhase) {
+          if (aPhase === 'live') return -1;
+          if (bPhase === 'live') return 1;
+        }
+
+        const aEdge = watchRawEdge(a);
+        const bEdge = watchRawEdge(b);
+
+        return (
+          (bEdge ?? -999) -
+          (aEdge ?? -999)
+        );
+      });
+
+      if (!matchedRows.some(
+        (item, index) => watchKey(item, index) === state.selectedWorkspaceKey
+      )) {
+        state.selectedWorkspaceKey = watchKey(matchedRows[0], 0);
+      }
+
+      state.selectedOpportunityId = null;
+
+      if (count) {
+        count.textContent = String(matchedRows.length);
+      }
+
+      feed.innerHTML = matchedRows.map((item, index) => {
+        const key = watchKey(item, index);
+        const selected = key === state.selectedWorkspaceKey;
+        const phase = normalizePhase(item.phase, item.startsAt);
+
+        const w1 = (item.providerOutcomes ?? [])
+          .find((row) => row.sourceKey === 'w1');
+
+        const w2 = (item.providerOutcomes ?? [])
+          .find((row) => row.sourceKey === 'w2');
+
+        const rawEdge = watchRawEdge(item);
+
+        const proximityText = rawEdge !== null
+          ? `${rawEdge.toFixed(2)}%`
+          : '\u2014';
+
+        return `
+          <button
+            type="button"
+            class="workspace-feed-item ${selected ? 'selected' : ''}"
+            data-watch-status="${watchStatus(item).toLowerCase().replace(/\s+/g, '-')}"
+            data-watch-key="${escapeHtml(key)}"
+          >
+            <span class="workspace-feed-top">
+              <b>
+                ${escapeHtml(item.homeTeam ?? '—')}
+                <i>vs</i>
+                ${escapeHtml(item.awayTeam ?? '—')}
+              </b>
+
+              <em class="phase-badge ${phase}">
+                ${phase.toUpperCase()}
+              </em>
+            </span>
+
+            <span class="feed-bookmaker">
+              ${escapeHtml(item.bookmaker ?? 'Bookmaker')}
+              · ${escapeHtml(
+                disciplineLabel(
+                  normalizeDiscipline(item.discipline ?? item.sport)
+                )
+              )}
+              · POLYMARKET
+            </span>
+
+            <span class="feed-market">
+              MATCH WINNER
+              · W1 ${watchOdds(w1?.odds)}
+              · W2 ${watchOdds(w2?.odds)}
+            </span>
+
+            <span class="workspace-feed-bottom">
+              <span>RAW EDGE</span>
+              <strong>${proximityText}</strong>
+              <b class="feed-profit">${watchStatus(item)}</b>
+            </span>
+
+            <span class="feed-state-line">
+              <small>
+                BOOK ${item.bookmakerFresh ? 'FRESH' : 'STALE'}
+                · PM ${item.polymarketFresh ? 'FRESH' : 'STALE'}
+              </small>
+
+              <em>
+                ${item.orientationVerified
+                  ? 'ORIENTATION OK'
+                  : 'ORIENTATION REQUIRED'}
+              </em>
+            </span>
+          </button>
+        `;
+      }).join('');
+
+      const selectedIndex = matchedRows.findIndex(
+        (item, index) =>
+          watchKey(item, index) === state.selectedWorkspaceKey
+      );
+
+      const selectedMarket =
+        matchedRows[selectedIndex >= 0 ? selectedIndex : 0];
+
+      const selectedW1 = (selectedMarket.providerOutcomes ?? [])
+        .find((row) => row.sourceKey === 'w1');
+
+      const selectedW2 = (selectedMarket.providerOutcomes ?? [])
+        .find((row) => row.sourceKey === 'w2');
+
+      const selectedPhase = normalizePhase(
+        selectedMarket.phase,
+        selectedMarket.startsAt
+      );
+
+      const selectedRawEdge =
+        watchRawEdge(selectedMarket);
+
+      const opportunityPreview = buildMarketWatchPreview(selectedMarket, rows, {
+        maxQuoteAgeMs: Number(state.settings?.maxQuoteAgeMs ?? 15_000)
+      });
+
+      const selectedBookAges = [
+        Number(selectedW1?.sourceAgeMs),
+        Number(selectedW2?.sourceAgeMs)
+      ].filter(Number.isFinite);
+
+      const selectedBookAge =
+        selectedBookAges.length
+          ? Math.max(...selectedBookAges)
+          : NaN;
+
+      const selectedPmAges = (
+        Array.isArray(selectedMarket.outcomes)
+          ? selectedMarket.outcomes
+          : []
+      )
+        .map((outcome) => Number(outcome.sourceAgeMs))
+        .filter(Number.isFinite);
+
+      const selectedPmAge =
+        selectedPmAges.length
+          ? Math.max(...selectedPmAges)
+          : NaN;
+
+      const selectedBlockers = [];
+
+      if (selectedRawEdge === null) {
+        selectedBlockers.push('RAW EDGE UNAVAILABLE');
+      } else if (
+        edgeGatePct !== null &&
+        selectedRawEdge < edgeGatePct
+      ) {
+        selectedBlockers.push(
+          `RAW EDGE BELOW MINIMUM BY ${(
+            edgeGatePct - selectedRawEdge
+          ).toFixed(2)}%`
+        );
+      }
+
+      if (selectedMarket.bookmakerFresh !== true) {
+        selectedBlockers.push('BOOKMAKER QUOTE STALE');
+      }
+
+      if (selectedMarket.polymarketFresh !== true) {
+        selectedBlockers.push('POLYMARKET DATA STALE');
+      }
+
+      if (selectedMarket.orientationVerified !== true) {
+        selectedBlockers.push('ORIENTATION NOT VERIFIED');
+      }
+
+      if (selectedMarket.bookmakerWindowPrepared !== true) {
+        selectedBlockers.push('BOOKMAKER WINDOW NOT PREPARED');
+      }
+
+      for (const blocker of opportunityPreview.blockers) {
+        if (!selectedBlockers.includes(blocker)) selectedBlockers.push(blocker);
+      }
+
+      const selectedStatus = watchStatus(selectedMarket);
+
+      const selectedActionable = opportunityPreview.actionable === true &&
+        selectedMarket.bookmakerWindowPrepared === true;
+      const economics = selectedActionable ? opportunityPreview.economics : null;
+      const linkedOpportunity = opportunityPreview.opportunity;
+
+      detail.dataset.watchStatus =
+        selectedStatus.toLowerCase().replace(/\s+/g, '-');
+
+      detail.innerHTML = `
+        <div class="selected-head">
+          <div>
+            <p class="eyebrow">MATCHED MARKET · WATCHING</p>
+
+            <h2>
+              ${escapeHtml(selectedMarket.homeTeam ?? '—')}
+              <span>vs</span>
+              ${escapeHtml(selectedMarket.awayTeam ?? '—')}
+            </h2>
+
+            <p>
+              ${escapeHtml(selectedMarket.bookmaker ?? 'Bookmaker')}
+              · ${escapeHtml(
+                disciplineLabel(
+                  normalizeDiscipline(
+                    selectedMarket.discipline ??
+                    selectedMarket.sport
+                  )
+                )
+              )}
+              · MATCH WINNER
+            </p>
+          </div>
+
+          <div class="selected-state">
+            <span class="phase-badge ${selectedPhase}">
+              ${selectedPhase.toUpperCase()}
+            </span>
+          </div>
+        </div>
+
+        <div class="workspace-metrics">
+          <div class="primary-metric">
+            <small>RAW EDGE</small>
+            <strong>
+              ${
+                selectedRawEdge !== null
+                  ? `${selectedRawEdge.toFixed(2)}%`
+                  : '—'
+              }
+            </strong>
+          </div>
+
+          <div>
+            <small>BOOK DATA</small>
+            <strong>
+              ${selectedMarket.bookmakerFresh ? 'FRESH' : 'STALE'}
+            </strong>
+          </div>
+
+          <div>
+            <small>PM DATA</small>
+            <strong>
+              ${selectedMarket.polymarketFresh ? 'FRESH' : 'STALE'}
+            </strong>
+          </div>
+        </div>
+
+        <div class="watch-cockpit-strip">
+          <div>
+            <small>ARB EDGE GATE</small>
+            <strong>
+              ${
+                edgeGatePct !== null
+                  ? `${edgeGatePct.toFixed(2)}%`
+                  : '—'
+              }
+            </strong>
+          </div>
+
+          <div>
+            <small>BOOK AGE</small>
+            <strong>${formatAge(selectedBookAge)}</strong>
+          </div>
+
+          <div>
+            <small>PM AGE</small>
+            <strong>${formatAge(selectedPmAge)}</strong>
+          </div>
+
+          <div>
+            <small>READINESS</small>
+            <strong class="${selectedActionable ? 'ready' : 'blocked'}">
+              ${selectedActionable ? 'READY' : 'BLOCKED'}
+            </strong>
+          </div>
+        </div>
+
+        <section class="workspace-card watch-blockers-card">
+          <div class="section-head">
+            <h3>BLOCKERS</h3>
+            <span>
+              ${selectedBlockers.length}
+            </span>
+          </div>
+
+          <div class="watch-blockers">
+            ${
+              selectedBlockers.length
+                ? selectedBlockers
+                    .map(
+                      (blocker) =>
+                        `<span><i></i>${escapeHtml(blocker)}</span>`
+                    )
+                    .join('')
+                : '<span class="clear"><i></i>NO WATCH BLOCKERS</span>'
+            }
+          </div>
+        </section>
+
+        <section class="workspace-card watch-execution-preview">
+          <div class="section-head">
+            <h3>EXECUTION PREVIEW</h3>
+            <span>SERVER VERIFIED ONLY</span>
+          </div>
+
+          <div class="watch-preview-state">
+            <strong>
+              ${!linkedOpportunity
+                ? 'WAITING FOR VERIFIED OPPORTUNITY'
+                : selectedActionable
+                  ? 'SERVER VERIFIED OPPORTUNITY'
+                  : 'BLOCKED SERVER OPPORTUNITY'}
+            </strong>
+
+            <p>
+              ${selectedActionable
+                ? 'Values below come directly from the current server opportunity. No frontend economics are calculated.'
+                : linkedOpportunity
+                  ? `Not actionable: ${escapeHtml(opportunityPreview.blockers.join(' · ') || 'server safety checks have not passed')}.`
+                  : 'ArbPulse will show economics only after the server creates an exact current opportunity for this event, bookmaker and market.'}
+            </p>
+          </div>
+
+          <div class="watch-preview-grid">
+            <span>
+              WORKING CAPITAL
+              <b>${economics ? moneyOrDash(economics.workingCapitalRub) : '—'}</b>
+            </span>
+
+            <span>
+              BOOKMAKER STAKE
+              <b>${economics ? moneyOrDash(economics.bookmakerStakeRub) : '—'}</b>
+            </span>
+
+            <span>
+              POLYMARKET COST
+              <b>${economics ? `${moneyOrDash(economics.polymarketCostRub)}${economics.polymarketCostUsd !== null ? ` / ${decimal.format(economics.polymarketCostUsd)} USD` : ''}` : '—'}</b>
+            </span>
+
+            <span>
+              GUARANTEED PROFIT
+              <b>${economics ? signedRub(economics.guaranteedProfitRub) : '—'}</b>
+            </span>
+
+            <span>
+              ROI
+              <b>${economics ? pct(economics.previewRoiPct) : '—'}</b>
+            </span>
+
+            <span>
+              BOOKMAKER ODDS
+              <b>${economics ? numberOrDash(economics.bookmakerOdds) : '—'}</b>
+            </span>
+
+            <span>
+              PM VWAP / SHARES
+              <b>${economics ? `${numberOrDash(economics.vwap)} / ${numberOrDash(economics.polymarketShares)}` : '—'}</b>
+            </span>
+
+            <span>
+              PM BEST ASK
+              <b>${economics ? numberOrDash(economics.bestAsk) : '—'}</b>
+            </span>
+
+            <span>
+              SERVER QUOTE AGE
+              <b>${economics ? formatAge(economics.quoteAgeMs) : '—'}</b>
+            </span>
+
+            <span>
+              SERVER EXPIRY
+              <b>${economics?.expiresAt ? formatClock(economics.expiresAt) : '—'}</b>
+            </span>
+
+            <span>
+              OPPORTUNITY STATE
+              <b>${linkedOpportunity ? escapeHtml(linkedOpportunity.status ?? 'BLOCKED') : '—'}</b>
+            </span>
+          </div>
+        </section>
+
+        <div class="workspace-panels">
+          <section class="workspace-card">
+            <div class="section-head">
+              <h3>BOOKMAKER</h3>
+              <span>${escapeHtml(
+                selectedMarket.bookmaker ?? 'BOOKMAKER'
+              )}</span>
+            </div>
+
+            <div class="workspace-kv">
+              <span>
+                W1 · ${escapeHtml(selectedMarket.homeTeam ?? 'HOME')}
+                <b>${watchOdds(selectedW1?.odds)}</b>
+              </span>
+
+              <span>
+                W2 · ${escapeHtml(selectedMarket.awayTeam ?? 'AWAY')}
+                <b>${watchOdds(selectedW2?.odds)}</b>
+              </span>
+
+              <span>
+                Status
+                <b>${watchStatus(selectedMarket)}</b>
+              </span>
+            </div>
+          </section>
+
+          <section class="workspace-card">
+            <div class="section-head">
+              <h3>POLYMARKET</h3>
+              <span>
+                ${selectedMarket.polymarketFresh ? 'REALTIME' : 'STALE'}
+              </span>
+            </div>
+
+            <div class="workspace-kv">
+              <span>
+                Outcomes
+                <b>${Array.isArray(selectedMarket.outcomes)
+                  ? selectedMarket.outcomes.length
+                  : 0}</b>
+              </span>
+
+              <span>
+                Orientation
+                <b>${selectedMarket.orientationVerified
+                  ? 'VERIFIED'
+                  : 'REQUIRED'}</b>
+              </span>
+            </div>
+          </section>
+        </div>
+
+        <div class="workspace-reason ${selectedActionable ? '' : 'blocked'}">
+          <b>
+            ${selectedActionable ? 'PAPER WATCH' : 'NOT ACTIONABLE'}
+          </b>
+          &middot; ${selectedStatus}
+          &middot; PAPER ONLY
+          &middot; NO ORDER CAN BE SUBMITTED
+        </div>
+      `;
+
+      feed.querySelectorAll('[data-watch-key]').forEach((button) => {
+        button.addEventListener('click', () => {
+          state.selectedWorkspaceKey = button.dataset.watchKey;
+          renderWorkspace(rows);
+        });
+      });
+
+      populateWorkspaceControls();
+      return;
+    }
     const counts = state.funnel?.current?.counts ?? {};
     const apiSport = state.health?.services?.bookmaker ?? {};
     const polymarket = state.health?.services?.polymarket ?? {};
-    const matched = counts.commonEvents ?? counts.matchedEvents ?? state.events?.commonEventCount;
-    feed.innerHTML = `<div class="feed-empty"><b>Scanning markets</b><span>Waiting for an opportunity above ${escapeHtml(rawEdgeLabel())} raw edge.</span><small>Matched events ${Number.isFinite(Number(matched)) ? matched : '—'} · API-Sport ${serviceConnected(apiSport, 'api-sport') ? 'ONLINE' : 'OFFLINE'} · Polymarket ${polymarket.connected ? 'ONLINE' : 'OFFLINE'}</small></div>`;
-    detail.innerHTML = `<div class="detail-empty"><span class="eyebrow">SELECTED OPPORTUNITY</span><h2>No live selection</h2><p>When a market passes the ${escapeHtml(rawEdgeLabel())} feed threshold it will appear here with both legs, sizing and current blockers.</p><b>Scanner is still collecting observations.</b></div>`;
+
+    const matched =
+      counts.commonEvents ??
+      counts.matchedEvents ??
+      state.events?.commonEventCount;
+
+    const emptyTitle =
+      workspacePhase === 'live'
+        ? 'No live markets right now'
+        : workspacePhase === 'prematch'
+          ? 'No prematch markets right now'
+          : 'Scanning markets';
+
+    const emptyDescription =
+      workspacePhase === 'live'
+        ? `${prematchCount} prematch market${prematchCount === 1 ? '' : 's'} are currently being tracked.`
+        : workspacePhase === 'prematch'
+          ? `${liveCount} live market${liveCount === 1 ? '' : 's'} are currently being tracked.`
+          : 'Waiting for matched bookmaker and Polymarket markets.';
+
+    const emptySelectionTitle =
+      workspacePhase === 'live'
+        ? 'No live market selected'
+        : workspacePhase === 'prematch'
+          ? 'No prematch market selected'
+          : 'No market selected';
+
+    const emptySelectionText =
+      workspacePhase === 'live'
+        ? 'There are currently no matched LIVE markets. Switch to ALL or PREMATCH to view tracked markets.'
+        : workspacePhase === 'prematch'
+          ? 'There are currently no matched PREMATCH markets. Switch to ALL or LIVE to view tracked markets.'
+          : 'A matched market will appear here with bookmaker and Polymarket details.';
+
+    if (count) {
+      count.textContent = String(matchedRows.length);
+    }
+
+    feed.innerHTML = `
+      <div class="feed-empty">
+        <b>${emptyTitle}</b>
+        <span>${emptyDescription}</span>
+        <small>
+          Matched events ${Number.isFinite(Number(matched)) ? matched : '&mdash;'}
+          &middot;
+          API-Sport ${serviceConnected(apiSport, 'api-sport') ? 'ONLINE' : 'OFFLINE'}
+          &middot;
+          Polymarket ${polymarket.connected ? 'ONLINE' : 'OFFLINE'}
+        </small>
+      </div>
+    `;
+
+    detail.innerHTML = `
+      <div class="detail-empty">
+        <span class="eyebrow">MARKET WATCH</span>
+        <h2>${emptySelectionTitle}</h2>
+        <p>${emptySelectionText}</p>
+        <b>Scanner continues monitoring markets automatically.</b>
+      </div>
+    `;
+
+    state.selectedWorkspaceKey = null;
+
     populateWorkspaceControls();
     return;
   }
@@ -337,8 +1031,8 @@ function workspaceDetailTemplate(item) {
   if (!item) return '<div class="empty-inline">Select an opportunity to inspect its two-leg economics.</div>';
   const phase = normalizePhase(item.phase, item.startsAt);
   const currentState = workspaceState(item);
-  const raw = Number(item.rawArbRoiPct);
-  const preview = Number(item.previewRoiPct ?? item.executableGuaranteedRoiPct);
+  const raw = finiteWatchNumber(item.rawArbRoiPct);
+  const preview = finiteWatchNumber(item.previewRoiPct ?? item.executableGuaranteedRoiPct);
   const bestAsk = Number(item.polymarketPrice ?? item.bestAsk);
   const liquidity = Number(item.availableLiquidityUsdc);
   const pmCostUsd = Number(item.polymarketCostUsd ?? item.polymarketCostUsdc);
@@ -702,7 +1396,7 @@ function renderNotificationButton() {
   const button = $('#notification-button');
   const permission = 'Notification' in window ? Notification.permission : 'unsupported';
   button.classList.toggle('active', browserAlertsEnabled);
-  button.textContent = browserAlertsEnabled ? '●' : '◇';
+  button.textContent = browserAlertsEnabled ? '\uD83D\uDD14' : '\uD83D\uDD15';
   button.title = browserAlertsEnabled ? `Alerts enabled (${permission})` : 'Enable opportunity alerts';
 }
 
@@ -886,8 +1580,17 @@ function scheduleFunnelRefresh() {
 }
 
 function renderRealtimeClock() {
-  $('#clock-at').textContent = new Date().toLocaleTimeString('ru-RU'); $('#updated-at').textContent = state.lastDataAt ? formatClock(state.lastDataAt) : '—';
-  const stale = !state.lastDataAt || Date.now() - state.lastDataAt > (state.settings?.maxQuoteAgeMs ?? 15000); $('#updated-at').style.color = stale ? '#e7ad55' : ''; $('#updated-at').title = stale ? 'No fresh scanner snapshot.' : 'Last scanner snapshot';
+  const clock = $('#clock-at');
+  if (clock) {
+    clock.textContent = new Date().toLocaleTimeString('ru-RU');
+  }
+
+  const updated = $('#updated-at');
+  if (updated) {
+    updated.textContent = state.lastDataAt
+      ? formatClock(state.lastDataAt)
+      : '—';
+  }
 }
 
 function renderRoute() {
@@ -926,11 +1629,11 @@ function guaranteedProfit(item) { const direct = Number(item.executableGuarantee
 function liquidityLabel(item) { const value = Number(item.availableLiquidityUsdc); return Number.isFinite(value) ? `${decimal.format(value)} USDC` : 'unknown'; }
 function serviceConnected(service, sourcePattern) { return (service.sources ?? [service]).some((source) => source.connected && String(source.source ?? '').includes(sourcePattern)); }
 function funnelLabel(key) { return ({ bookmakerEventsFetched: 'Bookmaker events fetched', bookmakerQuotesFetched: 'Bookmaker quotes fetched', bookmakerQuoteCandidates: 'Quote candidates', bookmakerQuotesFresh: 'Fresh bookmaker quotes', bookmakerQuotesStale: 'Stale bookmaker quotes', polymarketBooksFresh: 'Fresh Polymarket books', polymarketBooksStale: 'Stale Polymarket books', matchedPairsFreshBookmaker: 'Matched pairs · fresh bookmaker leg', matchedPairsFreshPolymarket: 'Matched pairs · fresh Polymarket leg', matchedPairsFreshBoth: 'Matched pairs · BOTH legs fresh', polymarketEventsFetched: 'Polymarket events fetched', eventCandidatePairs: 'Comparison attempts', eventsMatched: 'Events matched', marketCandidates: 'Market candidates', marketsMatched: 'Markets matched', theoreticalOnlyOpportunities: 'Blocked / theoretical candidates', positiveOpportunities: 'Positive candidates', executableOpportunities: 'Verified opportunities', telegramEligible: 'Telegram eligible' })[key] ?? key.replace(/([A-Z])/g, ' $1').toLowerCase(); }
-function numberOrDash(value) { return Number.isFinite(Number(value)) ? decimal.format(Number(value)) : '—'; }
+function numberOrDash(value) { const number = finiteWatchNumber(value); return number === null ? '—' : decimal.format(number); }
 function moneyOrDash(value) { return Number.isFinite(value) ? rub.format(value) : '—'; }
 function signedRub(value) { return `${value >= 0 ? '+' : ''}${rub.format(value)}`; }
-function formatAge(value) { return Number.isFinite(Number(value)) ? Number(value) < 1000 ? `${Math.round(Number(value))} ms` : `${(Number(value) / 1000).toFixed(1)} s` : '—'; }
-function formatDuration(value) { if (!Number.isFinite(Number(value))) return '—'; const ms = Number(value); if (ms < 1000) return `${Math.round(ms)} ms`; if (ms < 60000) return `${(ms / 1000).toFixed(1)} s`; return `${Math.floor(ms / 60000)}m ${Math.floor((ms % 60000) / 1000)}s`; }
+function formatAge(value) { const number = finiteWatchNumber(value); return number === null ? '—' : number < 1000 ? `${Math.round(number)} ms` : `${(number / 1000).toFixed(1)} s`; }
+function formatDuration(value) { const ms = finiteWatchNumber(value); if (ms === null) return '—'; if (ms < 1000) return `${Math.round(ms)} ms`; if (ms < 60000) return `${(ms / 1000).toFixed(1)} s`; return `${Math.floor(ms / 60000)}m ${Math.floor((ms % 60000) / 1000)}s`; }
 function formatStart(value) { const date = new Date(value); return Number.isNaN(date.getTime()) ? 'time unknown' : date.toLocaleString('ru-RU', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }); }
 function formatClock(value) { const date = new Date(value); return Number.isNaN(date.getTime()) ? '—' : date.toLocaleTimeString('ru-RU'); }
 function formatDate(value) { const date = new Date(value); return Number.isNaN(date.getTime()) ? '—' : date.toLocaleDateString('ru-RU'); }
