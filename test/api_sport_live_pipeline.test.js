@@ -5,6 +5,7 @@ import { OpportunityDetector } from '../opportunities/detector.js';
 import { Repository } from '../storage/repositories.js';
 import { openDatabase } from '../storage/database.js';
 import { settings as defaults } from '../config/settings.js';
+import { MATCH_WINNER_MARKET_ID } from '../normalization/markets.js';
 
 const BOOKMAKERS = ['betboom', 'melbet', 'pari', 'marathon'];
 
@@ -113,6 +114,7 @@ for (const discipline of ['cs2', 'dota2']) {
       assert.equal(opportunity.bookmaker.orientationEvidence, 'PROVIDER_TEAM_ID');
       assert.equal(opportunity.bookmaker.independentQuoteVerified, false);
       assert.equal(opportunity.providerRawStatus, 'inprogress');
+      assert.equal(opportunity.bookmakerMarketId, MATCH_WINNER_MARKET_ID);
     });
   }
 }

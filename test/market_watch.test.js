@@ -56,6 +56,12 @@ test('similar teams cannot borrow economics from another event, bookmaker, or ma
   }
 });
 
+test('null and unknown bookmaker market identity remain fail-closed', () => {
+  assert.equal(preparationMatchesOpportunity({ ...preparation, marketId: null }, opportunity), false);
+  assert.equal(preparationMatchesOpportunity(preparation, { ...opportunity, bookmakerMarketId: null }), false);
+  assert.equal(preparationMatchesOpportunity(preparation, { ...opportunity, bookmakerMarketId: 'unknown-market' }), false);
+});
+
 test('stale and unverified opportunities remain blocked with no actionable preview', () => {
   const stale = buildMarketWatchPreview(preparation, [{ ...opportunity, status: 'STALE', quoteAgeMs: 15_001 }]);
   assert.equal(stale.state, 'BLOCKED');

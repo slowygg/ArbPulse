@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { ApiSportBookmakerConnector, OrientationEvidence, applyApiSportStreamMessage, mapApiSportEvent, mapApiSportWinnerQuotes } from '../connectors/bookmakers/api_sport.js';
+import { MATCH_WINNER_MARKET_ID } from '../normalization/markets.js';
 
 const match = {
   id: 17139693,
@@ -88,6 +89,14 @@ test('API-Sport keeps BetBoom and MelBet winner quotes separate', () => {
   assert.ok(quotes.every((quote) => quote.orientationVerified === false));
   assert.ok(quotes.every((quote) => quote.orientationEvidence === OrientationEvidence.NONE));
   assert.ok(quotes.every((quote) => quote.requiresIndependentOrientation === true));
+  assert.ok(quotes.every((quote) => quote.marketId === MATCH_WINNER_MARKET_ID));
+});
+
+test('API-Sport preserves an explicit provider market identity', () => {
+  const explicit = structuredClone(match);
+  explicit.oddsBk.melbet.markets[0].id = 'provider-result-2-way';
+  const quotes = mapApiSportWinnerQuotes(explicit, { bookmakers: ['melbet'] });
+  assert.ok(quotes.every((quote) => quote.marketId === 'provider-result-2-way'));
 });
 
 test('API-Sport verifies orientation from explicit provider participant IDs only when they match the event', () => {

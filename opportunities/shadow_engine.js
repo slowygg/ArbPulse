@@ -14,7 +14,7 @@ const clone = (value) => structuredClone(value);
 const n = (value) => value === null || value === undefined || value === '' ? null : Number.isFinite(Number(value)) ? Number(value) : null;
 const age = (stamp, now) => n(stamp) > 0 && stamp <= now ? now - stamp : null;
 const digest = (value) => createHash('sha256').update(value).digest('hex').slice(0, 20);
-const keyOf = (q) => JSON.stringify([q.sourceName ?? 'api-sport', q.bookmakerSlug, String(q.providerEventId), String(q.marketId ?? 'match-winner'), normalizeTeamName(q.homeTeam), normalizeTeamName(q.awayTeam), q.startsAt]);
+const keyOf = (q) => JSON.stringify([q.sourceName ?? 'api-sport', q.bookmakerSlug, String(q.providerEventId), String(q.marketId), normalizeTeamName(q.homeTeam), normalizeTeamName(q.awayTeam), q.startsAt]);
 const role = (q) => q.providerOutcomeKey ?? q.outcomeId;
 const marketOf = (b) => String(b.marketId ?? b.conditionId ?? b.id?.split(':')[0] ?? '');
 const evidenceOf = (q) => ({ sourceKey: role(q), team: q.orientationVerified === true ? q.outcome : null, verified: q.orientationVerified === true, evidence: q.orientationEvidence ?? 'NONE', observationId: q.orientationObservationId ?? null, verificationTimestamp: q.orientationVerifiedAt ?? null });
@@ -37,7 +37,7 @@ export class ShadowEngine {
     if (!this.safe()) return;
     const groups = new Map();
     for (const q of quotes) {
-      if (!q.providerEventId || !['w1', 'w2'].includes(role(q)) || normalizeMarketType(q.market) !== 'MATCH_WINNER') continue;
+      if (!q.providerEventId || !q.marketId || !['w1', 'w2'].includes(role(q)) || normalizeMarketType(q.market) !== 'MATCH_WINNER') continue;
       const key = keyOf(q); const pair = groups.get(key) ?? new Map();
       const prev = pair.get(role(q));
       if (!prev || Number(q.receivedTimestamp) >= Number(prev.receivedTimestamp)) pair.set(role(q), q);
@@ -62,7 +62,7 @@ export class ShadowEngine {
       const opposite = verified ? Object.fromEntries(orientations.map((o) => [o.sourceKey, normalizeTeamName(o.team) === normalizeTeamName(q.homeTeam) ? tokens.away : tokens.home])) : null;
       const identity = {
         preparationId: `PREP-${digest(key)}`, provider: q.sourceName ?? 'api-sport', bookmaker: q.bookmakerName, bookmakerSlug: q.bookmakerSlug,
-        providerEventId: String(q.providerEventId), marketId: q.marketId ?? 'match-winner', market: 'MATCH_WINNER', phase: String(q.phase).toUpperCase(), discipline: q.discipline,
+        providerEventId: String(q.providerEventId), marketId: q.marketId, market: 'MATCH_WINNER', phase: String(q.phase).toUpperCase(), discipline: q.discipline,
         homeTeam: q.homeTeam, awayTeam: q.awayTeam, normalizedTeams: { home: normalizeTeamName(q.homeTeam), away: normalizeTeamName(q.awayTeam) }, startsAt: q.startsAt,
         polymarketEventId: home[0].eventId, polymarketMarketId: marketOf(home[0]), outcomes: [{ team: q.homeTeam, tokenId: tokens.home }, { team: q.awayTeam, tokenId: tokens.away }],
         orientationVerified: verified, orientations, oppositeTokens: opposite,

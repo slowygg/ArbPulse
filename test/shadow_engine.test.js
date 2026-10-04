@@ -11,19 +11,21 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { LiveEvidenceJournal } from '../evidence/live_journal.js';
 import { readJournal } from '../evidence/reader.js';
+import { MATCH_WINNER_MARKET_ID } from '../normalization/markets.js';
+import { preparationMatchesOpportunity } from '../web/market_watch.js';
 
 function fixture({ verified = true, reverse = false } = {}) {
   let now = 1_000_000;
   const s = { ...defaults, paperMode: true, liveTradingEnabled: false, autoExecution: false, usdcRubRate: 80, minPotentialProfitRub: 50, minOpportunityEdge: 0.03 };
   const base = { sport: 'esports', discipline: 'cs2', league: 'CS2', phase: 'LIVE', startsAt: '2030-01-01T12:00:00Z', homeTeam: 'Alpha', awayTeam: 'Beta', market: 'match winner', sourceTimestamp: now, receivedTimestamp: now };
-  let quotes = ['w1', 'w2'].map((k, i) => ({ ...base, id: `api:EVT:match-winner:melbet:${k}`, providerEventId: 'EVT', bookmakerSlug: 'melbet', bookmakerName: 'MelBet', marketId: 'WIN', sourceName: 'API-Sport', providerOutcomeKey: k, outcomeId: k, outcome: ['Alpha', 'Beta'][reverse ? 1 - i : i], orientationVerified: verified, orientationEvidence: verified ? 'MANUAL_EVENT_VERIFICATION' : 'NONE', orientationObservationId: verified ? 'OBS1' : null, requiresIndependentOrientation: !verified, odds: i === 0 ? 2.1 : 1.8, maxStakeRub: 10000, stakeStepRub: 10, quoteEventId: `Q${i}` }));
+  let quotes = ['w1', 'w2'].map((k, i) => ({ ...base, id: `api:EVT:match-winner:melbet:${k}`, providerEventId: 'EVT', bookmakerSlug: 'melbet', bookmakerName: 'MelBet', marketId: MATCH_WINNER_MARKET_ID, sourceName: 'API-Sport', providerOutcomeKey: k, outcomeId: k, outcome: ['Alpha', 'Beta'][reverse ? 1 - i : i], orientationVerified: verified, orientationEvidence: verified ? 'MANUAL_EVENT_VERIFICATION' : 'NONE', orientationObservationId: verified ? 'OBS1' : null, requiresIndependentOrientation: !verified, odds: i === 0 ? 2.1 : 1.8, maxStakeRub: 10000, stakeStepRub: 10, quoteEventId: `Q${i}` }));
   const markets = ['Alpha', 'Beta'].map((outcome, i) => ({ ...base, id: `PM:${i}`, eventId: 'PM-EVT', marketId: 'PM-WIN', tokenId: `T${i}`, conditionId: 'COND1', outcome, asks: [{ price: 0.45, shares: 10000 }] }));
   const books = new Map(markets.map((b, i) => [b.tokenId, { ...b, bookEventId: `B${i}` }]));
   const events = [];
   const detector = new OpportunityDetector({ getSettings: () => s, bookmakerConnector: {}, polymarketConnector: {}, repository: null });
   const engine = new ShadowEngine({ getSettings: () => s, getQuotes: () => quotes, getMarkets: () => markets, getBook: (t) => books.get(t), calculateDrafts: (...args) => detector.buildDrafts(...args), linkSnapshot: snapshot => ({ bookmakerQuoteEventId: quotes.find(q => q.providerOutcomeKey === snapshot.bookmakerOutcomeKey)?.quoteEventId, polymarketBookEventId: books.get(snapshot.polymarket.tokenId)?.bookEventId, bookmakerQuoteLinkage: 'EXACT', polymarketBookLinkage: 'EXACT' }), now: () => now, emit: (type, payload) => { events.push({ type, payload }); return null; } });
   engine.prepare();
-  return { engine, s, quotes, books, markets, events, advance: (ms) => { now += ms; }, now: () => now, setQuotes: (q) => { quotes = q; } };
+  return { engine, detector, s, quotes, books, markets, events, advance: (ms) => { now += ms; }, now: () => now, setQuotes: (q) => { quotes = q; } };
 }
 
 test('PREPARED exists before arbitrage, scoped to bookmaker/event/market/team identity', () => {
@@ -40,6 +42,22 @@ test('PREPARED exists before arbitrage, scoped to bookmaker/event/market/team id
   const other = f.quotes.map((q) => ({ ...q, providerEventId: 'EVT2', bookmakerSlug: 'pari', orientationVerified: false, orientationEvidence: 'NONE', requiresIndependentOrientation: true }));
   f.setQuotes([...f.quotes, ...other]); f.engine.prepare();
   assert.equal(f.engine.report().events.find((e) => e.bookmakerSlug === 'pari').state, 'MATCHED_UNPREPARED');
+});
+
+test('preparation and detector opportunity share canonical Match Winner identity', () => {
+  const f = fixture();
+  const preparation = f.engine.report().events[0];
+  const opportunity = f.detector.buildDrafts(f.quotes, [...f.books.values()], f.now())[0];
+  assert.equal(preparation.marketId, MATCH_WINNER_MARKET_ID);
+  assert.equal(opportunity.bookmakerMarketId, MATCH_WINNER_MARKET_ID);
+  assert.equal(preparationMatchesOpportunity(preparation, opportunity), true);
+});
+
+test('preparation fails closed when bookmaker market identity is missing', () => {
+  const f = fixture();
+  f.setQuotes(f.quotes.map(({ marketId: _marketId, ...quote }) => quote));
+  f.engine.prepare();
+  assert.equal(f.engine.report().events.length, 0);
 });
 
 test('reverse event-specific orientation chooses opposite PM token without transferring mapping', () => {

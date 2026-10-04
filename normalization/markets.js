@@ -8,6 +8,16 @@ const MARKET_TYPES = new Map([
   ['handicap', 'HANDICAP']
 ]);
 
+// Canonical identity for the one supported whole-match winner market.
+// Provider-specific labels and missing provider IDs must converge here only
+// after the source adapter has positively identified the market type.
+export const MATCH_WINNER_MARKET_ID = 'match-winner';
+
+export function canonicalMatchWinnerMarketId(value) {
+  const providerMarketId = String(value ?? '').trim();
+  return providerMarketId || MATCH_WINNER_MARKET_ID;
+}
+
 export function normalizeMarketType(value) {
   const name = String(value ?? '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
   return MARKET_TYPES.get(name) ?? 'UNKNOWN';

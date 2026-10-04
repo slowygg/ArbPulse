@@ -1,6 +1,7 @@
 import { BookmakerConnector } from './base.js';
 import { matchEvents } from '../../matching/event_matcher.js';
 import { normalizeTeamName } from '../../normalization/teams.js';
+import { canonicalMatchWinnerMarketId } from '../../normalization/markets.js';
 import { RequestGate, retryAfterMs } from '../request_gate.js';
 
 const API_BASE = 'https://api.api-sport.ru/v2';
@@ -392,7 +393,7 @@ export function mapApiSportWinnerQuotes(match, {
           providerEventId: event.providerEventId,
           homeTeam: event.homeTeam,
           awayTeam: event.awayTeam,
-          marketId: market.id ?? market.marketId ?? market.key ?? 'match-winner',
+          marketId: canonicalMatchWinnerMarketId(market.id ?? market.marketId ?? market.key),
           providerOutcomeKey: outcomeKey
         })
         : null;
@@ -421,7 +422,7 @@ export function mapApiSportWinnerQuotes(match, {
         ...event,
         id: `${event.id}:match-winner:${bookmakerSlug}:${outcomeKey}`,
         market: 'match winner',
-        marketId: market.id ?? market.marketId ?? market.key ?? null,
+        marketId: canonicalMatchWinnerMarketId(market.id ?? market.marketId ?? market.key),
         oddsStage: market.oddsStage ?? market.stage ?? market.period ?? null,
         outcome,
         outcomeId: outcomeKey,
