@@ -102,10 +102,44 @@ test('Market Watch labels, placeholders, and source contain no corrupted UI lite
   assert.doesNotMatch(app, />\s*pp\s*</i);
   assert.match(app, /WORKING CAPITAL[\s\S]*'—'/);
   for (const label of ['VERIFY OUTCOME MAPPING', 'CONFIRM EVENT MAPPING', 'ORIENTATION VERIFIED', 'EVENT-SPECIFIC']) assert.match(app, new RegExp(label));
+  const orientationTemplate = app.slice(app.indexOf('function marathonOrientationTemplate'), app.indexOf('function workspaceSizingTemplate'));
+  assert.doesNotMatch(orientationTemplate, /'&mdash;'/, 'escaped placeholders must render as an em dash, not literal HTML');
   const selectionStage = app.slice(app.indexOf('async function stageMarketWatchOrientation'), app.indexOf('async function confirmMarketWatchOrientation'));
   assert.doesNotMatch(selectionStage, /\/api\/preparation\/orientation/, 'choosing W1 must not persist evidence before confirmation');
   const confirmationStage = app.slice(app.indexOf('async function confirmMarketWatchOrientation'), app.indexOf('async function verifyMarathonOrientation'));
   assert.match(confirmationStage, /\/api\/preparation\/orientation/);
+});
+
+test('Market Watch exposes preparation-first orientation without requiring an opportunity', async () => {
+  const app = await readFile(new URL('web/app.js', new URL('../', import.meta.url)), 'utf8');
+  assert.match(app, /marathonOrientationTemplate\(null, selectedMarket\)/);
+  const template = app.slice(app.indexOf('function marathonOrientationTemplate'), app.indexOf('function workspaceSizingTemplate'));
+  assert.match(template, /if \(!preparation\) return ''/);
+  assert.doesNotMatch(template, /if \(!row \|\| !preparation\)/);
+  assert.match(template, /data-preparation="\$\{escapeHtml\(preparation\.preparationId\)\}"/);
+});
+
+test('orientation selection stages by preparationId and confirmation rechecks exact identity', async () => {
+  const app = await readFile(new URL('web/app.js', new URL('../', import.meta.url)), 'utf8');
+  const selection = app.slice(app.indexOf('async function stageMarketWatchOrientation'), app.indexOf('async function confirmMarketWatchOrientation'));
+  assert.match(selection, /String\(candidate\.preparationId\) === String\(preparationId\)/);
+  assert.match(selection, /expectedIdentity: eventOrientationIdentity\(preparation\)/);
+  assert.match(selection, /preparationMatchesOpportunity\(candidate, item\)/, 'existing opportunity flow remains available as a fallback');
+
+  const confirmation = app.slice(app.indexOf('async function confirmMarketWatchOrientation'), app.indexOf('async function verifyMarathonOrientation'));
+  assert.match(confirmation, /String\(pending\.preparationId\)/);
+  assert.match(confirmation, /eventOrientationIdentity\(preparation\)/);
+  assert.match(confirmation, /identityChanged/);
+  assert.match(confirmation, /expectedIdentity: pending\.expectedIdentity/);
+});
+
+test('Market Watch never labels opaque W1 and W2 as home and away before verification', async () => {
+  const app = await readFile(new URL('web/app.js', new URL('../', import.meta.url)), 'utf8');
+  assert.match(app, /selectedMarket\.orientationVerified === true[\s\S]*selectedMarket\.orientations/);
+  assert.match(app, /selectedW1Team \?\? 'PROVIDER OUTCOME'/);
+  assert.match(app, /selectedW2Team \?\? 'PROVIDER OUTCOME'/);
+  assert.doesNotMatch(app, /W1 · \$\{escapeHtml\(selectedMarket\.homeTeam/);
+  assert.doesNotMatch(app, /W2 · \$\{escapeHtml\(selectedMarket\.awayTeam/);
 });
 
 test('event orientation endpoint remains PAPER-only and cannot prepare the bookmaker window', async () => {

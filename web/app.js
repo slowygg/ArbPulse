@@ -601,6 +601,14 @@ function renderWorkspace(rows) {
       const selectedW2 = (selectedMarket.providerOutcomes ?? [])
         .find((row) => row.sourceKey === 'w2');
 
+      const selectedW1Team = selectedMarket.orientationVerified === true
+        ? (selectedMarket.orientations ?? []).find((row) => row.sourceKey === 'w1')?.team
+        : null;
+
+      const selectedW2Team = selectedMarket.orientationVerified === true
+        ? (selectedMarket.orientations ?? []).find((row) => row.sourceKey === 'w2')?.team
+        : null;
+
       const selectedPhase = normalizePhase(
         selectedMarket.phase,
         selectedMarket.startsAt
@@ -792,6 +800,8 @@ function renderWorkspace(rows) {
           </div>
         </section>
 
+        ${marathonOrientationTemplate(null, selectedMarket)}
+
         <section class="workspace-card watch-execution-preview">
           <div class="section-head">
             <h3>EXECUTION PREVIEW</h3>
@@ -885,12 +895,12 @@ function renderWorkspace(rows) {
 
             <div class="workspace-kv">
               <span>
-                W1 · ${escapeHtml(selectedMarket.homeTeam ?? 'HOME')}
+                W1 · ${escapeHtml(selectedW1Team ?? 'PROVIDER OUTCOME')}
                 <b>${watchOdds(selectedW1?.odds)}</b>
               </span>
 
               <span>
-                W2 · ${escapeHtml(selectedMarket.awayTeam ?? 'AWAY')}
+                W2 · ${escapeHtml(selectedW2Team ?? 'PROVIDER OUTCOME')}
                 <b>${watchOdds(selectedW2?.odds)}</b>
               </span>
 
@@ -944,6 +954,7 @@ function renderWorkspace(rows) {
         });
       });
 
+      bindWorkspaceDetailActions();
       populateWorkspaceControls();
       return;
     }
@@ -1061,26 +1072,195 @@ function workspaceTechnicalTemplate(item) {
   return `<dl>${fields.map(([label, value]) => `<div><dt>${escapeHtml(label)}</dt><dd>${escapeHtml(String(value))}</dd></div>`).join('') || '<p>Technical identifiers are not present in this snapshot.</p>'}</dl>`;
 }
 
-function marathonOrientationTemplate(item) {
-  const bookmakerSlug = String(item.bookmaker?.slug ?? item.bookmaker?.name ?? '').toLowerCase();
+function marathonOrientationTemplate(item, preparationOverride = null) {
+  // ARBPULSE_WATCH_ORIENTATION_DIRECT_V12
+  const preparation = preparationOverride ??
+    (item
+      ? state.preparationEvents.find((candidate) =>
+          preparationMatchesOpportunity(candidate, item))
+      : null);
+
+  if (!preparation) return '';
+
+  const bookmakerSlug = String(
+    preparation.bookmakerSlug ??
+    preparation.bookmaker ??
+    item?.bookmaker?.slug ??
+    item?.bookmaker?.name ??
+    ''
+  ).toLowerCase();
+
   if (!['marathon', 'melbet', 'pari'].includes(bookmakerSlug)) return '';
-  const preparation = state.preparationEvents.find((candidate) => preparationMatchesOpportunity(candidate, item));
+
   const row = state.marathonOrientation.find((candidate) => {
-    const sameBookmaker = String(candidate.bookmakerSlug ?? candidate.bookmaker ?? '').toLowerCase() === bookmakerSlug;
-    return sameBookmaker && (candidate.candidates?.includes(item.id) || candidate.candidateId === item.id || String(candidate.providerEventId ?? '') === String(item.providerEventId ?? ''));
+    const candidateBookmaker = String(
+      candidate.bookmakerSlug ?? candidate.bookmaker ?? ''
+    ).toLowerCase();
+
+    const sameBookmaker = candidateBookmaker === bookmakerSlug;
+    const sameEvent =
+      String(candidate.providerEventId ?? '') ===
+      String(preparation.providerEventId ?? '');
+
+    const candidateMarket = String(
+      candidate.marketId ?? candidate.bookmakerMarketId ?? ''
+    );
+
+    const preparationMarket = String(
+      preparation.marketId ?? preparation.bookmakerMarketId ?? ''
+    );
+
+    const sameMarket =
+      candidateMarket !== '' &&
+      preparationMarket !== '' &&
+      candidateMarket === preparationMarket;
+
+    return sameBookmaker && sameEvent && sameMarket;
   });
-  const verified = item.bookmaker?.orientationVerified === true;
+
+  const verified =
+    preparation.orientationVerified === true ||
+    item?.bookmaker?.orientationVerified === true;
+
+  const orientations = preparation.orientations ?? [];
+
   if (verified) {
-    const orientations = preparation?.orientations ?? [];
-    const w1Team = row?.w1Team ?? orientations.find((entry) => entry.sourceKey === 'w1')?.team ?? '—';
-    const w2Team = row?.w2Team ?? orientations.find((entry) => entry.sourceKey === 'w2')?.team ?? '—';
-    return `<section class="workspace-card marathon-orientation-card"><div class="section-head"><h3>ORIENTATION VERIFIED</h3><span>EVENT-SPECIFIC</span></div><p class="workspace-note">${escapeHtml(item.bookmaker?.name ?? bookmakerSlug)} · event ${escapeHtml(item.providerEventId ?? '—')} · ${escapeHtml(item.bookmakerMarketId ?? item.marketType ?? 'MATCH_WINNER')}</p><div class="workspace-kv"><span>W1 <b>${escapeHtml(w1Team)}</b></span><span>W2 <b>${escapeHtml(w2Team)}</b></span><span>Evidence <b>${escapeHtml(item.bookmaker?.orientationObservationId ?? item.bookmaker?.orientationEvidence ?? '—')}</b></span></div><p class="workspace-note">Valid only for this exact bookmaker, provider event, market, and participant pair. Bookmaker-window preparation remains a separate gate.</p></section>`;
+    const w1Team =
+      row?.w1Team ??
+      orientations.find((entry) => entry.sourceKey === 'w1')?.team ??
+      '—';
+
+    const w2Team =
+      row?.w2Team ??
+      orientations.find((entry) => entry.sourceKey === 'w2')?.team ??
+      '—';
+
+    const evidence =
+      item?.bookmaker?.orientationObservationId ??
+      item?.bookmaker?.orientationEvidence ??
+      preparation.orientationObservationId ??
+      preparation.orientationEvidence ??
+      '—';
+
+    return `<section class="workspace-card marathon-orientation-card">
+      <div class="section-head">
+        <h3>ORIENTATION VERIFIED</h3>
+        <span>EVENT-SPECIFIC</span>
+      </div>
+
+      <p class="workspace-note">
+        ${escapeHtml(preparation.bookmaker ?? item?.bookmaker?.name ?? bookmakerSlug)}
+        &middot; event ${escapeHtml(preparation.providerEventId ?? '—')}
+        &middot; ${escapeHtml(preparation.marketId ?? item?.bookmakerMarketId ?? 'MATCH_WINNER')}
+      </p>
+
+      <div class="workspace-kv">
+        <span>W1 <b>${escapeHtml(w1Team)}</b></span>
+        <span>W2 <b>${escapeHtml(w2Team)}</b></span>
+        <span>Evidence <b>${escapeHtml(evidence)}</b></span>
+      </div>
+
+      <p class="workspace-note">
+        Valid only for this exact bookmaker, provider event, market,
+        and participant pair. Bookmaker-window preparation remains
+        a separate gate.
+      </p>
+    </section>`;
   }
-  if (!row || !preparation) return '';
-  const name = String(row.bookmaker ?? item.bookmaker?.name ?? bookmakerSlug).toUpperCase();
+
+  const w1 = (preparation.providerOutcomes ?? [])
+    .find((entry) => entry.sourceKey === 'w1');
+
+  const w2 = (preparation.providerOutcomes ?? [])
+    .find((entry) => entry.sourceKey === 'w2');
+
+  const w1Odds = row?.w1Odds ?? w1?.odds;
+  const w2Odds = row?.w2Odds ?? w2?.odds;
+
   const pending = state.pendingOrientationConfirmation;
-  const confirming = pending?.candidateId === row.candidateId && pending?.preparationId === preparation.preparationId;
-  return `<section class="workspace-card marathon-orientation-card"><div class="section-head"><h3>VERIFY OUTCOME MAPPING</h3><span>ORIENTATION REQUIRED</span></div><p class="workspace-note">Check the exact ${escapeHtml(name)} event page. Odds are displayed as context only and never infer identity.</p><div class="workspace-kv"><span>W1 <b>@ ${numberOrDash(row.w1Odds)}</b></span><span>W2 <b>@ ${numberOrDash(row.w2Odds)}</b></span><span>Quote age <b>${formatAge(row.quoteAgeMs)}</b></span></div><div class="orientation-actions"><button class="primary-button" data-orientation-select data-choice="home" data-id="${escapeHtml(row.candidateId)}" data-opportunity="${escapeHtml(item.id)}">W1 = ${escapeHtml(row.homeTeam ?? 'HOME')}</button><button class="action-button" data-orientation-select data-choice="away" data-id="${escapeHtml(row.candidateId)}" data-opportunity="${escapeHtml(item.id)}">W1 = ${escapeHtml(row.awayTeam ?? 'AWAY')}</button><button class="action-button" data-orientation-select data-choice="inconclusive" data-id="${escapeHtml(row.candidateId)}" data-opportunity="${escapeHtml(item.id)}">INCONCLUSIVE</button></div>${confirming ? `<div class="workspace-reason"><b>CONFIRM EVENT-SPECIFIC MAPPING</b><p>${escapeHtml(name)} · event ${escapeHtml(pending.providerEventId)} · ${escapeHtml(pending.marketId)}</p><p>W1 = <b>${escapeHtml(pending.w1Team)}</b><br>W2 = <b>${escapeHtml(pending.w2Team)}</b></p><div class="orientation-actions"><button class="primary-button" data-orientation-confirm>CONFIRM EVENT MAPPING</button><button class="action-button" data-orientation-cancel>CANCEL</button></div></div>` : ''}</section>`;
+  const confirming =
+    pending?.preparationId === preparation.preparationId;
+
+  const name = String(
+    preparation.bookmaker ??
+    row?.bookmaker ??
+    item?.bookmaker?.name ??
+    bookmakerSlug
+  ).toUpperCase();
+
+  const candidateId = row?.candidateId ?? '';
+
+  return `<section class="workspace-card marathon-orientation-card">
+    <div class="section-head">
+      <h3>VERIFY OUTCOME MAPPING</h3>
+      <span>ORIENTATION REQUIRED</span>
+    </div>
+
+    <p class="workspace-note">
+      Check the exact ${escapeHtml(name)} event page.
+      Odds are displayed as context only and never infer identity.
+    </p>
+
+    <div class="workspace-kv">
+      <span>W1 <b>@ ${numberOrDash(w1Odds)}</b></span>
+      <span>W2 <b>@ ${numberOrDash(w2Odds)}</b></span>
+      <span>Event <b>${escapeHtml(preparation.providerEventId ?? '—')}</b></span>
+    </div>
+
+    <div class="orientation-actions">
+      <button
+        class="primary-button"
+        data-orientation-select
+        data-choice="home"
+        data-id="${escapeHtml(candidateId)}"
+        data-opportunity="${escapeHtml(item?.id ?? '')}"
+        data-preparation="${escapeHtml(preparation.preparationId)}"
+      >W1 = ${escapeHtml(preparation.homeTeam ?? 'HOME')}</button>
+
+      <button
+        class="action-button"
+        data-orientation-select
+        data-choice="away"
+        data-id="${escapeHtml(candidateId)}"
+        data-opportunity="${escapeHtml(item?.id ?? '')}"
+        data-preparation="${escapeHtml(preparation.preparationId)}"
+      >W1 = ${escapeHtml(preparation.awayTeam ?? 'AWAY')}</button>
+
+      <button
+        class="action-button"
+        data-orientation-select
+        data-choice="inconclusive"
+        data-id="${escapeHtml(candidateId)}"
+        data-opportunity="${escapeHtml(item?.id ?? '')}"
+        data-preparation="${escapeHtml(preparation.preparationId)}"
+      >INCONCLUSIVE</button>
+    </div>
+
+    ${confirming ? `<div class="workspace-reason">
+      <b>CONFIRM EVENT-SPECIFIC MAPPING</b>
+
+      <p>
+        ${escapeHtml(name)}
+        &middot; event ${escapeHtml(pending.providerEventId)}
+        &middot; ${escapeHtml(pending.marketId)}
+      </p>
+
+      <p>
+        W1 = <b>${escapeHtml(pending.w1Team)}</b><br>
+        W2 = <b>${escapeHtml(pending.w2Team)}</b>
+      </p>
+
+      <div class="orientation-actions">
+        <button class="primary-button" data-orientation-confirm>
+          CONFIRM EVENT MAPPING
+        </button>
+
+        <button class="action-button" data-orientation-cancel>
+          CANCEL
+        </button>
+      </div>
+    </div>` : ''}
+  </section>`;
 }
 
 function workspaceSizingTemplate(item) {
@@ -1096,7 +1276,7 @@ function bindWorkspaceDetailActions() {
   document.querySelectorAll('[data-workspace-action="prepare"]').forEach((button) => button.addEventListener('click', () => prepare(button.dataset.id)));
   document.querySelectorAll('[data-workspace-action="bet-details"]').forEach((button) => button.addEventListener('click', () => copyBetDetails(button.dataset.id)));
   document.querySelectorAll('[data-marathon-verify]').forEach((button) => button.addEventListener('click', () => verifyMarathonOrientation(button.dataset.id, button.dataset.choice)));
-  document.querySelectorAll('[data-orientation-select]').forEach((button) => button.addEventListener('click', () => stageMarketWatchOrientation(button.dataset.id, button.dataset.choice, button.dataset.opportunity)));
+  document.querySelectorAll('[data-orientation-select]').forEach((button) => button.addEventListener('click', () => stageMarketWatchOrientation(button.dataset.id, button.dataset.choice, button.dataset.opportunity, button.dataset.preparation)));
   document.querySelectorAll('[data-orientation-confirm]').forEach((button) => button.addEventListener('click', confirmMarketWatchOrientation));
   document.querySelectorAll('[data-orientation-cancel]').forEach((button) => button.addEventListener('click', () => { state.pendingOrientationConfirmation = null; renderWorkspace(filteredOpportunities()); }));
 }
@@ -1113,42 +1293,157 @@ function eventOrientationIdentity(event) {
   };
 }
 
-async function stageMarketWatchOrientation(candidateId, choice, opportunityId) {
-  const row = state.marathonOrientation.find((candidate) => candidate.candidateId === candidateId);
-  const item = state.opportunities.find((candidate) => candidate.id === opportunityId);
-  const preparation = item && state.preparationEvents.find((candidate) => preparationMatchesOpportunity(candidate, item));
-  if (!row || !item || !preparation) return showToast('Exact event/market preparation is no longer available.', true);
-  if (choice === 'inconclusive') return verifyMarathonOrientation(candidateId, choice);
-  const w1Team = choice === 'home' ? row.homeTeam : choice === 'away' ? row.awayTeam : null;
-  const w2Team = choice === 'home' ? row.awayTeam : choice === 'away' ? row.homeTeam : null;
-  if (!w1Team || !w2Team || w1Team === w2Team) return showToast('Exact two-team mapping is unavailable.', true);
+async function stageMarketWatchOrientation(
+  candidateId,
+  choice,
+  opportunityId,
+  preparationId
+) {
+  const row = candidateId
+    ? state.marathonOrientation.find(
+        (candidate) => candidate.candidateId === candidateId
+      )
+    : null;
+
+  const item = opportunityId
+    ? state.opportunities.find(
+        (candidate) => candidate.id === opportunityId
+      )
+    : null;
+
+  const preparation = preparationId
+    ? state.preparationEvents.find(
+        (candidate) =>
+          String(candidate.preparationId) === String(preparationId)
+      )
+    : item
+      ? state.preparationEvents.find(
+          (candidate) => preparationMatchesOpportunity(candidate, item)
+        )
+      : null;
+
+  if (!preparation) {
+    return showToast(
+      'Exact event/market preparation is no longer available.',
+      true
+    );
+  }
+
+  if (choice === 'inconclusive') {
+    state.pendingOrientationConfirmation = null;
+
+    if (row?.candidateId) {
+      return verifyMarathonOrientation(row.candidateId, choice);
+    }
+
+    renderWorkspace(filteredOpportunities());
+    return showToast(
+      'Mapping left unverified. No orientation evidence was saved.'
+    );
+  }
+
+  const w1Team =
+    choice === 'home'
+      ? preparation.homeTeam
+      : choice === 'away'
+        ? preparation.awayTeam
+        : null;
+
+  const w2Team =
+    choice === 'home'
+      ? preparation.awayTeam
+      : choice === 'away'
+        ? preparation.homeTeam
+        : null;
+
+  if (!w1Team || !w2Team || w1Team === w2Team) {
+    return showToast(
+      'Exact two-team mapping is unavailable.',
+      true
+    );
+  }
+
   state.pendingOrientationConfirmation = {
-    candidateId, opportunityId, preparationId: preparation.preparationId,
-    providerEventId: String(preparation.providerEventId), marketId: String(preparation.marketId),
-    w1Team, w2Team, expectedIdentity: eventOrientationIdentity(preparation)
+    candidateId: row?.candidateId ?? candidateId ?? null,
+    opportunityId: item?.id ?? null,
+    preparationId: preparation.preparationId,
+    providerEventId: String(preparation.providerEventId),
+    marketId: String(preparation.marketId),
+    w1Team,
+    w2Team,
+    expectedIdentity: eventOrientationIdentity(preparation)
   };
+
   renderWorkspace(filteredOpportunities());
 }
 
 async function confirmMarketWatchOrientation() {
   const pending = state.pendingOrientationConfirmation;
-  const item = pending && state.opportunities.find((candidate) => candidate.id === pending.opportunityId);
-  const preparation = item && state.preparationEvents.find((candidate) => preparationMatchesOpportunity(candidate, item));
-  if (!pending || !preparation || preparation.preparationId !== pending.preparationId) {
+
+  const preparation = pending
+    ? state.preparationEvents.find(
+        (candidate) =>
+          String(candidate.preparationId) ===
+          String(pending.preparationId)
+      )
+    : null;
+
+  if (
+    !pending ||
+    !preparation ||
+    preparation.preparationId !== pending.preparationId
+  ) {
     state.pendingOrientationConfirmation = null;
     renderWorkspace(filteredOpportunities());
-    return showToast('Event identity changed. Mapping was not saved.', true);
+
+    return showToast(
+      'Event identity changed. Mapping was not saved.',
+      true
+    );
   }
-  try {
-    await api('/api/preparation/orientation', { method: 'POST', body: JSON.stringify({
-      preparationId: pending.preparationId, w1Team: pending.w1Team, w2Team: pending.w2Team,
-      operatorConfirmed: true, expectedIdentity: pending.expectedIdentity
-    }) });
+
+  const currentIdentity = eventOrientationIdentity(preparation);
+  const expectedIdentity = pending.expectedIdentity ?? {};
+
+  const identityChanged = Object.keys(expectedIdentity).some(
+    (key) =>
+      String(currentIdentity[key] ?? '') !==
+      String(expectedIdentity[key] ?? '')
+  );
+
+  if (identityChanged) {
     state.pendingOrientationConfirmation = null;
+    renderWorkspace(filteredOpportunities());
+
+    return showToast(
+      'Event identity changed. Mapping was not saved.',
+      true
+    );
+  }
+
+  try {
+    await api('/api/preparation/orientation', {
+      method: 'POST',
+      body: JSON.stringify({
+        preparationId: pending.preparationId,
+        w1Team: pending.w1Team,
+        w2Team: pending.w2Team,
+        operatorConfirmed: true,
+        expectedIdentity: pending.expectedIdentity
+      })
+    });
+
+    state.pendingOrientationConfirmation = null;
+
     await load();
     await refreshPreparation();
-    showToast('Event-specific orientation evidence saved. Other safety gates remain active.');
-  } catch (error) { showToast(error.message, true); }
+
+    showToast(
+      'Event-specific orientation evidence saved. Other safety gates remain active.'
+    );
+  } catch (error) {
+    showToast(error.message, true);
+  }
 }
 
 async function verifyMarathonOrientation(candidateId, choice = null) {
