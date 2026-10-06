@@ -58,6 +58,9 @@ export const settings = {
   // never arm it; the first implementation remains PAPER simulation only.
   assistedCanaryEnabled: booleanSetting('ARBPULSE_ASSISTED_CANARY_ENABLED', false),
   assistedCanaryRehearsal: booleanSetting('ASSISTED_CANARY_REHEARSAL', booleanSetting('ARBPULSE_ASSISTED_CANARY_REHEARSAL', false)),
+  // Independent fourth gate for the real PM leg. PAPER/live/assisted flags
+  // alone must never make an external order eligible.
+  realPolymarketCanaryEnabled: booleanSetting('ARBPULSE_REAL_PM_CANARY_ENABLED', false),
   polymarketMode: choiceSetting('ARBPULSE_POLYMARKET_MODE', ['live', 'mock'], 'live'),
   polymarketMarketLimit: numberSetting('ARBPULSE_POLYMARKET_MARKET_LIMIT', 100),
   apiSportApiKey: process.env.API_SPORT_API_KEY ?? '',
@@ -112,6 +115,7 @@ export const publicSettings = (current, runtime = {}) => ({
   assistedCanary: {
     enabled: current.assistedCanaryEnabled === true,
     rehearsal: current.assistedCanaryRehearsal === true,
+    realPolymarketGateEnabled: current.realPolymarketCanaryEnabled === true,
     realSubmissionSupported: false,
     maxTotalRub: 100,
     maxLegRub: 70,

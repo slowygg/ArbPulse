@@ -208,7 +208,7 @@ test('prepared window removes only its own blocker and leaves all other gates ac
   assert.match(actionability, /bookmakerWindowPrepared === true/);
 });
 
-test('assisted canary requires explicit accepted bookmaker terms and exposes only PAPER PM simulation', async () => {
+test('assisted canary keeps PAPER simulation and separately confirms an exact real PM ticket behind server readiness', async () => {
   const app = await readFile(new URL('web/app.js', new URL('../', import.meta.url)), 'utf8');
   const markup = app.slice(app.indexOf('function assistedCanaryMarkup'), app.indexOf('function bindAssistedCanaryActions'));
   assert.match(markup, /Stake accepted, RUB/);
@@ -217,11 +217,29 @@ test('assisted canary requires explicit accepted bookmaker terms and exposes onl
   assert.match(markup, /BOOK REJECTED/);
   assert.match(markup, /Recalculated PM shares \/ cost/);
   assert.match(markup, /PAPER SIMULATION ONLY/);
+  assert.match(markup, /Real PM hedge/);
+  assert.match(markup, /CONFIRM REAL PM FAK/);
+  assert.match(markup, /realPm\.state === 'READY_FOR_CONFIRMATION'/);
+  assert.match(markup, /current\?\.state === 'PM_REVALIDATED'/);
 
   const actions = app.slice(app.indexOf('function bindAssistedCanaryActions'), app.indexOf('setInterval', app.indexOf('function bindAssistedCanaryActions')));
   assert.match(actions, /book-accepted/);
   assert.match(actions, /JSON\.stringify\(\{ actualStake, actualOdds \}\)/);
   assert.match(actions, /book-rejected/);
   assert.match(actions, /simulate-pm/);
-  assert.doesNotMatch(actions, /placeMarket|POLYMARKET_PRIVATE_KEY|realSubmission/);
+  assert.match(actions, /window\.confirm\(summary\)/);
+  assert.match(actions, /confirm-real-pm/);
+  assert.match(actions, /ticketId: ticket\.ticketId, operatorConfirmed: true/);
+  assert.doesNotMatch(actions, /placeMarket|POLYMARKET_PRIVATE_KEY|privateKey/);
+});
+
+test('real PM route delegates only an exact ticket plus explicit operator confirmation', async () => {
+  const source = await readFile(new URL('app/main.js', new URL('../', import.meta.url)), 'utf8');
+  const start = source.indexOf("const canaryAction = pathname.match");
+  const end = source.indexOf("if (request.method === 'GET' && pathname === '/api/preparation')", start);
+  const route = source.slice(start, end);
+  assert.match(route, /confirm-real-pm/);
+  assert.match(route, /confirmRealPmHedge/);
+  assert.match(route, /ticketId: payload\.ticketId/);
+  assert.match(route, /operatorConfirmed: payload\.operatorConfirmed === true/);
 });

@@ -21,6 +21,8 @@ import { createShadowRefreshScheduler } from './shadow_refresh_scheduler.js';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { OperatorTiming } from '../diagnostics/operator_timing.js';
 import { AssistedCanaryEngine } from '../execution/assisted_canary.js';
+import { CanaryIntentStore } from '../execution/canary_intent_store.js';
+import { RealPolymarketCanaryAdapter } from '../execution/real_polymarket_canary.js';
 
 let stopping = false;
 let hotDecisionScheduler = null;
@@ -160,6 +162,8 @@ const polymarketTrader = new PolymarketTrader({
   apiSecret: settings.polymarketApiSecret,
   apiPassphrase: settings.polymarketApiPassphrase
 });
+const canaryIntentStore = new CanaryIntentStore();
+const realPolymarketCanary = new RealPolymarketCanaryAdapter({ trader: polymarketTrader });
 const calibrationStore = new CalibrationStore();
 const bookmakerObserver = new BookmakerObserver({ store: calibrationStore, getLocalPolymarketBook: (tokenId) => polymarketConnector.getCachedOrderBook?.(tokenId) });
 const signalEvidenceFields = (signal) => ({
@@ -262,7 +266,9 @@ assistedCanary = new AssistedCanaryEngine({
     return status.enabled === true && status.active === true && status.failures === 0
       && status.droppedEvents === 0 && !status.lastError;
   },
-  record: (type, payload) => evidenceJournal.recordEvent(type, payload, { source: 'assisted-canary' })
+  record: (type, payload) => evidenceJournal.recordEvent(type, payload, { source: 'assisted-canary' }),
+  realAdapter: realPolymarketCanary,
+  intentStore: canaryIntentStore
 });
 detector.onDecision = () => {
   if (stopping) return;
@@ -584,13 +590,16 @@ async function handleApi(request, response, url) {
   }
   if (request.method === 'GET' && pathname === '/api/shadow/report') return json(response, 200, shadowEngine.report());
   if (request.method === 'GET' && pathname === '/api/shadow/summary') return json(response, 200, summarizeShadowReport(shadowEngine.report()));
-  if (request.method === 'GET' && pathname === '/api/canary') return json(response, 200, assistedCanary.status());
+  if (request.method === 'GET' && pathname === '/api/canary') {
+    await assistedCanary.refreshRealReadiness();
+    return json(response, 200, assistedCanary.status());
+  }
   if (request.method === 'POST' && pathname === '/api/canary/preflight') {
     const payload = await readJson(request);
     const result = assistedCanary.preflight({ shadowId: String(payload.shadowId ?? ''), displayedOdds: payload.displayedOdds, readyDisplayedAt: payload.readyDisplayedAt });
     return json(response, result.ok ? 200 : 409, result);
   }
-  const canaryAction = pathname.match(/^\/api\/canary\/([^/]+)\/(book-accepted|book-accepted-exact|book-accepted-different|book-rejected|abort|simulate-pm|reconcile)$/);
+  const canaryAction = pathname.match(/^\/api\/canary\/([^/]+)\/(book-accepted|book-accepted-exact|book-accepted-different|book-rejected|abort|simulate-pm|confirm-real-pm|reconcile)$/);
   if (request.method === 'POST' && canaryAction) {
     const canaryId = decodeURIComponent(canaryAction[1]);
     const action = canaryAction[2];
@@ -602,6 +611,10 @@ async function handleApi(request, response, url) {
     else if (action === 'book-rejected') result = assistedCanary.bookRejected(canaryId, payload.reason);
     else if (action === 'abort') result = assistedCanary.abortByOperator(canaryId);
     else if (action === 'simulate-pm') result = assistedCanary.simulatePmExecution(canaryId, payload.outcome);
+    else if (action === 'confirm-real-pm') result = await assistedCanary.confirmRealPmHedge(canaryId, {
+      ticketId: payload.ticketId,
+      operatorConfirmed: payload.operatorConfirmed === true
+    });
     else result = assistedCanary.reconcileSettlement(canaryId, payload.note);
     return json(response, result.ok ? 200 : 409, result);
   }

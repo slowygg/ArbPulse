@@ -137,7 +137,9 @@ export class AssistedCanaryEngine {
     record = () => false,
     now = () => Date.now(),
     idFactory = (prefix, at) => `${prefix}-${at}-${Math.random().toString(16).slice(2, 10)}`,
-    simulationAdapter = new PaperCanarySimulationAdapter()
+    simulationAdapter = new PaperCanarySimulationAdapter(),
+    realAdapter = null,
+    intentStore = null
   } = {}) {
     this.enabled = enabled === true;
     this.rehearsalEnabled = rehearsalEnabled === true;
@@ -155,6 +157,9 @@ export class AssistedCanaryEngine {
       throw new Error('PAPER_SIMULATION_ADAPTER_REQUIRED');
     }
     this.simulationAdapter = simulationAdapter;
+    this.realAdapter = realAdapter;
+    this.intentStore = intentStore;
+    this.realReadiness = null;
     this.attempts = 0;
     this.current = null;
     this.unresolvedExposure = null;
@@ -163,6 +168,22 @@ export class AssistedCanaryEngine {
   isSafePaperMode() {
     const settings = this.getSettings();
     return (this.canaryAdmitted(settings) || this.rehearsalAdmitted(settings));
+  }
+
+  realCanaryConfigured(settings = this.getSettings()) {
+    return this.enabled && settings.paperMode === false && settings.liveTradingEnabled === true
+      && settings.realPolymarketCanaryEnabled === true && settings.autoExecution === false;
+  }
+
+  realCanaryAdmitted(settings = this.getSettings()) {
+    const capabilities = this.realAdapter?.capabilities?.() ?? {};
+    const store = this.intentStore?.status?.() ?? { available: false, unresolved: 0 };
+    return this.realCanaryConfigured(settings) && capabilities.submissionSupported === true
+      && store.available === true && store.unresolved === 0;
+  }
+
+  isOperationalMode() {
+    return this.isSafePaperMode() || this.realCanaryConfigured();
   }
 
   canaryAdmitted(settings = this.getSettings()) {
@@ -176,16 +197,40 @@ export class AssistedCanaryEngine {
   }
 
   status() {
+    const settings = this.getSettings();
+    const capabilities = this.realAdapter?.capabilities?.() ?? { submissionSupported: false, blocker: 'REAL_PM_ADAPTER_UNAVAILABLE' };
+    const intentStore = this.intentStore?.status?.() ?? { available: false, unresolved: 0, blocker: 'DURABLE_INTENT_STORE_UNAVAILABLE' };
+    const realConfigured = this.realCanaryConfigured(settings);
+    const ticketLive = this.current?.state === 'PM_REVALIDATED' && Number(this.current?.pmTicket?.expiresAt) > this.now();
+    const readiness = this.realReadiness ?? {
+      credentialsReady: false, walletReady: false, balanceReady: false, allowanceReady: false, ready: false
+    };
+    const realState = !realConfigured ? 'DISARMED'
+      : this.realCanaryAdmitted(settings) && ticketLive && readiness.ready === true ? 'READY_FOR_CONFIRMATION' : 'NOT_READY';
     return {
       mode: 'ASSISTED_CANARY',
       enabled: this.enabled,
       rehearsal: this.rehearsalEnabled,
       canaryArmed: this.canaryAdmitted(),
       rehearsalArmed: this.rehearsalAdmitted(),
-      armed: this.isSafePaperMode(),
-      paperSimulationOnly: true,
-      realSubmissionSupported: false,
-      pmOrderCapability: 'FAK_PARTIAL_POSSIBLE_SIMULATION_ONLY',
+      armed: this.isOperationalMode(),
+      paperSimulationOnly: !realConfigured,
+      realSubmissionSupported: capabilities.submissionSupported === true,
+      pmOrderCapability: capabilities.submissionSupported === true ? 'FAK_GUARDED_REAL_OR_PAPER_SIMULATION' : 'FAK_PAPER_SIMULATION_REAL_BLOCKED',
+      realPmHedge: {
+        state: realState,
+        gateEnabled: settings.realPolymarketCanaryEnabled === true,
+        configured: realConfigured,
+        blocker: capabilities.submissionSupported !== true ? capabilities.blocker
+          : intentStore.available !== true ? intentStore.blocker
+            : intentStore.unresolved > 0 ? 'UNRESOLVED_DURABLE_INTENT' : readiness.blocker ?? null,
+        credentialsReady: readiness.credentialsReady === true,
+        walletReady: readiness.walletReady === true,
+        balanceReady: readiness.balanceReady === true,
+        allowanceReady: readiness.allowanceReady === true,
+        reconciliationReady: capabilities.reconciliationReady === true,
+        unresolvedIntents: intentStore.unresolved ?? 0
+      },
       automaticRetries: false,
       limits: ASSISTED_CANARY_LIMITS,
       attempts: this.attempts,
@@ -200,7 +245,7 @@ export class AssistedCanaryEngine {
       ...payload,
       timings: this.current?.timings ?? payload.timings ?? null,
       rehearsal,
-      effectLayer: rehearsal ? 'PAPER_SIMULATION' : 'CANARY_CONTROLLER'
+      effectLayer: rehearsal ? 'PAPER_SIMULATION' : this.current?.realMode ? 'REAL_CANARY_CONTROLLER' : 'CANARY_CONTROLLER'
     }));
     return event === false ? null : event;
   }
@@ -232,7 +277,8 @@ export class AssistedCanaryEngine {
   }
 
   preflight({ shadowId, displayedOdds, readyDisplayedAt = null } = {}) {
-    if (!this.isSafePaperMode()) return this.reject(this.rehearsalEnabled ? 'REHEARSAL_DISABLED_OR_UNSAFE' : 'ASSISTED_CANARY_DISABLED_OR_UNSAFE');
+    if (!this.isOperationalMode()) return this.reject(this.rehearsalEnabled ? 'REHEARSAL_DISABLED_OR_UNSAFE' : 'ASSISTED_CANARY_DISABLED_OR_UNSAFE');
+    if (this.realCanaryConfigured() && !this.realCanaryAdmitted()) return this.reject(this.status().realPmHedge.blocker ?? 'REAL_PM_CANARY_NOT_READY');
     if (this.unresolvedExposure) return this.reject('UNRESOLVED_EXPOSURE');
     if (this.attempts >= ASSISTED_CANARY_LIMITS.maxAttemptsPerSession) return this.reject('SESSION_ATTEMPT_LIMIT');
     if (this.current && !terminal.has(this.current.state)) return this.reject('CONCURRENT_CANARY_BLOCKED');
@@ -252,7 +298,8 @@ export class AssistedCanaryEngine {
       state: 'READY',
       createdAt: at,
       updatedAt: at,
-      paperOnly: true,
+      paperOnly: !this.realCanaryConfigured(),
+      realMode: this.realCanaryConfigured(),
       rehearsal: this.rehearsalAdmitted(),
       realOrders: 0,
       automaticRetries: false,
@@ -457,7 +504,8 @@ export class AssistedCanaryEngine {
       profitIfBookmakerWinsRub: hedge.profitByOutcome.bookmaker,
       profitIfPolymarketWinsRub: hedge.profitByOutcome.polymarket,
       depth2xFillable: true,
-      paperSimulationOnly: true
+      maxSpendUsd: hedge.polymarketCostUsd,
+      paperSimulationOnly: !this.current.realMode
     };
     this.current.timings.ticketCreatedAt = completedAt;
     this.current.timings.pmRevalidatedToTicketMs = completedAt - this.current.timings.pmRevalidatedAt;
@@ -468,6 +516,160 @@ export class AssistedCanaryEngine {
     if (!ticketEvidence?.eventId) return block('CRITICAL_EVIDENCE_WRITE_FAILED', { ticket });
     this.current.evidenceIds = { ...this.current.evidenceIds, hedgeRecalculated: hedgeEvidence.eventId, pmRevalidated: ticketEvidence.eventId };
     return { ok: true, status: this.status() };
+  }
+
+  async refreshRealReadiness() {
+    this.realReadiness = null;
+    if (!this.realCanaryConfigured() || this.current?.state !== 'PM_REVALIDATED') return this.status();
+    const capabilities = this.realAdapter?.capabilities?.() ?? {};
+    if (capabilities.submissionSupported !== true) return this.status();
+    this.realReadiness = await this.realAdapter.readiness(clone(this.current.pmTicket));
+    return this.status();
+  }
+
+  async confirmRealPmHedge(canaryId, { ticketId, operatorConfirmed = false } = {}) {
+    if (!this.current || this.current.canaryId !== canaryId) return this.reject('CANARY_NOT_FOUND');
+    const existing = this.intentStore?.find?.(canaryId, ticketId);
+    if (existing) return this.resolveExistingIntent(existing);
+    if (!this.realCanaryConfigured()) return this.reject('REAL_PM_CANARY_DISARMED');
+    if (this.getSettings().autoExecution === true) return this.reject('AUTO_EXECUTION_MUST_REMAIN_DISABLED');
+    if (!this.realCanaryAdmitted()) return this.reject(this.status().realPmHedge.blocker ?? 'REAL_PM_CANARY_NOT_READY');
+    if (this.current.state !== 'PM_REVALIDATED') return this.reject('PM_REVALIDATED_REQUIRED');
+    if (operatorConfirmed !== true) return this.reject('EXPLICIT_OPERATOR_CONFIRMATION_REQUIRED');
+    if (!ticketId || String(ticketId) !== String(this.current.pmTicket?.ticketId ?? '')) return this.reject('PM_TICKET_IDENTITY_MISMATCH');
+    const now = this.now();
+    if (now >= Number(this.current.pmTicket.expiresAt)) return this.expose('TICKET_EXPIRED', { bookmaker: this.current.acceptedBookmaker, polymarket: { filledShares: 0 } });
+    const status = await this.refreshRealReadiness();
+    if (status.realPmHedge.state !== 'READY_FOR_CONFIRMATION') return this.reject(status.realPmHedge.blocker ?? 'POLYMARKET_ACCOUNT_NOT_READY');
+    const finalCheck = this.validateCurrentRealTicket();
+    if (!finalCheck.pass) return this.reject(finalCheck.reason, finalCheck.detail ?? null);
+
+    const ticket = this.current.pmTicket;
+    const intentId = this.idFactory('REAL-PM-INTENT', now);
+    const intent = {
+      intentId,
+      canaryId,
+      planId: this.current.planId,
+      ticketId: ticket.ticketId,
+      providerEventId: this.current.evidence.providerEventId,
+      bookmakerSlug: this.current.evidence.bookmakerSlug,
+      bookmakerMarketId: this.current.evidence.bookmakerMarketId,
+      polymarketEventId: this.current.evidence.polymarketEventId,
+      polymarketMarketId: this.current.evidence.polymarketMarketId,
+      tokenId: ticket.tokenId,
+      outcome: ticket.outcome,
+      expectedShares: ticket.requestedShares,
+      maxPrice: ticket.maxPrice,
+      maxSpendUsd: ticket.maxSpendUsd ?? ticket.costUsd,
+      polymarketBookVersion: ticket.polymarketBookVersion,
+      acceptedBookmaker: clone(this.current.acceptedBookmaker),
+      createdAt: now,
+      orderType: 'FAK',
+      automaticRetry: false
+    };
+    let stored;
+    try { stored = this.intentStore.create(intent); }
+    catch { return this.expose('DURABLE_INTENT_WRITE_FAILED', { bookmaker: this.current.acceptedBookmaker, polymarket: { filledShares: 0 } }); }
+    if (!stored.created) return this.resolveExistingIntent(stored.intent);
+    const intentEvidence = this.emit('REAL_PM_INTENT_CREATED', { ...this.current.evidence, ...intent, status: 'INTENT_CREATED' });
+    if (!intentEvidence?.eventId) return this.expose('CRITICAL_EVIDENCE_WRITE_FAILED', { bookmaker: this.current.acceptedBookmaker, polymarket: { filledShares: 0 }, intent });
+    let submitting;
+    try { submitting = this.intentStore.update(intentId, { status: 'SUBMITTING', evidenceId: intentEvidence.eventId }); }
+    catch { return this.expose('DURABLE_INTENT_WRITE_FAILED', { bookmaker: this.current.acceptedBookmaker, polymarket: { filledShares: 0 }, intent }); }
+    this.transition('PM_SUBMITTED', { orderIntent: submitting, evidenceIds: { ...this.current.evidenceIds, realPmIntent: intentEvidence.eventId } });
+    this.emit('REAL_PM_SUBMITTING', { ...this.current.evidence, intentId, ticketId });
+    this.current.realOrders += 1;
+    let result = await this.realAdapter.submit({ intent: clone(submitting), ticket: clone(ticket) });
+    if (result.status === 'UNKNOWN') {
+      const withUnknown = this.intentStore.update(intentId, { status: 'UNKNOWN', orderId: result.orderId ?? null, result: clone(result) });
+      const reconciled = await this.realAdapter.reconcile(withUnknown);
+      if (reconciled.status !== 'UNKNOWN') {
+        result = reconciled;
+        this.emit('REAL_PM_RECONCILED', { ...this.current.evidence, intentId, result });
+      }
+    }
+    return this.applyRealResult(intentId, result);
+  }
+
+  validateCurrentRealTicket() {
+    const ticket = this.current?.pmTicket;
+    const now = this.now();
+    if (!ticket || this.current?.state !== 'PM_REVALIDATED') return { pass: false, reason: 'PM_REVALIDATED_REQUIRED' };
+    if (now >= Number(ticket.expiresAt)) return { pass: false, reason: 'TICKET_EXPIRED' };
+    const costRub = finite(ticket.costRub);
+    const feesRub = finite(ticket.feesRub);
+    const totalCapitalRub = finite(ticket.totalCapitalRub);
+    if (!(finite(ticket.requestedShares) > 0) || !(finite(ticket.maxPrice) > 0 && finite(ticket.maxPrice) < 1)
+      || !(finite(ticket.maxSpendUsd ?? ticket.costUsd) > 0) || !(costRub >= 0) || !(feesRub >= 0) || !(totalCapitalRub > 0)
+      || costRub + feesRub > ASSISTED_CANARY_LIMITS.maxPolymarketLegRub + 1e-7
+      || totalCapitalRub > ASSISTED_CANARY_LIMITS.maxTotalRub + 1e-7) {
+      return { pass: false, reason: 'PM_TICKET_OUTSIDE_CANARY_CAPS' };
+    }
+    const health = this.getProviderHealth();
+    if (!providerOnline(health.bookmaker) || !providerOnline(health.polymarket)) {
+      return { pass: false, reason: 'PROVIDER_UNHEALTHY', detail: health };
+    }
+    if (!this.evidenceHealthy()) return { pass: false, reason: 'CRITICAL_EVIDENCE_UNAVAILABLE' };
+    const verification = this.verifyAcceptedBookmakerSnapshot(this.current.plan.snapshot);
+    if (!verification?.pass || !verification.snapshot) {
+      return { pass: false, reason: verification?.reason ?? 'PM_TICKET_REVALIDATION_FAILED', detail: verification?.detail ?? null };
+    }
+    const snapshot = verification.snapshot;
+    const identity = exactIdentity(snapshot);
+    if (!sameHedgeIdentity(identity, this.current.evidence)
+      || String(identity.polymarketBookVersion ?? '') !== String(ticket.polymarketBookVersion ?? '')) {
+      return { pass: false, reason: 'PM_TICKET_IDENTITY_CHANGED', detail: identity };
+    }
+    const ageMs = now - sourceTimestamp(snapshot, 'polymarket');
+    if (ageMs < 0 || ageMs > ASSISTED_CANARY_LIMITS.maxSourceAgeMs) {
+      return { pass: false, reason: 'PM_SOURCE_STALE', detail: { ageMs } };
+    }
+    return { pass: true };
+  }
+
+  async resolveExistingIntent(intent) {
+    const status = String(intent?.status ?? '').toUpperCase();
+    if (['FILLED', 'PARTIAL', 'REJECTED'].includes(status)) {
+      return { ok: status === 'FILLED', duplicate: true, result: clone(intent.result ?? intent), status: this.status(), error: status === 'FILLED' ? undefined : `PM_${status}` };
+    }
+    const result = await this.realAdapter.reconcile(intent);
+    if (result.status === 'UNKNOWN') return this.reject('UNRESOLVED_PM_INTENT_REQUIRES_RECONCILIATION', { intentId: intent.intentId });
+    this.emit('REAL_PM_RECONCILED', { ...this.current?.evidence, intentId: intent.intentId, result });
+    return this.applyRealResult(intent.intentId, result);
+  }
+
+  applyRealResult(intentId, result) {
+    const providerStatus = String(result?.status ?? 'UNKNOWN').toUpperCase();
+    const filled = finite(result?.filledShares) ?? 0;
+    const average = finite(result?.averageFillPrice);
+    const spend = finite(result?.actualSpendUsd);
+    const outsideTicket = filled > 0 && (average === null || average > this.current.pmTicket.maxPrice + 1e-9
+      || spend === null || spend > (this.current.pmTicket.maxSpendUsd ?? this.current.pmTicket.costUsd) + 0.000001);
+    const completeFill = providerStatus === 'FILLED' && filled >= this.current.pmTicket.requestedShares - 1e-7;
+    const normalized = outsideTicket ? 'VIOLATION'
+      : completeFill ? 'FILLED'
+        : providerStatus === 'PARTIAL' || filled > 0 ? 'PARTIAL'
+          : providerStatus === 'REJECTED' ? 'REJECTED' : 'UNKNOWN';
+    const stored = this.intentStore.update(intentId, { status: normalized, providerStatus, orderId: result?.orderId ?? null, result: clone(result), terminalAt: this.now() });
+    const resultEvidence = this.emit('REAL_PM_RESULT', { ...this.current.evidence, intentId, ...result, providerStatus, status: normalized });
+    this.current.orderIntent = stored;
+    if (!resultEvidence?.eventId) return this.expose('PM_STATUS_UNKNOWN', { bookmaker: this.current.acceptedBookmaker, polymarket: { ...result, finalStatus: 'UNKNOWN_EVIDENCE_WRITE' } });
+    if (outsideTicket) {
+      return this.expose('PM_FILL_OUTSIDE_TICKET', { bookmaker: this.current.acceptedBookmaker, polymarket: result });
+    }
+    if (normalized === 'FILLED') {
+      this.transition('PM_FILLED', { pmOrderResult: clone(result) });
+      this.transition('SETTLEMENT_PENDING');
+      this.emit('CANARY_COMPLETE', { ...this.current.evidence, ...result, state: 'SETTLEMENT_PENDING', paperSimulationOnly: false });
+      return { ok: true, result: clone(result), status: this.status() };
+    }
+    if (normalized === 'PARTIAL' || filled > 0) {
+      this.emit('PM_PARTIAL', { ...this.current.evidence, ...result });
+      return this.expose('PM_PARTIAL_FILL', { bookmaker: this.current.acceptedBookmaker, polymarket: result }, 'CANARY_PARTIAL');
+    }
+    if (normalized === 'REJECTED') return this.expose('PM_REJECTED', { bookmaker: this.current.acceptedBookmaker, polymarket: result });
+    this.emit('PM_UNKNOWN', { ...this.current.evidence, ...result });
+    return this.expose('PM_STATUS_UNKNOWN', { bookmaker: this.current.acceptedBookmaker, polymarket: result });
   }
 
   simulatePmExecution(canaryId, outcome) {

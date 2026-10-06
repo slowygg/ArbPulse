@@ -7,7 +7,8 @@ export class PolymarketTrader {
     apiSecret = '',
     apiPassphrase = '',
     clientFactory = defaultClientFactory,
-    signerFactory = defaultSignerFactory
+    signerFactory = defaultSignerFactory,
+    balanceAllowanceFetcher = defaultBalanceAllowanceFetcher
   } = {}) {
     this.privateKey = privateKey;
     this.wallet = wallet;
@@ -17,6 +18,7 @@ export class PolymarketTrader {
       : null;
     this.clientFactory = clientFactory;
     this.signerFactory = signerFactory;
+    this.balanceAllowanceFetcher = balanceAllowanceFetcher;
     this.clientPromise = null;
     this.initialized = false;
     this.lastError = null;
@@ -74,6 +76,54 @@ export class PolymarketTrader {
     }
   }
 
+  getCapabilities() {
+    return {
+      marketBuyFak: true,
+      balanceAllowance: true,
+      orderLookup: true,
+      tradeLookup: true,
+      clientOrderId: false,
+      reconciliationWithoutOrderId: false,
+      blocker: 'SDK_MARKET_ORDER_HAS_NO_PRE_SUBMIT_CLIENT_ORDER_ID'
+    };
+  }
+
+  async getAccountReadiness({ requiredSpendUsdc } = {}) {
+    const required = Number(requiredSpendUsdc);
+    if (!Number.isFinite(required) || required <= 0) throw new Error('Invalid required Polymarket spend.');
+    const client = await this.getClient();
+    const account = client?.account ?? null;
+    const wallet = String(account?.wallet ?? '');
+    const configuredWallet = String(this.wallet ?? '');
+    const walletReady = Boolean(wallet) && (!configuredWallet || wallet.toLowerCase() === configuredWallet.toLowerCase());
+    const response = await this.balanceAllowanceFetcher(client);
+    const requiredBaseUnits = BigInt(Math.ceil(required * 1_000_000));
+    const balance = parseBaseUnits(response?.balance);
+    const allowances = Object.values(response?.allowances ?? {}).map(parseBaseUnits).filter((value) => value !== null);
+    return {
+      credentialsReady: this.isConfigured() && this.initialized === true,
+      walletReady,
+      balanceReady: balance !== null && balance >= requiredBaseUnits,
+      allowanceReady: allowances.length > 0 && allowances.every((value) => value >= requiredBaseUnits),
+      accountIdentityReady: Boolean(account?.signer && account?.wallet && account?.walletType && account?.signerType),
+      requiredSpendUsdc: required
+    };
+  }
+
+  async lookupOrder(orderId) {
+    if (!orderId) throw new Error('Polymarket order ID is required.');
+    const client = await this.getClient();
+    return client.fetchOrder({ orderId: String(orderId) });
+  }
+
+  async lookupOrderTrades({ orderId, tokenId = null } = {}) {
+    if (!orderId) throw new Error('Polymarket order ID is required.');
+    const client = await this.getClient();
+    const page = await client.listAccountTrades(tokenId ? { assetId: String(tokenId) } : {}).firstPage();
+    return (page?.items ?? []).filter((trade) => String(trade?.takerOrderId ?? '') === String(orderId)
+      || (trade?.makerOrders ?? []).some((row) => String(row?.orderId ?? '') === String(orderId)));
+  }
+
   getStatus() {
     return {
       source: 'polymarket-official-sdk',
@@ -82,6 +132,7 @@ export class PolymarketTrader {
       initialized: this.initialized,
       walletConfigured: Boolean(this.wallet),
       credentialsConfigured: Boolean(this.credentials),
+      capabilities: this.getCapabilities(),
       lastOrderAt: this.lastOrderAt,
       lastError: this.lastError,
       missing: [
@@ -101,6 +152,19 @@ async function defaultClientFactory(options) {
 async function defaultSignerFactory(value) {
   const { privateKey } = await import('@polymarket/client/viem');
   return privateKey(value);
+}
+
+async function defaultBalanceAllowanceFetcher(client) {
+  const [{ fetchBalanceAllowance }, { AssetType }] = await Promise.all([
+    import('@polymarket/client/actions'),
+    import('@polymarket/client')
+  ]);
+  return fetchBalanceAllowance(client, { assetType: AssetType.COLLATERAL });
+}
+
+function parseBaseUnits(value) {
+  try { return value === null || value === undefined || value === '' ? null : BigInt(value); }
+  catch { return null; }
 }
 
 function safeError(error) {

@@ -3,6 +3,7 @@ const SECRET = /(api[_-]?key|authorization|bearer|token|private[_-]?key|password
 for (const type of ['EVENT_PREPARED', 'OPPORTUNITY_ENTERED', 'OPPORTUNITY_EXITED', 'SHADOW_EXECUTION', 'SHADOW_CHECKPOINT', 'SHADOW_ORDER_PREPARED', 'OPERATOR_ACTION']) EVENT_TYPES.add(type);
 for (const type of ['INLINE_VERIFY_RESULT', 'VERIFIED_SHADOW', 'READY_TO_ACT', 'READY_REVALIDATED', 'PLAN_INVALIDATED']) EVENT_TYPES.add(type);
 for (const type of ['CANARY_PREFLIGHT', 'CANARY_ABORT', 'BOOK_OPERATOR_ACK', 'BOOK_ACCEPTED', 'BOOK_ACCEPTED_DIFFERENT', 'BOOK_ACCEPTED_REPORTED', 'HEDGE_RECALCULATED', 'PM_REVALIDATED', 'PM_ORDER_INTENT', 'PM_ORDER_RESULT', 'PM_PARTIAL', 'PM_UNKNOWN', 'CANARY_EXPOSURE', 'CANARY_COMPLETE', 'SETTLEMENT_RECONCILED']) EVENT_TYPES.add(type);
+for (const type of ['REAL_PM_INTENT_CREATED', 'REAL_PM_SUBMITTING', 'REAL_PM_RESULT', 'REAL_PM_RECONCILED']) EVENT_TYPES.add(type);
 const PUBLIC_IDENTIFIER = /^(?:tokenId|polymarketTokenId|oppositeTokens)$/i;
 const secretKey = (key) => SECRET.test(key) && !PUBLIC_IDENTIFIER.test(key);
 export function sanitize(value, key = '') { if (secretKey(key)) return '[REDACTED]'; if (Array.isArray(value)) return value.map((v) => sanitize(v, key)); if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).filter(([k]) => !secretKey(k)).map(([k,v]) => [k, sanitize(v,k)])); if (typeof value === 'string' && /^(bearer\s+|sk-|0x[0-9a-f]{64}$)/i.test(value)) return '[REDACTED]'; return value; }
