@@ -130,6 +130,8 @@ export class AssistedCanaryEngine {
     getSettings,
     getTrace,
     verifySnapshot,
+    verifyAcceptedBookmakerSnapshot,
+    getBookmakerWindowEvidence,
     getProviderHealth,
     evidenceHealthy,
     record = () => false,
@@ -142,6 +144,8 @@ export class AssistedCanaryEngine {
     this.getSettings = getSettings ?? (() => ({}));
     this.getTrace = getTrace ?? (() => null);
     this.verifySnapshot = verifySnapshot ?? (() => ({ pass: false, reason: 'VERIFICATION_UNAVAILABLE' }));
+    this.verifyAcceptedBookmakerSnapshot = verifyAcceptedBookmakerSnapshot ?? this.verifySnapshot;
+    this.getBookmakerWindowEvidence = getBookmakerWindowEvidence ?? (() => ({ pass: false, reason: 'BOOKMAKER_WINDOW_NOT_PREPARED' }));
     this.getProviderHealth = getProviderHealth ?? (() => ({}));
     this.evidenceHealthy = evidenceHealthy ?? (() => false);
     this.record = record;
@@ -276,6 +280,10 @@ export class AssistedCanaryEngine {
       || String(identity.bookmakerQuoteVersion) !== String(plannedIdentity.bookmakerQuoteVersion)
       || String(identity.polymarketBookVersion) !== String(plannedIdentity.polymarketBookVersion)) return this.abort('IMMUTABLE_IDENTITY_CHANGED');
     if (snapshot?.bookmaker?.orientationVerified !== true) return this.abort('UNVERIFIED_ORIENTATION');
+    const bookmakerWindow = this.getBookmakerWindowEvidence(snapshot);
+    if (!bookmakerWindow?.pass || !bookmakerWindow.acknowledgementId) {
+      return this.abort(bookmakerWindow?.reason ?? 'BOOKMAKER_WINDOW_NOT_PREPARED');
+    }
     const bookmakerAgeMs = at - sourceTimestamp(snapshot, 'bookmaker');
     const polymarketAgeMs = at - sourceTimestamp(snapshot, 'polymarket');
     if (bookmakerAgeMs < 0 || polymarketAgeMs < 0 || bookmakerAgeMs > ASSISTED_CANARY_LIMITS.maxSourceAgeMs
@@ -289,7 +297,8 @@ export class AssistedCanaryEngine {
       ...identity,
       canaryId: this.current.canaryId,
       shadowId: this.current.shadowId,
-      planId: this.current.planId
+      planId: this.current.planId,
+      bookmakerWindowAcknowledgementId: bookmakerWindow.acknowledgementId
     };
     this.current.evidence = evidence;
     const plan = {
@@ -325,7 +334,7 @@ export class AssistedCanaryEngine {
     return { ok: true, status: this.status() };
   }
 
-  bookAcceptedExact(canaryId) {
+  bookAccepted(canaryId, { actualStake, actualOdds } = {}) {
     if (!this.current || this.current.canaryId !== canaryId) return this.reject('CANARY_NOT_FOUND');
     if (this.current.state !== 'BOOK_PENDING') return this.reject('INVALID_STATE');
     const acknowledgedAt = this.now();
@@ -334,35 +343,39 @@ export class AssistedCanaryEngine {
     this.current.timings.preflightToBookAcceptedMs = acknowledgedAt - this.current.timings.preflightAt;
     this.current.timings.totalOperatorReactionMs = acknowledgedAt - this.current.timings.readyDisplayedAt;
     this.current.timings.remainingReadyAtBookAcceptedMs = this.current.plan.readyExpiresAt - acknowledgedAt;
-    const acknowledgementEvidence = this.emit('BOOK_OPERATOR_ACK', { ...this.current.evidence, at: acknowledgedAt, path: 'EXACT' });
+    const stakeRub = finite(actualStake);
+    const odds = finite(actualOdds);
     const accepted = {
-      stakeRub: this.current.plan.bookmakerStakeRub,
-      odds: this.current.plan.bookmakerOdds,
+      stakeRub,
+      odds,
       outcome: this.current.plan.bookmakerOutcome,
       operatorDisplayedOddsAtPreflight: this.current.plan.operatorDisplayedOddsAtPreflight,
       acknowledgedAt
     };
-    this.transition('BOOK_ACCEPTED', { acceptedBookmaker: accepted });
-    const acceptedEvidence = this.emit('BOOK_ACCEPTED', { ...this.current.evidence, ...accepted });
+    this.transition('BOOK_ACCEPTED_REPORTED', { acceptedBookmaker: accepted });
+    const acknowledgementEvidence = this.emit('BOOK_OPERATOR_ACK', { ...this.current.evidence, at: acknowledgedAt, path: 'ACTUAL_TERMS_REPORTED' });
+    const acceptedEvidence = this.emit('BOOK_ACCEPTED_REPORTED', { ...this.current.evidence, ...accepted });
     if (!acknowledgementEvidence?.eventId || !acceptedEvidence?.eventId) {
-      return this.expose('CRITICAL_EVIDENCE_WRITE_FAILED', { bookmaker: accepted, polymarket: { filledShares: 0 } });
+      return this.expose('CRITICAL_EVIDENCE_WRITE_FAILED', { bookmaker: accepted, polymarket: { filledShares: 0 } }, 'CANARY_PARTIAL');
     }
     this.current.evidenceIds = { ...this.current.evidenceIds, acknowledgement: acknowledgementEvidence.eventId, bookmakerAccepted: acceptedEvidence.eventId };
+    if (!(stakeRub > 0)) return this.expose('INVALID_ACCEPTED_STAKE', { bookmaker: accepted, polymarket: { filledShares: 0 } }, 'CANARY_PARTIAL');
+    if (!(odds > 1)) return this.expose('INVALID_ACCEPTED_ODDS', { bookmaker: accepted, polymarket: { filledShares: 0 } }, 'CANARY_PARTIAL');
+    if (stakeRub > ASSISTED_CANARY_LIMITS.maxBookmakerLegRub + 1e-7) {
+      return this.expose('BOOKMAKER_LEG_CAP', { bookmaker: accepted, polymarket: { filledShares: 0 }, limitRub: ASSISTED_CANARY_LIMITS.maxBookmakerLegRub }, 'CANARY_PARTIAL');
+    }
     return this.revalidateAfterBookAcceptance();
   }
 
-  bookAcceptedDifferent(canaryId, { stakeRub, odds } = {}) {
-    if (!this.current || this.current.canaryId !== canaryId) return this.reject('CANARY_NOT_FOUND');
-    if (this.current.state !== 'BOOK_PENDING') return this.reject('INVALID_STATE');
-    const at = this.now();
-    this.current.timings.operatorClickAt = at;
-    this.current.timings.bookAcceptedAt = at;
-    this.current.timings.preflightToBookAcceptedMs = at - this.current.timings.preflightAt;
-    this.current.timings.totalOperatorReactionMs = at - this.current.timings.readyDisplayedAt;
-    this.current.timings.remainingReadyAtBookAcceptedMs = this.current.plan.readyExpiresAt - at;
-    const actual = { stakeRub: finite(stakeRub), odds: finite(odds), at };
-    this.emit('BOOK_ACCEPTED_DIFFERENT', { ...this.current.evidence, ...actual });
-    return this.expose('BOOK_ACCEPTED_DIFFERENT', { bookmaker: actual, polymarket: { filledShares: 0 } }, 'CANARY_PARTIAL');
+  bookAcceptedExact(canaryId, payload = {}) {
+    return this.bookAccepted(canaryId, {
+      actualStake: payload.actualStake ?? payload.stakeRub,
+      actualOdds: payload.actualOdds ?? payload.odds
+    });
+  }
+
+  bookAcceptedDifferent(canaryId, payload = {}) {
+    return this.bookAcceptedExact(canaryId, payload);
   }
 
   bookRejected(canaryId, reason = 'BOOKMAKER_REJECTED') {
@@ -373,16 +386,26 @@ export class AssistedCanaryEngine {
 
   revalidateAfterBookAcceptance() {
     const startedAt = this.now();
+    const block = (reason, detail = {}) => this.expose(reason, {
+      bookmaker: this.current.acceptedBookmaker,
+      polymarket: { filledShares: 0 },
+      ...detail
+    }, 'CANARY_PARTIAL');
     this.current.timings.pmRevalidationStartedAt = startedAt;
     const health = this.getProviderHealth();
-    if (!providerOnline(health.polymarket)) return this.expose('PROVIDER_DISCONNECT', { bookmaker: this.current.acceptedBookmaker, polymarket: { filledShares: 0 } });
-    const verification = this.verifySnapshot(this.current.plan.snapshot);
-    if (!verification?.pass || !verification.snapshot) return this.expose(verification?.reason ?? 'PM_REVALIDATION_FAILED', { bookmaker: this.current.acceptedBookmaker, polymarket: { filledShares: 0 } });
+    if (!providerOnline(health.bookmaker) || !providerOnline(health.polymarket)) return block('PROVIDER_DISCONNECT', { health });
+    if (!this.evidenceHealthy()) return block('CRITICAL_EVIDENCE_UNAVAILABLE');
+    const bookmakerWindow = this.getBookmakerWindowEvidence(this.current.plan.snapshot);
+    if (!bookmakerWindow?.pass || String(bookmakerWindow.acknowledgementId ?? '') !== String(this.current.evidence.bookmakerWindowAcknowledgementId ?? '')) {
+      return block(bookmakerWindow?.reason ?? 'BOOKMAKER_WINDOW_IDENTITY_CHANGED', { bookmakerWindow });
+    }
+    const verification = this.verifyAcceptedBookmakerSnapshot(this.current.plan.snapshot);
+    if (!verification?.pass || !verification.snapshot) return block(verification?.reason ?? 'PM_REVALIDATION_FAILED', { verification });
     const snapshot = verification.snapshot;
     const identity = exactIdentity(snapshot);
-    if (!sameHedgeIdentity(identity, this.current.evidence)) return this.expose('HEDGE_IDENTITY_CHANGED', { bookmaker: this.current.acceptedBookmaker, polymarket: { filledShares: 0 }, identity });
+    if (!sameHedgeIdentity(identity, this.current.evidence)) return block('HEDGE_IDENTITY_CHANGED', { identity });
     const polymarketAgeMs = startedAt - sourceTimestamp(snapshot, 'polymarket');
-    if (polymarketAgeMs < 0 || polymarketAgeMs > ASSISTED_CANARY_LIMITS.maxSourceAgeMs) return this.expose('PM_SOURCE_STALE', { bookmaker: this.current.acceptedBookmaker, polymarket: { filledShares: 0, ageMs: polymarketAgeMs } });
+    if (polymarketAgeMs < 0 || polymarketAgeMs > ASSISTED_CANARY_LIMITS.maxSourceAgeMs) return block('PM_SOURCE_STALE', { polymarket: { filledShares: 0, ageMs: polymarketAgeMs } });
     const settings = this.getSettings();
     const hedge = calculateFixedBookmakerHedge({
       bookmakerStakeRub: this.current.acceptedBookmaker.stakeRub,
@@ -391,23 +414,26 @@ export class AssistedCanaryEngine {
       usdcRubRate: settings.usdcRubRate,
       polymarketFeeRate: settings.polymarketFeeRate
     });
-    if (hedge.state !== 'CALCULATED') return this.expose('PM_UNAVAILABLE', { bookmaker: this.current.acceptedBookmaker, polymarket: { filledShares: 0 }, detail: hedge.reason });
+    if (hedge.state !== 'CALCULATED') return block('PM_UNAVAILABLE', { detail: hedge.reason });
     const doubled = calculateVwap(snapshot.polymarket.asks, hedge.polymarketShares * ASSISTED_CANARY_LIMITS.depthMultiplier);
     const economicsReason = !doubled.fillable ? 'DEPTH_BELOW_2X'
       : hedge.polymarketCostRub + hedge.feesRub > ASSISTED_CANARY_LIMITS.maxPolymarketLegRub + 1e-7 ? 'POLYMARKET_LEG_CAP'
         : hedge.totalCapitalRequired > ASSISTED_CANARY_LIMITS.maxTotalRub + 1e-7 ? 'TOTAL_CAP'
           : hedge.executableGuaranteedRoiPct < ASSISTED_CANARY_LIMITS.minExecutableRoiPct || hedge.executableGuaranteedRoiPct > ASSISTED_CANARY_LIMITS.maxExecutableRoiPct ? 'ROI_OUT_OF_RANGE'
             : hedge.executableGuaranteedProfit < ASSISTED_CANARY_LIMITS.minGuaranteedProfitRub ? 'PROFIT_BELOW_ONE_RUB' : null;
-    if (economicsReason) return this.expose(economicsReason, { bookmaker: this.current.acceptedBookmaker, polymarket: { filledShares: 0 }, hedge });
+    if (economicsReason) return block(economicsReason, { hedge });
+    this.transition('HEDGE_RECALCULATED', { recalculatedHedge: clone(hedge) });
+    const hedgeEvidence = this.emit('HEDGE_RECALCULATED', { ...this.current.evidence, bookmaker: this.current.acceptedBookmaker, hedge });
+    if (!hedgeEvidence?.eventId) return block('CRITICAL_EVIDENCE_WRITE_FAILED', { hedge });
     const completedAt = this.now();
     this.current.timings.pmRevalidatedAt = completedAt;
     this.current.timings.bookAcceptedToPmRevalidatedMs = completedAt - this.current.acceptedBookmaker.acknowledgedAt;
     this.current.timings.pmRevalidationLatencyMs = completedAt - startedAt;
     const latencyMs = completedAt - this.current.acceptedBookmaker.acknowledgedAt;
-    if (latencyMs > ASSISTED_CANARY_LIMITS.maxBookToPmMs) return this.expose('BOOK_TO_PM_TIMEOUT', { bookmaker: this.current.acceptedBookmaker, polymarket: { filledShares: 0 }, latencyMs });
+    if (latencyMs > ASSISTED_CANARY_LIMITS.maxBookToPmMs) return block('BOOK_TO_PM_TIMEOUT', { latencyMs });
     const ticketExpiresAt = Math.min(completedAt + ASSISTED_CANARY_LIMITS.maxBookToPmMs, sourceTimestamp(snapshot, 'polymarket') + ASSISTED_CANARY_LIMITS.maxSourceAgeMs);
     const remainingTicketMs = ticketExpiresAt - completedAt;
-    if (remainingTicketMs < ASSISTED_CANARY_LIMITS.minTicketRemainingMs) return this.expose('TICKET_VALIDITY_TOO_SHORT', { bookmaker: this.current.acceptedBookmaker, polymarket: { filledShares: 0 }, remainingTicketMs });
+    if (remainingTicketMs < ASSISTED_CANARY_LIMITS.minTicketRemainingMs) return block('TICKET_VALIDITY_TOO_SHORT', { remainingTicketMs });
     const ticket = {
       ticketId: this.idFactory('PM-TICKET', completedAt),
       createdAt: completedAt,
@@ -427,6 +453,7 @@ export class AssistedCanaryEngine {
       totalCapitalRub: hedge.totalCapitalRequired,
       guaranteedProfitRub: hedge.executableGuaranteedProfit,
       executableRoiPct: hedge.executableGuaranteedRoiPct,
+      polymarketAgeMs,
       profitIfBookmakerWinsRub: hedge.profitByOutcome.bookmaker,
       profitIfPolymarketWinsRub: hedge.profitByOutcome.polymarket,
       depth2xFillable: true,
@@ -438,8 +465,8 @@ export class AssistedCanaryEngine {
     this.current.timings.remainingReadyAtTicketMs = this.current.plan.readyExpiresAt - completedAt;
     this.transition('PM_REVALIDATED', { pmTicket: ticket });
     const ticketEvidence = this.emit('PM_REVALIDATED', { ...this.current.evidence, ...ticket });
-    if (!ticketEvidence?.eventId) return this.expose('CRITICAL_EVIDENCE_WRITE_FAILED', { bookmaker: this.current.acceptedBookmaker, polymarket: { filledShares: 0 }, ticket });
-    this.current.evidenceIds = { ...this.current.evidenceIds, pmRevalidated: ticketEvidence.eventId };
+    if (!ticketEvidence?.eventId) return block('CRITICAL_EVIDENCE_WRITE_FAILED', { ticket });
+    this.current.evidenceIds = { ...this.current.evidenceIds, hedgeRecalculated: hedgeEvidence.eventId, pmRevalidated: ticketEvidence.eventId };
     return { ok: true, status: this.status() };
   }
 
@@ -512,7 +539,7 @@ export class AssistedCanaryEngine {
 
   abortByOperator(canaryId) {
     if (!this.current || this.current.canaryId !== canaryId) return this.reject('CANARY_NOT_FOUND');
-    if (['BOOK_ACCEPTED', 'PM_REVALIDATED', 'PM_SUBMITTED', 'PM_FILLED'].includes(this.current.state)) {
+    if (['BOOK_ACCEPTED_REPORTED', 'HEDGE_RECALCULATED', 'PM_REVALIDATED', 'PM_SUBMITTED', 'PM_FILLED'].includes(this.current.state)) {
       return this.expose('OPERATOR_ABORT_AFTER_BOOK_ACCEPTED', { bookmaker: this.current.acceptedBookmaker, polymarket: this.current.pmOrderResult ?? { filledShares: 0 } });
     }
     return this.abort('OPERATOR_ABORT');

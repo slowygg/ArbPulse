@@ -251,6 +251,8 @@ assistedCanary = new AssistedCanaryEngine({
   getSettings: () => settings,
   getTrace: (shadowId) => [...shadowEngine.active.values()].find((trace) => trace.shadow?.shadowId === shadowId) ?? null,
   verifySnapshot: (snapshot) => shadowEngine.verifySnapshot(snapshot),
+  verifyAcceptedBookmakerSnapshot: (snapshot) => shadowEngine.verifyAcceptedBookmakerSnapshot(snapshot),
+  getBookmakerWindowEvidence: (snapshot) => shadowEngine.bookmakerWindowEvidence(snapshot),
   getProviderHealth: () => ({
     bookmaker: bookmakerConnector.getStatus?.() ?? null,
     polymarket: polymarketConnector.getStatus?.() ?? null
@@ -588,13 +590,14 @@ async function handleApi(request, response, url) {
     const result = assistedCanary.preflight({ shadowId: String(payload.shadowId ?? ''), displayedOdds: payload.displayedOdds, readyDisplayedAt: payload.readyDisplayedAt });
     return json(response, result.ok ? 200 : 409, result);
   }
-  const canaryAction = pathname.match(/^\/api\/canary\/([^/]+)\/(book-accepted-exact|book-accepted-different|book-rejected|abort|simulate-pm|reconcile)$/);
+  const canaryAction = pathname.match(/^\/api\/canary\/([^/]+)\/(book-accepted|book-accepted-exact|book-accepted-different|book-rejected|abort|simulate-pm|reconcile)$/);
   if (request.method === 'POST' && canaryAction) {
     const canaryId = decodeURIComponent(canaryAction[1]);
     const action = canaryAction[2];
     const payload = await readJson(request);
     let result;
-    if (action === 'book-accepted-exact') result = assistedCanary.bookAcceptedExact(canaryId);
+    if (action === 'book-accepted') result = assistedCanary.bookAccepted(canaryId, payload);
+    else if (action === 'book-accepted-exact') result = assistedCanary.bookAcceptedExact(canaryId, payload);
     else if (action === 'book-accepted-different') result = assistedCanary.bookAcceptedDifferent(canaryId, payload);
     else if (action === 'book-rejected') result = assistedCanary.bookRejected(canaryId, payload.reason);
     else if (action === 'abort') result = assistedCanary.abortByOperator(canaryId);

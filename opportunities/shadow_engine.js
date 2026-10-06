@@ -7,7 +7,7 @@ import { resolveBookmakerLink } from '../bookmaker/link_resolver.js';
 import { calculateArbitrage } from '../arbitrage/calculator.js';
 import { calculateExecutableOutcomeMetrics } from '../arbitrage/calculator.js';
 import { calculateVwap } from '../arbitrage/vwap.js';
-import { verifyPaperSnapshot } from './paper_verifier.js';
+import { verifyAcceptedBookmakerSnapshot, verifyPaperSnapshot } from './paper_verifier.js';
 
 export const SHADOW_CHECKPOINTS = [250, 500, 1000, 2000, 3000, 5000];
 const clone = (value) => structuredClone(value);
@@ -421,6 +421,20 @@ export class ShadowEngine {
       getBook: this.getBook, calculateDrafts: this.calculateDrafts, linkSnapshot: this.linkSnapshot,
       settings: this.getSettings(), now: this.now(), connected: this.sourceConnected() }); }
     catch { return { pass: false, state: 'OTHER', reason: 'OTHER', detail: 'CURRENT_VERIFICATION_UNAVAILABLE', paperOnly: true }; }
+  }
+
+  verifyAcceptedBookmakerSnapshot(snapshot, row = this.prepared.get(keyOfFromIdentity(snapshot.preparedIdentity))) {
+    try { return verifyAcceptedBookmakerSnapshot({ expected: snapshot, row, quotes: this.getQuotes().filter(q => keyOf(q) === keyOfFromIdentity(snapshot.preparedIdentity)),
+      getBook: this.getBook, linkSnapshot: this.linkSnapshot, settings: this.getSettings(),
+      now: this.now(), connected: this.sourceConnected() }); }
+    catch { return { pass: false, state: 'OTHER', reason: 'OTHER', detail: 'CURRENT_PM_REVALIDATION_UNAVAILABLE', paperOnly: true }; }
+  }
+
+  bookmakerWindowEvidence(snapshot, row = this.prepared.get(keyOfFromIdentity(snapshot.preparedIdentity))) {
+    if (!row || row.identity.preparationId !== snapshot?.preparedIdentity?.preparationId) return { pass: false, reason: 'BOOKMAKER_WINDOW_IDENTITY_CHANGED' };
+    if (row.bookmakerWindowPrepared !== true || !row.windowAcknowledgement?.id
+      || !sameWindowIdentity(row.identity, row.windowAcknowledgement.identity)) return { pass: false, reason: 'BOOKMAKER_WINDOW_NOT_PREPARED' };
+    return { pass: true, acknowledgementId: row.windowAcknowledgement.id };
   }
 
   verifyById(id) {

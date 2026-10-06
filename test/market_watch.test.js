@@ -207,3 +207,21 @@ test('prepared window removes only its own blocker and leaves all other gates ac
   assert.match(actionability, /opportunityPreview\.actionable === true/);
   assert.match(actionability, /bookmakerWindowPrepared === true/);
 });
+
+test('assisted canary requires explicit accepted bookmaker terms and exposes only PAPER PM simulation', async () => {
+  const app = await readFile(new URL('web/app.js', new URL('../', import.meta.url)), 'utf8');
+  const markup = app.slice(app.indexOf('function assistedCanaryMarkup'), app.indexOf('function bindAssistedCanaryActions'));
+  assert.match(markup, /Stake accepted, RUB/);
+  assert.match(markup, /Odds accepted/);
+  assert.match(markup, /CONFIRM BOOK ACCEPTED/);
+  assert.match(markup, /BOOK REJECTED/);
+  assert.match(markup, /Recalculated PM shares \/ cost/);
+  assert.match(markup, /PAPER SIMULATION ONLY/);
+
+  const actions = app.slice(app.indexOf('function bindAssistedCanaryActions'), app.indexOf('setInterval', app.indexOf('function bindAssistedCanaryActions')));
+  assert.match(actions, /book-accepted/);
+  assert.match(actions, /JSON\.stringify\(\{ actualStake, actualOdds \}\)/);
+  assert.match(actions, /book-rejected/);
+  assert.match(actions, /simulate-pm/);
+  assert.doesNotMatch(actions, /placeMarket|POLYMARKET_PRIVATE_KEY|realSubmission/);
+});

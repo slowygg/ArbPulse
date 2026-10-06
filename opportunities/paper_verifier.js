@@ -73,3 +73,65 @@ export function verifyPaperSnapshot({ expected, row, quotes, getBook, calculateD
     }
   };
 }
+
+/**
+ * Revalidates only the immutable hedge identity and the current PM book after
+ * the bookmaker has already accepted explicit operator-reported terms. The
+ * accepted bookmaker price is now authoritative, so old sizing and odds are
+ * deliberately not reused or compared here.
+ */
+export function verifyAcceptedBookmakerSnapshot({ expected, row, quotes, getBook, linkSnapshot, settings, now, connected }) {
+  const fail = (reason, detail = null) => ({ pass: false, state: reason, reason, detail, paperOnly: true });
+  if (settings.paperMode !== true || settings.liveTradingEnabled !== false || settings.autoExecution !== false) return fail('OTHER', 'PAPER_REQUIRED');
+  if (!connected) return fail('OTHER', 'SOURCE_DISCONNECTED');
+  const identity = expected?.preparedIdentity;
+  if (!identity || !row || row.identity.preparationId !== identity.preparationId) return fail('ORIENTATION_INVALID', 'EXACT_IDENTITY_MISSING');
+  if (row.bookmakerWindowPrepared !== true || !row.windowAcknowledgement?.id) return fail('BOOKMAKER_WINDOW_NOT_PREPARED');
+  const key = expected.bookmakerOutcomeKey;
+  const matchingQuotes = quotes.filter((q) => (q.providerOutcomeKey ?? q.outcomeId) === key);
+  if (matchingQuotes.length !== 1) return fail('BOOKMAKER_CHANGED', matchingQuotes.length ? 'AMBIGUOUS_CURRENT_QUOTE' : 'QUOTE_MISSING_OR_INACTIVE');
+  const q = matchingQuotes[0];
+  if (q.isBettingActive === false) return fail('BOOKMAKER_CHANGED', 'QUOTE_MISSING_OR_INACTIVE');
+  if (!row.identity.orientationVerified || !q.orientationVerified || q.requiresIndependentOrientation === true
+    || (q.orientationEvidence === 'MANUAL_EVENT_VERIFICATION' && !q.orientationObservationId)
+    || q.orientationEvidence !== expected.bookmaker.orientationEvidence
+    || q.orientationObservationId !== expected.bookmaker.orientationObservationId) return fail('ORIENTATION_INVALID');
+  if (String(q.providerEventId) !== String(identity.providerEventId) || q.bookmakerSlug !== identity.bookmakerSlug
+    || String(q.marketId ?? 'match-winner') !== String(identity.marketId)
+    || normalizeTeamName(q.homeTeam) !== identity.normalizedTeams.home || normalizeTeamName(q.awayTeam) !== identity.normalizedTeams.away
+    || normalizeTeamName(q.outcome) !== normalizeTeamName(expected.bookmaker.outcome)) return fail('ORIENTATION_INVALID', 'IDENTITY_CHANGED');
+
+  const tokenId = row.identity.oppositeTokens?.[key];
+  if (tokenId !== expected.polymarket.tokenId || row.identity.polymarketEventId !== identity.polymarketEventId
+    || row.identity.polymarketMarketId !== identity.polymarketMarketId) return fail('ORIENTATION_INVALID', 'OPPOSITE_OUTCOME_CHANGED');
+  const market = row.markets.find((item) => item.tokenId === tokenId);
+  const book = getBook(tokenId);
+  const pmStamp = book?.sourceTimestamp ?? book?.timestamp;
+  const fresh = Number.isFinite(pmStamp) && pmStamp > 0 && pmStamp <= now && now - pmStamp <= settings.maxQuoteAgeMs;
+  if (!book || !fresh) return fail('STALE_PM');
+  if (book.conditionId && market?.conditionId && book.conditionId !== market.conditionId) return fail('PM_CHANGED', 'MARKET_IDENTITY_CHANGED');
+  if (!market || !Array.isArray(book.asks) || !book.asks.some((ask) => Number(ask.shares ?? ask.size) > 0 && Number(ask.price) > 0)) return fail('LIQUIDITY_CHANGED');
+
+  const current = structuredClone(expected);
+  current.decisionAt = now;
+  current.sourceTimestamps = { ...current.sourceTimestamps, polymarket: pmStamp };
+  current.receivedTimestamps = { ...current.receivedTimestamps, polymarket: book.receivedTimestamp ?? pmStamp };
+  current.ages = { ...current.ages, polymarket: now - pmStamp };
+  current.polymarket = {
+    ...current.polymarket,
+    asks: structuredClone(book.asks),
+    sourceTimestamp: pmStamp,
+    receivedTimestamp: book.receivedTimestamp ?? pmStamp,
+    conditionId: market.conditionId ?? book.conditionId ?? current.polymarket.conditionId
+  };
+  current.polymarketBookEventId = book.bookEventId ?? current.polymarketBookEventId;
+  const linked = { ...current, ...linkSnapshot(current) };
+  if (!linked.polymarketBookEventId || linked.polymarketBookLinkage !== 'EXACT') return fail('OTHER', 'PM_LINKAGE_NOT_EXACT');
+  return {
+    pass: true,
+    state: 'ACCEPTED_BOOKMAKER_REVERIFY_PASS',
+    paperOnly: true,
+    snapshot: linked,
+    bookmakerWindowAcknowledgementId: row.windowAcknowledgement.id
+  };
+}

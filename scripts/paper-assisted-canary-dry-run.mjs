@@ -18,20 +18,26 @@ function simulation(finalStatus) {
   const engine = new AssistedCanaryEngine({ enabled: false, rehearsalEnabled: true,
     getSettings: () => ({ paperMode: true, liveTradingEnabled: false, autoExecution: false, alertsEnabled: false, alertsHardDisabled: true, usdcRubRate: 100, polymarketFeeRate: 0.002 }),
     getTrace: () => trace, verifySnapshot: () => ({ pass: true, snapshot: structuredClone(snapshot) }),
+    verifyAcceptedBookmakerSnapshot: () => ({ pass: true, snapshot: structuredClone(snapshot) }),
+    getBookmakerWindowEvidence: () => ({ pass: true, acknowledgementId: 'PAPER-WINDOW' }),
     getProviderHealth: () => ({ bookmaker: { connected: true, status: 'ONLINE' }, polymarket: { connected: true, status: 'ONLINE' } }),
     evidenceHealthy: () => true, record: (type, payload) => { const event = { eventId: `PAPER-E-${++seq}`, type, payload }; events.push(event); return event; },
     now: () => now, idFactory: (prefix) => `${prefix}-${++seq}` });
   const ready = engine.preflight({ shadowId: 'PAPER-SHADOW', displayedOdds: 2.2 });
   assert.equal(ready.ok, true);
   const id = engine.status().current.canaryId;
+  let acceptedTerms = null;
   if (finalStatus === 'REJECTED') engine.bookRejected(id);
   else {
-    assert.equal(engine.bookAcceptedExact(id).ok, true);
+    acceptedTerms = finalStatus === 'FILLED'
+      ? { actualStake: engine.status().current.plan.bookmakerStakeRub - 1, actualOdds: engine.status().current.plan.bookmakerOdds - 0.02 }
+      : { actualStake: engine.status().current.plan.bookmakerStakeRub, actualOdds: engine.status().current.plan.bookmakerOdds };
+    assert.equal(engine.bookAccepted(id, acceptedTerms).ok, true);
     const shares = engine.status().current.pmTicket.requestedShares;
     const outcome = finalStatus === 'FILLED' ? 'FULL_FILL' : finalStatus === 'PARTIAL' ? 'PARTIAL_FILL' : finalStatus;
     engine.simulatePmExecution(id, outcome);
   }
-  return { finalStatus, canaryState: engine.status().current.state, realOrders: engine.status().current.realOrders, automaticRetries: engine.status().current.automaticRetries, evidenceTypes: events.map((event) => event.type) };
+  return { finalStatus, acceptedTerms, canaryState: engine.status().current.state, realOrders: engine.status().current.realOrders, automaticRetries: engine.status().current.automaticRetries, evidenceTypes: events.map((event) => event.type) };
 }
 
 const results = ['FILLED', 'REJECTED', 'PARTIAL', 'UNKNOWN'].map(simulation);
