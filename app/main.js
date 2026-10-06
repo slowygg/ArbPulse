@@ -631,8 +631,12 @@ async function handleApi(request, response, url) {
   }
   if (request.method === 'POST' && pathname === '/api/preparation/window') {
     const payload = await readJson(request);
-    const saved = shadowEngine.acknowledgeWindow(payload.preparationId, payload.prepared === true);
-    return json(response, saved ? 200 : 409, { saved, operatorAcknowledgementOnly: true });
+    const result = shadowEngine.acknowledgeWindow(payload.preparationId, {
+      prepared: payload.prepared === true,
+      operatorConfirmed: payload.operatorConfirmed === true,
+      expectedIdentity: payload.expectedIdentity
+    });
+    return json(response, result.ok ? 200 : 409, { ...result, operatorAcknowledgementOnly: true, executionEnabled: false });
   }
   if (request.method === 'GET' && pathname === '/api/diagnostics/operator-timing') return json(response, 200, operatorTiming.report());
   if (request.method === 'POST' && pathname === '/api/shadow/operator-event') {

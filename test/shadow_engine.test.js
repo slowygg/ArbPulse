@@ -202,12 +202,54 @@ test('preparation includes both raw outcomes, exact PM tokens, current ages and 
   assert.equal(f.engine.preparationReport().events[0].bookmakerFresh, false);
 });
 
-test('window readiness is explicit event-local operator acknowledgement, never inherited', () => {
-  const f = fixture(); const id = f.engine.preparationReport().events[0].preparationId;
-  assert.equal(f.engine.acknowledgeWindow(id, true), true); f.engine.prepare();
-  assert.equal(f.engine.preparationReport().events[0].bookmakerWindowPrepared, true);
-  f.setQuotes(f.quotes.map((q) => ({ ...q, providerEventId: 'OTHER' }))); f.engine.prepare();
+test('window readiness requires orientation, a second confirmation, and exact identity', () => {
+  const unverified = fixture({ verified: false });
+  const unverifiedEvent = unverified.engine.preparationReport().events[0];
+  assert.equal(unverified.engine.acknowledgeWindow(unverifiedEvent.preparationId, {
+    prepared: true, operatorConfirmed: true, expectedIdentity: unverifiedEvent
+  }).error, 'ORIENTATION_VERIFICATION_REQUIRED');
+
+  const f = fixture();
+  const event = f.engine.preparationReport().events[0];
+  assert.equal(f.engine.acknowledgeWindow(event.preparationId, {
+    prepared: true, expectedIdentity: event
+  }).error, 'EXPLICIT_WINDOW_CONFIRMATION_REQUIRED');
+  for (const change of [
+    { providerEventId: 'OTHER' },
+    { bookmakerSlug: 'pari' },
+    { marketId: 'OTHER-MARKET' },
+    { polymarketMarketId: 'OTHER-PM-MARKET' },
+    { orientationObservationIds: ['OTHER-OBS'] }
+  ]) {
+    const result = f.engine.acknowledgeWindow(event.preparationId, {
+      prepared: true, operatorConfirmed: true, expectedIdentity: { ...event, ...change }
+    });
+    assert.equal(result.error, 'EVENT_IDENTITY_CHANGED');
+  }
   assert.equal(f.engine.preparationReport().events[0].bookmakerWindowPrepared, false);
+});
+
+test('exact bookmaker window acknowledgement is event-local, auditable, and never inherited', () => {
+  const f = fixture();
+  const event = f.engine.preparationReport().events[0];
+  const result = f.engine.acknowledgeWindow(event.preparationId, {
+    prepared: true, operatorConfirmed: true, expectedIdentity: event
+  });
+  assert.equal(result.ok, true);
+  assert.match(result.acknowledgement.id, /^WINDOW-/);
+  assert.equal(result.acknowledgement.scope, 'EXACT_PREPARATION_IDENTITY');
+  assert.deepEqual(result.acknowledgement.identity.orientationObservationIds, ['OBS1']);
+  f.engine.prepare();
+  const retained = f.engine.preparationReport().events[0];
+  assert.equal(retained.bookmakerWindowPrepared, true);
+  assert.equal(retained.bookmakerWindowAcknowledgement.id, result.acknowledgement.id);
+  assert.ok(f.events.some((entry) => entry.type === 'OPERATOR_ACTION'
+    && entry.payload.acknowledgementId === result.acknowledgement.id));
+
+  f.setQuotes(f.quotes.map((q) => ({ ...q, providerEventId: 'OTHER' })));
+  f.engine.prepare();
+  assert.equal(f.engine.preparationReport().events[0].bookmakerWindowPrepared, false);
+  assert.equal(f.engine.report().safety.realOrders, 0);
 });
 
 test('PREPARE TRADE recomputes current cache and freezes a PAPER-only plan with <=2s TTL', () => {

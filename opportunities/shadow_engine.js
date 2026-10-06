@@ -19,6 +19,27 @@ const role = (q) => q.providerOutcomeKey ?? q.outcomeId;
 const marketOf = (b) => String(b.marketId ?? b.conditionId ?? b.id?.split(':')[0] ?? '');
 const evidenceOf = (q) => ({ sourceKey: role(q), team: q.orientationVerified === true ? q.outcome : null, verified: q.orientationVerified === true, evidence: q.orientationEvidence ?? 'NONE', observationId: q.orientationObservationId ?? null, verificationTimestamp: q.orientationVerifiedAt ?? null });
 const fresh = (q, now, limit) => age(q.sourceTimestamp, now) !== null && age(q.sourceTimestamp, now) <= limit;
+const windowIdentity = (identity = {}) => ({
+  preparationId: String(identity.preparationId ?? ''),
+  bookmakerSlug: String(identity.bookmakerSlug ?? '').toLowerCase(),
+  providerEventId: String(identity.providerEventId ?? ''),
+  marketId: String(identity.marketId ?? ''),
+  homeTeam: String(identity.homeTeam ?? ''),
+  awayTeam: String(identity.awayTeam ?? ''),
+  normalizedHomeTeam: String(identity.normalizedTeams?.home ?? identity.normalizedHomeTeam ?? ''),
+  normalizedAwayTeam: String(identity.normalizedTeams?.away ?? identity.normalizedAwayTeam ?? ''),
+  phase: String(identity.phase ?? ''),
+  startsAt: String(identity.startsAt ?? ''),
+  polymarketEventId: String(identity.polymarketEventId ?? ''),
+  polymarketMarketId: String(identity.polymarketMarketId ?? ''),
+  orientationObservationIds: [...new Set((Array.isArray(identity.orientationObservationIds)
+    ? identity.orientationObservationIds
+    : (identity.orientations ?? []).map((row) => row?.observationId))
+    .map((value) => String(value ?? ''))
+    .filter(Boolean))]
+    .sort()
+});
+const sameWindowIdentity = (left, right) => JSON.stringify(windowIdentity(left)) === JSON.stringify(windowIdentity(right));
 
 /** PAPER-only in-memory observer. It has no trader, HTTP client or DB handle. */
 export class ShadowEngine {
@@ -72,7 +93,12 @@ export class ShadowEngine {
       const previous = this.prepared.get(key);
       if (!previous && this.prepared.size >= this.maxPrepared) { this.counts.capacityRejected++; continue; }
       if (!previous || JSON.stringify(previous.identity) !== JSON.stringify(identity)) this.record('EVENT_PREPARED', { ...identity, historicalIdentityOnly: true, preparedAt: this.now() });
-      this.prepared.set(key, { identity, quotes: [...pair.values()], markets: matched, lastDrafts: previous?.lastDrafts, bookmakerWindowPrepared: previous?.bookmakerWindowPrepared === true });
+      const windowAcknowledgement = previous?.windowAcknowledgement
+        && sameWindowIdentity(identity, previous.windowAcknowledgement.identity)
+        ? previous.windowAcknowledgement
+        : null;
+      this.prepared.set(key, { identity, quotes: [...pair.values()], markets: matched, lastDrafts: previous?.lastDrafts,
+        bookmakerWindowPrepared: Boolean(windowAcknowledgement), windowAcknowledgement });
     }
     if (replace) for (const [key, row] of this.prepared) if (!seen.has(key)) {
       this.prepared.delete(key);
@@ -256,20 +282,39 @@ export class ShadowEngine {
     });
   }
 
-  acknowledgeWindow(preparationId, prepared) {
-    if (!this.safe()) return false;
+  acknowledgeWindow(preparationId, { prepared = true, operatorConfirmed = false, expectedIdentity = null } = {}) {
+    if (!this.safe()) return { ok: false, error: 'PAPER_MODE_REQUIRED' };
     const row = [...this.prepared.values()].find((r) => r.identity.preparationId === preparationId);
-    if (!row) return false;
-    row.bookmakerWindowPrepared = prepared === true;
-    this.record('OPERATOR_ACTION', { preparationId, action: 'WINDOW_ACKNOWLEDGED', bookmakerWindowPrepared: row.bookmakerWindowPrepared, at: this.now(), scope: 'EXACT_EVENT_MARKET_TEAMS', operatorAcknowledgementOnly: true });
-    return true;
+    if (!row) return { ok: false, error: 'EXACT_PREPARATION_NOT_FOUND' };
+    if (prepared !== true) {
+      row.bookmakerWindowPrepared = false;
+      row.windowAcknowledgement = null;
+      this.record('OPERATOR_ACTION', { preparationId, action: 'WINDOW_ACKNOWLEDGEMENT_CLEARED', bookmakerWindowPrepared: false, at: this.now(), scope: 'EXACT_PREPARATION_IDENTITY', operatorAcknowledgementOnly: true });
+      return { ok: true, prepared: false, acknowledgement: null };
+    }
+    if (row.identity.orientationVerified !== true) return { ok: false, error: 'ORIENTATION_VERIFICATION_REQUIRED' };
+    if (operatorConfirmed !== true) return { ok: false, error: 'EXPLICIT_WINDOW_CONFIRMATION_REQUIRED' };
+    if (!expectedIdentity || !sameWindowIdentity(row.identity, expectedIdentity)) return { ok: false, error: 'EVENT_IDENTITY_CHANGED' };
+    const acknowledgedAt = this.now();
+    const identity = windowIdentity(row.identity);
+    const acknowledgement = {
+      id: `WINDOW-${digest(`${JSON.stringify(identity)}|${acknowledgedAt}`)}`,
+      acknowledgedAt,
+      identity,
+      scope: 'EXACT_PREPARATION_IDENTITY'
+    };
+    row.bookmakerWindowPrepared = true;
+    row.windowAcknowledgement = acknowledgement;
+    this.record('OPERATOR_ACTION', { preparationId, action: 'WINDOW_ACKNOWLEDGED', bookmakerWindowPrepared: true,
+      acknowledgementId: acknowledgement.id, acknowledgedAt, identity, scope: acknowledgement.scope, operatorAcknowledgementOnly: true });
+    return { ok: true, prepared: true, acknowledgement: clone(acknowledgement) };
   }
 
   preparationReport() {
     const now = this.now(), limit = this.getSettings().maxQuoteAgeMs;
     const quoteGroups = new Map();
     for (const q of this.getQuotes()) { const key = keyOf(q); const qs = quoteGroups.get(key) ?? []; qs.push(q); quoteGroups.set(key, qs); }
-    const events = [...this.prepared.values()].map(({ identity, markets, lastDrafts, bookmakerWindowPrepared }) => {
+    const events = [...this.prepared.values()].map(({ identity, markets, lastDrafts, bookmakerWindowPrepared, windowAcknowledgement }) => {
       const qs = quoteGroups.get(keyOfFromIdentity(identity)) ?? [];
       const providerOutcomes = ['w1', 'w2'].map((key) => {
         const q = qs.find((q) => role(q) === key);
@@ -285,6 +330,7 @@ export class ShadowEngine {
       const polymarketFresh = outcomes.length === 2 && outcomes.every((b) => b.fresh);
       const proximity = Math.max(...['w1', 'w2'].map((key) => lastDrafts?.get(key)?.rawArbRoiPct ?? -Infinity));
       return { ...identity, outcomes, providerOutcomes, bookmakerWindowPrepared: bookmakerWindowPrepared === true,
+        bookmakerWindowAcknowledgement: windowAcknowledgement ? clone(windowAcknowledgement) : null,
         bookmakerFresh, polymarketFresh, currentRawEdgeProximityPct: Number.isFinite(proximity) ? proximity : null,
         state: !identity.orientationVerified ? 'MATCHED_UNPREPARED' : !bookmakerFresh || !polymarketFresh ? 'STALE' : 'HOT' };
     });

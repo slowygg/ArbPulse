@@ -13,7 +13,7 @@ export function renderPreparationQueue(report) {
     <button data-preparation-map="${esc(e.preparationId)}" data-reverse="true">W1 = ${esc(e.awayTeam)} / W2 = ${esc(e.homeTeam)}</button>` : ''}
     ${e.bookmakerLink?.url ? `<a href="${esc(e.bookmakerLink.url)}" target="_blank" rel="noopener noreferrer">OPEN ${esc(e.bookmakerLink.specificity)}</a>` : 'Navigation unavailable'}
     <p>Homepage does not open the event. Find the exact event manually before confirming.</p>
-    <button data-preparation-window="${esc(e.preparationId)}" data-prepared="${e.bookmakerWindowPrepared ? 'true' : 'false'}">${e.bookmakerWindowPrepared ? 'WINDOW PREPARED · undo' : 'CONFIRM EXACT EVENT ALREADY OPEN'}</button>
+    <p>Bookmaker window: ${!e.orientationVerified ? 'WAITING FOR ORIENTATION' : e.bookmakerWindowPrepared ? 'READY — EVENT-SPECIFIC' : 'NOT PREPARED · use the two-step Market Watch confirmation'}</p>
     </article>`;
   const prominent = report.prominent ?? [];
   const rest = report.events.filter((e) => !prominent.some((p) => p.preparationId === e.preparationId));

@@ -17,6 +17,7 @@ const state = {
   canary: null,
   preparationEvents: [],
   pendingOrientationConfirmation: null,
+  pendingWindowConfirmation: null,
   selectedWorkspaceKey: null,
   workspacePhase: 'all',
   canaryReadyDisplayedAtByPlan: new Map(),
@@ -114,12 +115,6 @@ async function refreshPreparation() {
       const w1Team = reversed ? e.awayTeam : e.homeTeam, w2Team = reversed ? e.homeTeam : e.awayTeam;
       if (!confirm(`I independently checked ${e.bookmaker}, event ${e.providerEventId}, ${e.market}: W1 = ${w1Team}; W2 = ${w2Team}. Save ONLY for this exact event/market/teams?`)) return;
       try { await api('/api/preparation/orientation', { method: 'POST', body: JSON.stringify({ preparationId: e.preparationId, w1Team, w2Team, operatorConfirmed: true, expectedIdentity: eventOrientationIdentity(e) }) }); await refreshPreparation(); }
-      catch (error) { showToast(error.message, true); }
-    }));
-    queue.querySelectorAll('[data-preparation-window]').forEach((button) => button.addEventListener('click', async () => {
-      const prepared = button.dataset.prepared !== 'true';
-      if (prepared && !confirm('I already opened the exact bookmaker event and can see the correct market. This is not confirmed by clicking a homepage link.')) return;
-      try { await api('/api/preparation/window', { method: 'POST', body: JSON.stringify({ preparationId: button.dataset.preparationWindow, prepared }) }); await refreshPreparation(); }
       catch (error) { showToast(error.message, true); }
     }));
     if (!trace) return;
@@ -802,6 +797,8 @@ function renderWorkspace(rows) {
 
         ${marathonOrientationTemplate(null, selectedMarket)}
 
+        ${bookmakerWindowTemplate(selectedMarket)}
+
         <section class="workspace-card watch-execution-preview">
           <div class="section-head">
             <h3>EXECUTION PREVIEW</h3>
@@ -1263,6 +1260,77 @@ function marathonOrientationTemplate(item, preparationOverride = null) {
   </section>`;
 }
 
+function bookmakerWindowIdentity(preparation) {
+  return {
+    preparationId: String(preparation?.preparationId ?? ''),
+    bookmakerSlug: String(preparation?.bookmakerSlug ?? '').toLowerCase(),
+    providerEventId: String(preparation?.providerEventId ?? ''),
+    marketId: String(preparation?.marketId ?? ''),
+    homeTeam: String(preparation?.homeTeam ?? ''),
+    awayTeam: String(preparation?.awayTeam ?? ''),
+    normalizedHomeTeam: String(preparation?.normalizedTeams?.home ?? ''),
+    normalizedAwayTeam: String(preparation?.normalizedTeams?.away ?? ''),
+    phase: String(preparation?.phase ?? ''),
+    startsAt: String(preparation?.startsAt ?? ''),
+    polymarketEventId: String(preparation?.polymarketEventId ?? ''),
+    polymarketMarketId: String(preparation?.polymarketMarketId ?? ''),
+    orientationObservationIds: [...new Set((preparation?.orientations ?? [])
+      .map((row) => String(row.observationId ?? ''))
+      .filter(Boolean))]
+      .sort()
+  };
+}
+
+function bookmakerWindowTemplate(preparation) {
+  if (!preparation) return '';
+  const link = preparation.bookmakerLink ?? { url: null, specificity: 'UNAVAILABLE' };
+  const pending = state.pendingWindowConfirmation;
+  const confirming = pending?.preparationId === preparation.preparationId;
+  const acknowledgement = preparation.bookmakerWindowAcknowledgement;
+
+  if (preparation.orientationVerified !== true) {
+    return `<section class="workspace-card bookmaker-window-card">
+      <div class="section-head"><h3>BOOKMAKER WINDOW</h3><span>WAITING FOR ORIENTATION</span></div>
+      <p class="workspace-note">Verify the event-specific W1/W2 mapping before confirming that a bookmaker window is ready.</p>
+    </section>`;
+  }
+
+  if (preparation.bookmakerWindowPrepared === true) {
+    return `<section class="workspace-card bookmaker-window-card">
+      <div class="section-head"><h3>BOOKMAKER WINDOW</h3><span>READY — EVENT-SPECIFIC</span></div>
+      <div class="workspace-kv">
+        <span>Bookmaker <b>${escapeHtml(preparation.bookmaker ?? preparation.bookmakerSlug ?? '—')}</b></span>
+        <span>Provider event <b>${escapeHtml(preparation.providerEventId ?? '—')}</b></span>
+        <span>Market <b>${escapeHtml(preparation.marketId ?? '—')}</b></span>
+        <span>Acknowledgement <b>${escapeHtml(acknowledgement?.id ?? 'RECORDED')}</b></span>
+        <span>Confirmed at <b>${acknowledgement?.acknowledgedAt ? escapeHtml(formatClock(acknowledgement.acknowledgedAt)) : '—'}</b></span>
+      </div>
+      <p class="workspace-note">Valid only for this exact bookmaker, provider event, canonical market, participant pair, phase, start time, and matched Polymarket identity.</p>
+    </section>`;
+  }
+
+  return `<section class="workspace-card bookmaker-window-card">
+    <div class="section-head"><h3>BOOKMAKER WINDOW</h3><span>NOT PREPARED</span></div>
+    <p class="workspace-note">Opening a link never marks the window ready. Confirm only after the exact event and market are visible for manual placement.</p>
+    <div class="orientation-actions">
+      ${link.url ? `<a class="action-button" href="${escapeHtml(link.url)}" target="_blank" rel="noopener noreferrer">${bookmakerLinkLabel(link)}</a>` : '<button class="action-button" disabled>BOOKMAKER UNAVAILABLE</button>'}
+      <button class="primary-button" data-window-stage data-preparation="${escapeHtml(preparation.preparationId)}">MARK WINDOW READY</button>
+    </div>
+    ${confirming ? `<div class="workspace-reason">
+      <b>CONFIRM EXACT BOOKMAKER WINDOW</b>
+      <p>Bookmaker: ${escapeHtml(preparation.bookmaker ?? preparation.bookmakerSlug ?? '—')}<br>
+      Event: ${escapeHtml(preparation.homeTeam ?? '—')} vs ${escapeHtml(preparation.awayTeam ?? '—')}<br>
+      Provider event: ${escapeHtml(preparation.providerEventId ?? '—')}<br>
+      Market: ${escapeHtml(preparation.marketId ?? '—')}</p>
+      <p>I confirm that this exact bookmaker event and market are open and ready for manual placement.</p>
+      <div class="orientation-actions">
+        <button class="primary-button" data-window-confirm>CONFIRM WINDOW READY</button>
+        <button class="action-button" data-window-cancel>CANCEL</button>
+      </div>
+    </div>` : ''}
+  </section>`;
+}
+
 function workspaceSizingTemplate(item) {
   const available = item.sizingPreviewAvailable === true;
   if (!available) return `<div class="workspace-unavailable">${escapeHtml(item.sizingPreviewUnavailableReason ?? item.reason ?? 'Sizing unavailable: required FX or liquidity data is missing.')}</div>`;
@@ -1279,6 +1347,9 @@ function bindWorkspaceDetailActions() {
   document.querySelectorAll('[data-orientation-select]').forEach((button) => button.addEventListener('click', () => stageMarketWatchOrientation(button.dataset.id, button.dataset.choice, button.dataset.opportunity, button.dataset.preparation)));
   document.querySelectorAll('[data-orientation-confirm]').forEach((button) => button.addEventListener('click', confirmMarketWatchOrientation));
   document.querySelectorAll('[data-orientation-cancel]').forEach((button) => button.addEventListener('click', () => { state.pendingOrientationConfirmation = null; renderWorkspace(filteredOpportunities()); }));
+  document.querySelectorAll('[data-window-stage]').forEach((button) => button.addEventListener('click', () => stageBookmakerWindow(button.dataset.preparation)));
+  document.querySelectorAll('[data-window-confirm]').forEach((button) => button.addEventListener('click', confirmBookmakerWindow));
+  document.querySelectorAll('[data-window-cancel]').forEach((button) => button.addEventListener('click', () => { state.pendingWindowConfirmation = null; renderWorkspace(filteredOpportunities()); }));
 }
 
 function eventOrientationIdentity(event) {
@@ -1442,6 +1513,51 @@ async function confirmMarketWatchOrientation() {
       'Event-specific orientation evidence saved. Other safety gates remain active.'
     );
   } catch (error) {
+    showToast(error.message, true);
+  }
+}
+
+function stageBookmakerWindow(preparationId) {
+  const preparation = state.preparationEvents.find(
+    (candidate) => String(candidate.preparationId) === String(preparationId)
+  );
+  if (!preparation) return showToast('Exact preparation is no longer available.', true);
+  if (preparation.orientationVerified !== true) return showToast('Verify event-specific orientation before preparing the bookmaker window.', true);
+  if (preparation.bookmakerWindowPrepared === true) return showToast('This exact bookmaker window is already prepared.');
+  state.pendingWindowConfirmation = {
+    preparationId: preparation.preparationId,
+    expectedIdentity: bookmakerWindowIdentity(preparation)
+  };
+  renderWorkspace(filteredOpportunities());
+}
+
+async function confirmBookmakerWindow() {
+  const pending = state.pendingWindowConfirmation;
+  const preparation = pending && state.preparationEvents.find(
+    (candidate) => String(candidate.preparationId) === String(pending.preparationId)
+  );
+  if (!pending || !preparation || preparation.orientationVerified !== true
+    || JSON.stringify(bookmakerWindowIdentity(preparation)) !== JSON.stringify(pending.expectedIdentity)) {
+    state.pendingWindowConfirmation = null;
+    renderWorkspace(filteredOpportunities());
+    return showToast('Event identity changed. Bookmaker window was not prepared.', true);
+  }
+  try {
+    await api('/api/preparation/window', {
+      method: 'POST',
+      body: JSON.stringify({
+        preparationId: pending.preparationId,
+        prepared: true,
+        operatorConfirmed: true,
+        expectedIdentity: pending.expectedIdentity
+      })
+    });
+    state.pendingWindowConfirmation = null;
+    await refreshPreparation();
+    showToast('Exact event-specific bookmaker window confirmed. Other safety gates remain active.');
+  } catch (error) {
+    state.pendingWindowConfirmation = null;
+    await refreshPreparation().catch(() => {});
     showToast(error.message, true);
   }
 }

@@ -152,3 +152,58 @@ test('event orientation endpoint remains PAPER-only and cannot prepare the bookm
   assert.doesNotMatch(route, /acknowledgeWindow|bookmakerWindowPrepared\s*=\s*true/);
   assert.match(source, /OPERATOR_CONFIRMATION_REQUIRED/);
 });
+
+test('bookmaker window uses a two-step exact preparation confirmation', async () => {
+  const app = await readFile(new URL('web/app.js', new URL('../', import.meta.url)), 'utf8');
+  const stage = app.slice(app.indexOf('function stageBookmakerWindow'), app.indexOf('async function confirmBookmakerWindow'));
+  assert.match(stage, /orientationVerified !== true/);
+  assert.match(stage, /expectedIdentity: bookmakerWindowIdentity\(preparation\)/);
+  assert.doesNotMatch(stage, /\/api\/preparation\/window/, 'the first click must not persist readiness');
+
+  const confirm = app.slice(app.indexOf('async function confirmBookmakerWindow'), app.indexOf('async function verifyMarathonOrientation'));
+  assert.match(confirm, /bookmakerWindowIdentity\(preparation\)/);
+  assert.match(confirm, /JSON\.stringify\(pending\.expectedIdentity\)/);
+  assert.match(confirm, /\/api\/preparation\/window/);
+  assert.match(confirm, /operatorConfirmed: true/);
+  assert.match(confirm, /expectedIdentity: pending\.expectedIdentity/);
+});
+
+test('bookmaker window identity is exact and opening a link cannot mark it prepared', async () => {
+  const app = await readFile(new URL('web/app.js', new URL('../', import.meta.url)), 'utf8');
+  const identity = app.slice(app.indexOf('function bookmakerWindowIdentity'), app.indexOf('function bookmakerWindowTemplate'));
+  for (const field of ['preparationId', 'bookmakerSlug', 'providerEventId', 'marketId', 'homeTeam', 'awayTeam',
+    'normalizedHomeTeam', 'normalizedAwayTeam', 'phase', 'startsAt', 'polymarketEventId', 'polymarketMarketId', 'orientationObservationIds']) {
+    assert.match(identity, new RegExp(field));
+  }
+  const template = app.slice(app.indexOf('function bookmakerWindowTemplate'), app.indexOf('function workspaceSizingTemplate'));
+  assert.match(template, /WAITING FOR ORIENTATION/);
+  assert.match(template, /MARK WINDOW READY/);
+  assert.match(template, /CONFIRM WINDOW READY/);
+  assert.match(template, /READY — EVENT-SPECIFIC/);
+  assert.match(template, /target="_blank"/);
+  assert.doesNotMatch(template, /onclick=.*preparation\/window/);
+});
+
+test('bookmaker window endpoint remains PAPER-scoped and cannot enable execution', async () => {
+  const source = await readFile(new URL('app/main.js', new URL('../', import.meta.url)), 'utf8');
+  const start = source.indexOf("pathname === '/api/preparation/window'");
+  const end = source.indexOf("pathname === '/api/diagnostics/operator-timing'", start);
+  const route = source.slice(start, end);
+  assert.match(route, /operatorConfirmed: payload\.operatorConfirmed === true/);
+  assert.match(route, /expectedIdentity: payload\.expectedIdentity/);
+  assert.match(route, /operatorAcknowledgementOnly: true/);
+  assert.match(route, /executionEnabled: false/);
+});
+
+test('prepared window removes only its own blocker and leaves all other gates active', async () => {
+  const app = await readFile(new URL('web/app.js', new URL('../', import.meta.url)), 'utf8');
+  const blockers = app.slice(app.indexOf('const selectedBlockers = []'), app.indexOf('const selectedStatus = watchStatus'));
+  assert.match(blockers, /bookmakerFresh !== true[\s\S]*BOOKMAKER QUOTE STALE/);
+  assert.match(blockers, /polymarketFresh !== true[\s\S]*POLYMARKET DATA STALE/);
+  assert.match(blockers, /orientationVerified !== true[\s\S]*ORIENTATION NOT VERIFIED/);
+  assert.match(blockers, /bookmakerWindowPrepared !== true[\s\S]*BOOKMAKER WINDOW NOT PREPARED/);
+  assert.match(blockers, /opportunityPreview\.blockers/);
+  const actionability = app.slice(app.indexOf('const selectedActionable ='), app.indexOf('const economics = selectedActionable'));
+  assert.match(actionability, /opportunityPreview\.actionable === true/);
+  assert.match(actionability, /bookmakerWindowPrepared === true/);
+});

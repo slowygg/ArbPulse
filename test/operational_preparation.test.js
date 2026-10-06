@@ -47,5 +47,7 @@ test('preparation UI states exact W1/W2 choices and homepage limitation without 
   const html = renderPreparationQueue({ events: [e], prominent: [e], matchedLiveEvents: 1, preparedLiveEvents: 0, preparedCoveragePct: 0 });
   assert.match(html, /W1 = Alpha \/ W2 = Beta/); assert.match(html, /W1 = Beta \/ W2 = Alpha/);
   assert.match(html, /Homepage does not open the event/); assert.match(html, /0\/1/);
+  assert.match(html, /WAITING FOR ORIENTATION/);
+  assert.doesNotMatch(html, /data-preparation-window/);
   assert.doesNotMatch(html, /VERIFIED FOR THIS EVENT ONLY/);
 });
