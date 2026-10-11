@@ -213,6 +213,10 @@ test('assisted canary keeps PAPER simulation and separately confirms an exact re
   const markup = app.slice(app.indexOf('function assistedCanaryMarkup'), app.indexOf('function bindAssistedCanaryActions'));
   assert.match(markup, /Stake accepted, RUB/);
   assert.match(markup, /Odds accepted/);
+  assert.match(markup, /PAPER DRILL — no bookmaker bet is placed/);
+  assert.match(markup, /Simulated accepted stake, RUB/);
+  assert.match(markup, /Simulated accepted odds/);
+  assert.match(markup, /SIMULATE BOOK ACCEPTED EXACT/);
   assert.match(markup, /CONFIRM BOOK ACCEPTED/);
   assert.match(markup, /BOOK REJECTED/);
   assert.match(markup, /Recalculated PM shares \/ cost/);

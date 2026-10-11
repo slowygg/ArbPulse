@@ -211,6 +211,12 @@ test('F-H rehearsal simulation adapter reaches full fill without any real connec
   assert.ok(Number.isFinite(f.engine.status().current.timings.preflightAt));
   assert.ok(Number.isFinite(f.engine.status().current.timings.operatorClickAt));
   assert.ok(Number.isFinite(f.engine.status().current.timings.pmRevalidationLatencyMs));
+  assert.equal(f.engine.status().current.acceptedBookmaker.synthetic, true);
+  assert.equal(f.engine.status().current.acceptedBookmaker.paperSimulationOnly, true);
+  assert.ok(Number.isFinite(f.engine.status().current.timings.bookAcceptedMonotonicAt));
+  assert.ok(Number.isFinite(f.engine.status().current.timings.pmTicketCreatedMonotonicAt));
+  assert.ok(Number.isFinite(f.engine.status().current.timings.paperHedgeConfirmedMonotonicAt));
+  assert.ok(Number.isFinite(f.engine.status().current.timings.paperPmFillMonotonicAt));
   assert.ok(f.events.some((event) => event.type === 'PM_ORDER_RESULT' && event.payload.finalStatus === 'FILLED'));
 
   assert.throws(() => fixture({ simulationAdapter: { kind: 'REAL_CONNECTOR', execute() {} } }), /PAPER_SIMULATION_ADAPTER_REQUIRED/);

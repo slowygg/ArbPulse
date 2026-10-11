@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { performance } from 'node:perf_hooks';
 import { calculateArbitrage, calculateFixedBookmakerHedge } from '../arbitrage/calculator.js';
 import { calculateVwap } from '../arbitrage/vwap.js';
 
@@ -155,6 +156,7 @@ export class AssistedCanaryEngine {
     evidenceHealthy,
     record = () => false,
     now = () => Date.now(),
+    monotonicNow = () => performance.now(),
     idFactory = (prefix, at) => `${prefix}-${at}-${Math.random().toString(16).slice(2, 10)}`,
     simulationAdapter = new PaperCanarySimulationAdapter(),
     realAdapter = null,
@@ -171,6 +173,7 @@ export class AssistedCanaryEngine {
     this.evidenceHealthy = evidenceHealthy ?? (() => false);
     this.record = record;
     this.now = now;
+    this.monotonicNow = monotonicNow;
     this.idFactory = idFactory;
     if (simulationAdapter?.kind !== 'PAPER_SIMULATION' || typeof simulationAdapter.execute !== 'function') {
       throw new Error('PAPER_SIMULATION_ADAPTER_REQUIRED');
@@ -295,7 +298,7 @@ export class AssistedCanaryEngine {
     return { ok: false, error: reason, status: this.status() };
   }
 
-  preflight({ shadowId, displayedOdds, readyDisplayedAt = null } = {}) {
+  preflight({ shadowId, displayedOdds, readyDisplayedAt = null, operatorTiming = null } = {}) {
     if (!this.isOperationalMode()) return this.reject(this.rehearsalEnabled ? 'REHEARSAL_DISABLED_OR_UNSAFE' : 'ASSISTED_CANARY_DISABLED_OR_UNSAFE');
     if (this.realCanaryConfigured() && !this.realCanaryAdmitted()) return this.reject(this.status().realPmHedge.blocker ?? 'REAL_PM_CANARY_NOT_READY');
     if (this.unresolvedExposure) return this.reject('UNRESOLVED_EXPOSURE');
@@ -307,6 +310,7 @@ export class AssistedCanaryEngine {
 
     this.attempts += 1;
     const at = this.now();
+    const monotonicAt = this.monotonicNow();
     const readyAt = finite(readyPlan.T_READY_TO_ACT ?? readyPlan.createdAt ?? readyPlan.preparedAt) ?? at;
     const requestedDisplayedAt = finite(readyDisplayedAt);
     const displayedAt = requestedDisplayedAt !== null && requestedDisplayedAt >= readyAt && requestedDisplayedAt <= at ? requestedDisplayedAt : at;
@@ -323,12 +327,33 @@ export class AssistedCanaryEngine {
       realOrders: 0,
       automaticRetries: false,
       evidence: {},
-      timings: { readyAt, readyDisplayedAt: displayedAt, preflightAt: at, readyToPreflightMs: at - displayedAt }
+      timings: {
+        readyAt,
+        opportunityDetectedAt: readyAt,
+        readyIssuedAt: finite(readyPlan.createdAt) ?? readyAt,
+        readyDisplayedAt: displayedAt,
+        preflightAt: at,
+        opportunityToReadyIssuedMs: Number.isFinite(operatorTiming?.T_PLAN_READY_MONOTONIC)
+          && Number.isFinite(operatorTiming?.T_SIGNAL_MONOTONIC)
+          ? operatorTiming.T_PLAN_READY_MONOTONIC - operatorTiming.T_SIGNAL_MONOTONIC : null,
+        readyIssuedToDisplayedMs: Number.isFinite(operatorTiming?.T_READY_DISPLAYED_MONOTONIC)
+          && Number.isFinite(operatorTiming?.T_PLAN_READY_MONOTONIC)
+          ? operatorTiming.T_READY_DISPLAYED_MONOTONIC - operatorTiming.T_PLAN_READY_MONOTONIC : null,
+        readyDisplayedToPreflightMs: Number.isFinite(operatorTiming?.T_READY_DISPLAYED_MONOTONIC)
+          ? monotonicAt - operatorTiming.T_READY_DISPLAYED_MONOTONIC : null,
+        readyToPreflightMs: Number.isFinite(operatorTiming?.T_READY_DISPLAYED_MONOTONIC)
+          ? monotonicAt - operatorTiming.T_READY_DISPLAYED_MONOTONIC : null,
+        bookmakerLinkOpenedMonotonicAt: Number.isFinite(operatorTiming?.T_BOOKMAKER_OPEN_ACTION_MONOTONIC)
+          ? operatorTiming.T_BOOKMAKER_OPEN_ACTION_MONOTONIC : null,
+        preflightMonotonicAt: monotonicAt,
+        readyAtMonotonic: monotonicAt - Math.max(0, at - readyAt)
+      }
     };
     this.transition('PREFLIGHT');
 
     const remainingReadyMs = finite(readyPlan.expiresAt) - at;
     this.current.timings.remainingReadyAtPreflightMs = remainingReadyMs;
+    this.current.timings.readyRemainingAtPreflightMonotonicMs = Math.max(0, remainingReadyMs);
     if (!(remainingReadyMs >= ASSISTED_CANARY_LIMITS.minReadyRemainingMs)) return this.abort('READY_VALIDITY_TOO_SHORT', { remainingReadyMs });
     const displayed = finite(displayedOdds);
     if (!(displayed >= Number(readyPlan.bookmakerOdds))) return this.abort('DISPLAYED_ODDS_BELOW_PLAN', { displayedOdds: displayed, plannedOdds: readyPlan.bookmakerOdds });
@@ -404,22 +429,36 @@ export class AssistedCanaryEngine {
     if (!this.current || this.current.canaryId !== canaryId) return this.reject('CANARY_NOT_FOUND');
     if (this.current.state !== 'BOOK_PENDING') return this.reject('INVALID_STATE');
     const acknowledgedAt = this.now();
+    const acknowledgedMonotonicAt = this.monotonicNow();
+    const synthetic = this.current.rehearsal === true;
     this.current.timings.operatorClickAt = acknowledgedAt;
     this.current.timings.bookAcceptedAt = acknowledgedAt;
     this.current.timings.preflightToBookAcceptedMs = acknowledgedAt - this.current.timings.preflightAt;
     this.current.timings.totalOperatorReactionMs = acknowledgedAt - this.current.timings.readyDisplayedAt;
     this.current.timings.remainingReadyAtBookAcceptedMs = this.current.plan.readyExpiresAt - acknowledgedAt;
+    this.current.timings.bookAcceptedMonotonicAt = acknowledgedMonotonicAt;
+    this.current.timings.readyRemainingAtBookAcceptedMonotonicMs = Math.max(0,
+      (this.current.timings.readyRemainingAtPreflightMonotonicMs ?? 0)
+      - (acknowledgedMonotonicAt - this.current.timings.preflightMonotonicAt));
+    this.current.timings.bookmakerLinkToAcceptedMs = Number.isFinite(this.current.timings.bookmakerLinkOpenedMonotonicAt)
+      ? acknowledgedMonotonicAt - this.current.timings.bookmakerLinkOpenedMonotonicAt : null;
+    this.current.timings.readyDisplayedToBookAcceptedMs = Number.isFinite(this.current.timings.readyDisplayedToPreflightMs)
+      ? this.current.timings.readyDisplayedToPreflightMs + (acknowledgedMonotonicAt - this.current.timings.preflightMonotonicAt) : null;
     const stakeRub = finite(actualStake);
     const odds = finite(actualOdds);
     const accepted = {
       stakeRub,
       odds,
       outcome: this.current.plan.bookmakerOutcome,
+      synthetic,
+      paperSimulationOnly: synthetic,
       operatorDisplayedOddsAtPreflight: this.current.plan.operatorDisplayedOddsAtPreflight,
       acknowledgedAt
     };
     this.transition('BOOK_ACCEPTED_REPORTED', { acceptedBookmaker: accepted });
-    const acknowledgementEvidence = this.emit('BOOK_OPERATOR_ACK', { ...this.current.evidence, at: acknowledgedAt, path: 'ACTUAL_TERMS_REPORTED' });
+    const acknowledgementEvidence = this.emit('BOOK_OPERATOR_ACK', { ...this.current.evidence, at: acknowledgedAt,
+      path: synthetic ? 'SIMULATED_ACCEPTED_TERMS_REPORTED' : 'ACTUAL_TERMS_REPORTED',
+      synthetic, paperSimulationOnly: synthetic, timings: this.current.timings });
     const acceptedEvidence = this.emit('BOOK_ACCEPTED_REPORTED', { ...this.current.evidence, ...accepted });
     if (!acknowledgementEvidence?.eventId || !acceptedEvidence?.eventId) {
       return this.expose('CRITICAL_EVIDENCE_WRITE_FAILED', { bookmaker: accepted, polymarket: { filledShares: 0 } }, 'CANARY_PARTIAL');
@@ -452,12 +491,14 @@ export class AssistedCanaryEngine {
 
   revalidateAfterBookAcceptance() {
     const startedAt = this.now();
+    const startedMonotonicAt = this.monotonicNow();
     const block = (reason, detail = {}) => this.expose(reason, {
       bookmaker: this.current.acceptedBookmaker,
       polymarket: { filledShares: 0 },
       ...detail
     }, 'CANARY_PARTIAL');
     this.current.timings.pmRevalidationStartedAt = startedAt;
+    this.current.timings.pmRevalidationStartedMonotonicAt = startedMonotonicAt;
     const health = this.getProviderHealth();
     if (!providerOnline(health.bookmaker) || !providerOnline(health.polymarket)) return block('PROVIDER_DISCONNECT', { health });
     if (!this.evidenceHealthy()) return block('CRITICAL_EVIDENCE_UNAVAILABLE');
@@ -492,10 +533,13 @@ export class AssistedCanaryEngine {
     const hedgeEvidence = this.emit('HEDGE_RECALCULATED', { ...this.current.evidence, bookmaker: this.current.acceptedBookmaker, hedge });
     if (!hedgeEvidence?.eventId) return block('CRITICAL_EVIDENCE_WRITE_FAILED', { hedge });
     const completedAt = this.now();
+    const completedMonotonicAt = this.monotonicNow();
     this.current.timings.pmRevalidatedAt = completedAt;
-    this.current.timings.bookAcceptedToPmRevalidatedMs = completedAt - this.current.acceptedBookmaker.acknowledgedAt;
-    this.current.timings.pmRevalidationLatencyMs = completedAt - startedAt;
+    this.current.timings.pmRevalidatedMonotonicAt = completedMonotonicAt;
+    this.current.timings.bookAcceptedToPmRevalidatedMs = completedMonotonicAt - this.current.timings.bookAcceptedMonotonicAt;
+    this.current.timings.pmRevalidationLatencyMs = completedMonotonicAt - startedMonotonicAt;
     const latencyMs = completedAt - this.current.acceptedBookmaker.acknowledgedAt;
+    this.current.timings.bookAcceptanceToPmValidationStartMs = startedMonotonicAt - this.current.timings.bookAcceptedMonotonicAt;
     if (latencyMs > ASSISTED_CANARY_LIMITS.maxBookToPmMs) return block('BOOK_TO_PM_TIMEOUT', { latencyMs });
     const ticketExpiresAt = Math.min(completedAt + ASSISTED_CANARY_LIMITS.maxBookToPmMs, sourceTimestamp(snapshot, 'polymarket') + ASSISTED_CANARY_LIMITS.maxSourceAgeMs);
     const remainingTicketMs = ticketExpiresAt - completedAt;
@@ -531,6 +575,12 @@ export class AssistedCanaryEngine {
     this.current.timings.pmRevalidatedToTicketMs = completedAt - this.current.timings.pmRevalidatedAt;
     this.current.timings.ticketCreationLatencyMs = completedAt - startedAt;
     this.current.timings.remainingReadyAtTicketMs = this.current.plan.readyExpiresAt - completedAt;
+    this.current.timings.pmTicketCreatedMonotonicAt = completedMonotonicAt;
+    this.current.timings.readyRemainingAtTicketMonotonicMs = Math.max(0,
+      (this.current.timings.readyRemainingAtPreflightMonotonicMs ?? 0)
+      - (completedMonotonicAt - this.current.timings.preflightMonotonicAt));
+    this.current.timings.pmTicketRemainingAtCreationMs = remainingTicketMs;
+    this.current.timings.executableRoiAtPaperConfirmationPct = this.current.rehearsal ? hedge.executableGuaranteedRoiPct : null;
     this.transition('PM_REVALIDATED', { pmTicket: ticket });
     const ticketEvidence = this.emit('PM_REVALIDATED', { ...this.current.evidence, ...ticket });
     if (!ticketEvidence?.eventId) return block('CRITICAL_EVIDENCE_WRITE_FAILED', { ticket });
@@ -823,6 +873,13 @@ export class AssistedCanaryEngine {
   simulatePmExecution(canaryId, outcome) {
     if (!this.current || this.current.canaryId !== canaryId) return this.reject('CANARY_NOT_FOUND');
     if (this.current.rehearsal !== true || !this.rehearsalAdmitted()) return this.reject('PAPER_REHEARSAL_REQUIRED');
+    const confirmedMonotonicAt = this.monotonicNow();
+    this.current.timings.paperHedgeConfirmedAt = this.now();
+    this.current.timings.paperHedgeConfirmedMonotonicAt = confirmedMonotonicAt;
+    this.current.timings.pmTicketRemainingAtPaperConfirmationMs = Math.max(0,
+      (this.current.timings.pmTicketRemainingAtCreationMs ?? 0)
+      - (confirmedMonotonicAt - this.current.timings.pmTicketCreatedMonotonicAt));
+    this.current.timings.executableRoiAtPaperConfirmationPct = this.current.pmTicket?.executableRoiPct ?? null;
     const result = this.simulationAdapter.execute(clone(this.current.pmTicket), outcome);
     return this.simulatePmResult(canaryId, result);
   }
@@ -832,6 +889,7 @@ export class AssistedCanaryEngine {
     if (this.current.orderIntent) return this.reject('DUPLICATE_PM_SUBMISSION_BLOCKED');
     if (this.current.state !== 'PM_REVALIDATED') return this.reject('INVALID_STATE');
     const now = this.now();
+    const fillMonotonicAt = this.monotonicNow();
     if (now >= this.current.pmTicket.expiresAt) return this.expose('TICKET_EXPIRED', { bookmaker: this.current.acceptedBookmaker, polymarket: { filledShares: 0 } });
     const normalized = String(status ?? '').toUpperCase();
     const intent = {
@@ -860,6 +918,13 @@ export class AssistedCanaryEngine {
       remainingShares: Math.max(0, requested - filled),
       resultAt: this.now()
     };
+    result.paperSimulationOnly = true;
+    this.current.timings.paperPmFillAt = result.resultAt;
+    this.current.timings.paperPmFillMonotonicAt = fillMonotonicAt;
+    this.current.timings.operatorConfirmationToPaperFillMs = fillMonotonicAt - this.current.timings.paperHedgeConfirmedMonotonicAt;
+    this.current.timings.pmTicketRemainingAtPaperFillMs = Math.max(0,
+      (this.current.timings.pmTicketRemainingAtPaperConfirmationMs ?? 0)
+      - this.current.timings.operatorConfirmationToPaperFillMs);
     const resultEvidence = this.emit('PM_ORDER_RESULT', { ...this.current.evidence, ...result });
     if (!resultEvidence?.eventId) return this.expose('PM_STATUS_UNKNOWN', { bookmaker: this.current.acceptedBookmaker, polymarket: { ...result, finalStatus: 'UNKNOWN_EVIDENCE_WRITE' } });
     result.evidenceId = resultEvidence.eventId;
@@ -873,7 +938,7 @@ export class AssistedCanaryEngine {
     if (normalized === 'FILLED' && filled >= requested - 1e-7) {
       this.transition('PM_FILLED', { pmOrderResult: result });
       this.transition('SETTLEMENT_PENDING');
-      this.emit('CANARY_COMPLETE', { ...this.current.evidence, ...result, state: 'SETTLEMENT_PENDING', paperSimulationOnly: true });
+      this.emit('CANARY_COMPLETE', { ...this.current.evidence, ...result, state: 'SETTLEMENT_PENDING', syntheticBookmakerAcceptance: true, paperSimulationOnly: true, timings: this.current.timings });
       return { ok: true, status: this.status() };
     }
     if (normalized === 'PARTIAL' || (filled > 0 && filled < requested - 1e-7)) {

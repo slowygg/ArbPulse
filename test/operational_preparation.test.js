@@ -30,15 +30,34 @@ test('explicit two-team observation applies before edge; exact bookmaker/event/m
 });
 
 test('operator timings are correlated, bounded, first-action-only and do not mix client clocks', () => {
-  let now = 1100; const t = new OperatorTiming({ now: () => now, maxSamples: 2 });
-  t.record('S1', 1000, 'T_TERMINAL_RENDERED'); now = 1200; t.record('S1', 1000, 'T_TERMINAL_RENDERED');
-  now = 1500; t.record('S1', 1000, 'T_PREPARE_TRADE'); now = 1510;
+  let now = 1100, mono = 1000; const t = new OperatorTiming({ now: () => now, monotonicNow: () => mono, maxSamples: 2 });
+  t.record('S1', 1000, 'T_TERMINAL_RENDERED'); now = 1200; mono = 1100; t.record('S1', 1000, 'T_TERMINAL_RENDERED');
+  now = 1500; mono = 1400; t.record('S1', 1000, 'T_PREPARE_TRADE'); now = 1510; mono = 1410;
   t.record('S1', 1000, 'T_PLAN_READY', { systemPreparationLatencyMs: 10 });
   const s = t.report().samples[0];
   assert.equal(s.signalToTerminalMs, 100); assert.equal(s.operatorReactionIncludingTransportMs, 400); assert.equal(s.systemPreparationLatencyMs, 10);
+  assert.ok(Number.isFinite(s.T_SIGNAL_MONOTONIC)); assert.ok(Number.isFinite(s.T_PLAN_READY_MONOTONIC));
   assert.equal(t.record('S1', 1100, 'T_PLAN_READY'), null);
   t.record('S2', 1000, 'T_TERMINAL_RENDERED'); t.record('S3', 1000, 'T_TERMINAL_RENDERED');
   assert.equal(t.report().samples.length, 2);
+});
+
+test('paper operator drill reports monotonic latency and leaves empty metrics unavailable', () => {
+  const timing = new OperatorTiming({ now: () => 10_000, monotonicNow: () => 500 });
+  assert.equal(timing.report().paperOperatorDrill.medianHumanExecutionLatencyMs, null);
+  timing.recordCanary({
+    canaryId: 'C1', shadowId: 'S1', rehearsal: true, state: 'SETTLEMENT_PENDING',
+    acceptedBookmaker: { synthetic: true },
+    pmOrderResult: { paperSimulationOnly: true },
+    timings: { bookmakerLinkToAcceptedMs: 820, executableRoiAtPaperConfirmationPct: 4.2 }
+  });
+  const report = timing.report().paperOperatorDrill;
+  assert.equal(report.attempts, 1);
+  assert.equal(report.medianHumanExecutionLatencyMs, 820);
+  assert.equal(report.p95HumanExecutionLatencyMs, 820);
+  assert.equal(report.successfulPaperHedgesPct, 100);
+  assert.equal(report.opportunitiesRetainingExecutableEdgePct, 100);
+  assert.equal(report.canarySamples[0].acceptedBookmakerSynthetic, true);
 });
 
 test('preparation UI states exact W1/W2 choices and homepage limitation without inferring orientation', () => {

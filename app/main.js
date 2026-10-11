@@ -611,7 +611,10 @@ async function handleApi(request, response, url) {
   }
   if (request.method === 'POST' && pathname === '/api/canary/preflight') {
     const payload = await readJson(request);
-    const result = assistedCanary.preflight({ shadowId: String(payload.shadowId ?? ''), displayedOdds: payload.displayedOdds, readyDisplayedAt: payload.readyDisplayedAt });
+    const shadowId = String(payload.shadowId ?? '');
+    const result = assistedCanary.preflight({ shadowId, displayedOdds: payload.displayedOdds,
+      readyDisplayedAt: payload.readyDisplayedAt, operatorTiming: operatorTiming.getSample(shadowId) });
+    operatorTiming.recordCanary(result.status?.current);
     return json(response, result.ok ? 200 : 409, result);
   }
   const canaryAction = pathname.match(/^\/api\/canary\/([^/]+)\/(book-accepted|book-accepted-exact|book-accepted-different|book-rejected|abort|simulate-pm|confirm-real-pm|reconcile)$/);
@@ -632,6 +635,7 @@ async function handleApi(request, response, url) {
       operatorConfirmed: payload.operatorConfirmed === true
     });
     else result = assistedCanary.reconcileSettlement(canaryId, payload.note);
+    operatorTiming.recordCanary(result.status?.current);
     return json(response, result.ok ? 200 : 409, result);
   }
   if (request.method === 'GET' && pathname === '/api/preparation') return json(response, 200, shadowEngine.preparationReport().events);
