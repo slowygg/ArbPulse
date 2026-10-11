@@ -292,6 +292,9 @@ evidenceJournal.start({
   health: { bookmaker: initialBookmakerStatus, polymarket: polymarketConnector.getStatus?.() ?? null },
   baseline: { apiSport: initialBookmakerStatus ? { restRequestsSession: initialBookmakerStatus.restRequestsSession ?? null, wsFrames: initialBookmakerStatus.wsFrames ?? null, wsOddsDeltas: initialBookmakerStatus.wsOddsDeltas ?? null } : null }
 });
+if (assistedCanary.realCanaryConfigured()) {
+  await assistedCanary.reconcileUnresolvedIntents();
+}
 const wsClients = new Set();
 const publicDirectory = resolve('web');
 let refreshInFlight = false;

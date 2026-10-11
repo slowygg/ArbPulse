@@ -20,6 +20,13 @@ export const ASSISTED_CANARY_LIMITS = Object.freeze({
 });
 
 const clone = (value) => value == null ? value : structuredClone(value);
+const stripSignedOrderMaterial = (value) => {
+  if (Array.isArray(value)) return value.map(stripSignedOrderMaterial);
+  if (!value || typeof value !== 'object') return value;
+  return Object.fromEntries(Object.entries(value)
+    .filter(([key]) => !['signedOrder', 'orderHashPayload', 'orderSignature', 'signature'].includes(key))
+    .map(([key, item]) => [key, stripSignedOrderMaterial(item)]));
+};
 const finite = (value) => value === null || value === undefined || value === '' ? null : Number.isFinite(Number(value)) ? Number(value) : null;
 const terminal = new Set(['CANARY_ABORT', 'CANARY_PARTIAL', 'CANARY_FAIL', 'SETTLEMENT_PENDING']);
 
@@ -235,7 +242,7 @@ export class AssistedCanaryEngine {
       limits: ASSISTED_CANARY_LIMITS,
       attempts: this.attempts,
       unresolvedExposure: clone(this.unresolvedExposure),
-      current: clone(this.current)
+      current: stripSignedOrderMaterial(this.current)
     };
   }
 
@@ -545,6 +552,14 @@ export class AssistedCanaryEngine {
     if (!finalCheck.pass) return this.reject(finalCheck.reason, finalCheck.detail ?? null);
 
     const ticket = this.current.pmTicket;
+    let prepared;
+    try { prepared = await this.realAdapter.prepare({ ticket: clone(ticket) }); }
+    catch (error) { return this.reject('POLYMARKET_ORDER_PREPARATION_FAILED', { message: String(error?.message ?? error).slice(0, 300) }); }
+    const postSigningCheck = this.validateCurrentRealTicket();
+    if (!postSigningCheck.pass) return this.reject(postSigningCheck.reason, postSigningCheck.detail ?? null);
+    if (!prepared?.signedOrder || !prepared?.orderHashPayload || !prepared?.preSubmitOrderHash) {
+      return this.reject('POLYMARKET_PRE_SUBMIT_IDENTITY_UNAVAILABLE');
+    }
     const intentId = this.idFactory('REAL-PM-INTENT', now);
     const intent = {
       intentId,
@@ -565,23 +580,51 @@ export class AssistedCanaryEngine {
       acceptedBookmaker: clone(this.current.acceptedBookmaker),
       createdAt: now,
       orderType: 'FAK',
+      status: 'SIGNED_NOT_SUBMITTED',
+      preSubmitOrderHash: prepared.preSubmitOrderHash,
+      signedOrder: clone(prepared.signedOrder),
+      orderHashPayload: clone(prepared.orderHashPayload),
+      orderProtocolVersion: prepared.protocolVersion,
+      orderChainId: prepared.chainId,
+      orderExchange: prepared.exchange,
+      orderMaker: prepared.maker,
+      orderFunder: prepared.funder ?? prepared.maker,
+      orderSigner: prepared.signer,
+      orderMakerAmount: prepared.makerAmount,
+      orderTakerAmount: prepared.takerAmount,
+      orderSalt: prepared.salt,
+      orderTimestamp: prepared.timestamp,
+      orderSignatureType: prepared.signatureType,
+      orderSignature: prepared.signature ?? prepared.signedOrder.signature,
       automaticRetry: false
     };
     let stored;
     try { stored = this.intentStore.create(intent); }
     catch { return this.expose('DURABLE_INTENT_WRITE_FAILED', { bookmaker: this.current.acceptedBookmaker, polymarket: { filledShares: 0 } }); }
     if (!stored.created) return this.resolveExistingIntent(stored.intent);
-    const intentEvidence = this.emit('REAL_PM_INTENT_CREATED', { ...this.current.evidence, ...intent, status: 'INTENT_CREATED' });
-    if (!intentEvidence?.eventId) return this.expose('CRITICAL_EVIDENCE_WRITE_FAILED', { bookmaker: this.current.acceptedBookmaker, polymarket: { filledShares: 0 }, intent });
+    const intentEvidence = this.emit('REAL_PM_INTENT_CREATED', {
+      ...this.current.evidence,
+      ...stripSignedOrderMaterial(intent),
+      status: 'SIGNED_NOT_SUBMITTED'
+    });
+    if (!intentEvidence?.eventId) return this.expose('CRITICAL_EVIDENCE_WRITE_FAILED', {
+      bookmaker: this.current.acceptedBookmaker,
+      polymarket: { filledShares: 0 },
+      intent: stripSignedOrderMaterial(intent)
+    });
     let submitting;
     try { submitting = this.intentStore.update(intentId, { status: 'SUBMITTING', evidenceId: intentEvidence.eventId }); }
-    catch { return this.expose('DURABLE_INTENT_WRITE_FAILED', { bookmaker: this.current.acceptedBookmaker, polymarket: { filledShares: 0 }, intent }); }
+    catch { return this.expose('DURABLE_INTENT_WRITE_FAILED', {
+      bookmaker: this.current.acceptedBookmaker,
+      polymarket: { filledShares: 0 },
+      intent: stripSignedOrderMaterial(intent)
+    }); }
     this.transition('PM_SUBMITTED', { orderIntent: submitting, evidenceIds: { ...this.current.evidenceIds, realPmIntent: intentEvidence.eventId } });
     this.emit('REAL_PM_SUBMITTING', { ...this.current.evidence, intentId, ticketId });
     this.current.realOrders += 1;
     let result = await this.realAdapter.submit({ intent: clone(submitting), ticket: clone(ticket) });
-    if (result.status === 'UNKNOWN') {
-      const withUnknown = this.intentStore.update(intentId, { status: 'UNKNOWN', orderId: result.orderId ?? null, result: clone(result) });
+    if (result.status === 'UNKNOWN' && !result.reconciliationStatus) {
+      const withUnknown = this.intentStore.update(intentId, { status: 'UNKNOWN', orderId: intent.preSubmitOrderHash, result: clone(result) });
       const reconciled = await this.realAdapter.reconcile(withUnknown);
       if (reconciled.status !== 'UNKNOWN') {
         result = reconciled;
@@ -632,6 +675,9 @@ export class AssistedCanaryEngine {
     if (['FILLED', 'PARTIAL', 'REJECTED'].includes(status)) {
       return { ok: status === 'FILLED', duplicate: true, result: clone(intent.result ?? intent), status: this.status(), error: status === 'FILLED' ? undefined : `PM_${status}` };
     }
+    if (status === 'SIGNED_NOT_SUBMITTED') {
+      return this.reject('SIGNED_ORDER_NOT_SUBMITTED_REQUIRES_OPERATOR_REVIEW', { intentId: intent.intentId });
+    }
     const result = await this.realAdapter.reconcile(intent);
     if (result.status === 'UNKNOWN') return this.reject('UNRESOLVED_PM_INTENT_REQUIRES_RECONCILIATION', { intentId: intent.intentId });
     this.emit('REAL_PM_RECONCILED', { ...this.current?.evidence, intentId: intent.intentId, result });
@@ -646,14 +692,20 @@ export class AssistedCanaryEngine {
     const outsideTicket = filled > 0 && (average === null || average > this.current.pmTicket.maxPrice + 1e-9
       || spend === null || spend > (this.current.pmTicket.maxSpendUsd ?? this.current.pmTicket.costUsd) + 0.000001);
     const completeFill = providerStatus === 'FILLED' && filled >= this.current.pmTicket.requestedShares - 1e-7;
-    const normalized = outsideTicket ? 'VIOLATION'
+    const normalized = providerStatus === 'VIOLATION' || outsideTicket ? 'VIOLATION'
       : completeFill ? 'FILLED'
         : providerStatus === 'PARTIAL' || filled > 0 ? 'PARTIAL'
           : providerStatus === 'REJECTED' ? 'REJECTED' : 'UNKNOWN';
-    const stored = this.intentStore.update(intentId, { status: normalized, providerStatus, orderId: result?.orderId ?? null, result: clone(result), terminalAt: this.now() });
+    const previousIntent = this.intentStore.get(intentId);
+    const stored = this.intentStore.update(intentId, { status: normalized, providerStatus,
+      orderId: result?.orderId ?? previousIntent?.preSubmitOrderHash ?? previousIntent?.orderId ?? null,
+      result: clone(result), terminalAt: this.now() });
     const resultEvidence = this.emit('REAL_PM_RESULT', { ...this.current.evidence, intentId, ...result, providerStatus, status: normalized });
     this.current.orderIntent = stored;
     if (!resultEvidence?.eventId) return this.expose('PM_STATUS_UNKNOWN', { bookmaker: this.current.acceptedBookmaker, polymarket: { ...result, finalStatus: 'UNKNOWN_EVIDENCE_WRITE' } });
+    if (providerStatus === 'VIOLATION') {
+      return this.expose('PM_ORDER_IDENTITY_VIOLATION', { bookmaker: this.current.acceptedBookmaker, polymarket: result });
+    }
     if (outsideTicket) {
       return this.expose('PM_FILL_OUTSIDE_TICKET', { bookmaker: this.current.acceptedBookmaker, polymarket: result });
     }
@@ -670,6 +722,34 @@ export class AssistedCanaryEngine {
     if (normalized === 'REJECTED') return this.expose('PM_REJECTED', { bookmaker: this.current.acceptedBookmaker, polymarket: result });
     this.emit('PM_UNKNOWN', { ...this.current.evidence, ...result });
     return this.expose('PM_STATUS_UNKNOWN', { bookmaker: this.current.acceptedBookmaker, polymarket: result });
+  }
+
+  async reconcileUnresolvedIntents() {
+    const rows = this.intentStore?.unresolved?.() ?? [];
+    const summary = { checked: 0, resolved: 0, unresolved: 0, results: [] };
+    for (const intent of rows) {
+      const status = String(intent?.status ?? '').toUpperCase();
+      if (!['SUBMITTING', 'UNKNOWN'].includes(status)) {
+        summary.unresolved += 1;
+        summary.results.push({ intentId: intent.intentId, status, action: 'NO_SUBMIT' });
+        continue;
+      }
+      summary.checked += 1;
+      const result = await this.realAdapter.reconcile(intent);
+      const normalized = String(result?.status ?? 'UNKNOWN').toUpperCase();
+      const durableStatus = ['FILLED', 'REJECTED', 'PARTIAL', 'VIOLATION'].includes(normalized) ? normalized : 'UNKNOWN';
+      this.intentStore.update(intent.intentId, {
+        status: durableStatus,
+        orderId: intent.preSubmitOrderHash ?? result?.orderId ?? intent.orderId ?? null,
+        result: clone(result),
+        reconciledAt: this.now()
+      });
+      this.emit('REAL_PM_RECONCILED', { intentId: intent.intentId, result, restartRecovery: true });
+      if (['FILLED', 'REJECTED'].includes(durableStatus)) summary.resolved += 1;
+      else summary.unresolved += 1;
+      summary.results.push({ intentId: intent.intentId, status: durableStatus, action: 'RECONCILED_ONLY' });
+    }
+    return summary;
   }
 
   simulatePmExecution(canaryId, outcome) {

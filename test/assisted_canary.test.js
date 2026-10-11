@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AssistedCanaryEngine, ASSISTED_CANARY_LIMITS, PaperCanarySimulationAdapter } from '../execution/assisted_canary.js';
@@ -66,7 +66,19 @@ function fixture(overrides = {}) {
 function realFixture(overrides = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'arbpulse-real-canary-'));
   const intentStore = overrides.intentStore ?? new CanaryIntentStore({ file: join(directory, 'intents.jsonl') });
-  const calls = { readiness: 0, submit: 0, reconcile: 0 };
+  const calls = { readiness: 0, prepare: 0, submit: 0, reconcile: 0 };
+  const preSubmitOrderHash = `0x${'11'.repeat(32)}`;
+  const prepared = {
+    preSubmitOrderHash,
+    signedOrder: { salt: '1', maker: '0x0000000000000000000000000000000000000001', signer: '0x0000000000000000000000000000000000000001',
+      tokenId: '1', makerAmount: '1000000', takerAmount: '2000000', side: 'BUY', signatureType: 0, timestamp: '1',
+      metadata: `0x${'00'.repeat(32)}`, builder: `0x${'00'.repeat(32)}`, orderType: 'FAK', signature: '0xsigned' },
+    orderHashPayload: { domain: { name: 'Polymarket CTF Exchange', version: '2', chainId: 137, verifyingContract: '0x0000000000000000000000000000000000000002' },
+      primaryType: 'Order', types: { Order: [] }, message: {} },
+    protocolVersion: '2', chainId: 137, exchange: '0x0000000000000000000000000000000000000002',
+    maker: '0x0000000000000000000000000000000000000001', signer: '0x0000000000000000000000000000000000000001',
+    makerAmount: '1000000', takerAmount: '2000000', salt: '1', timestamp: '1', signatureType: 0
+  };
   const adapter = overrides.realAdapter ?? {
     capabilities: () => ({ submissionSupported: true, reconciliationReady: true }),
     readiness: async () => {
@@ -76,11 +88,15 @@ function realFixture(overrides = {}) {
         allowanceReady: true, submissionSupported: true, reconciliationReady: true, blocker: null
       };
     },
+    prepare: async () => {
+      calls.prepare++;
+      return structuredClone(overrides.prepared ?? prepared);
+    },
     submit: async ({ intent, ticket }) => {
       calls.submit++;
       if (overrides.onSubmit) return overrides.onSubmit({ intent, ticket, intentStore });
       return overrides.submitResult ?? {
-        status: 'FILLED', orderId: 'ORDER-1', tradeIds: ['TRADE-1'],
+        status: 'FILLED', orderId: preSubmitOrderHash, tradeIds: ['TRADE-1'],
         filledShares: ticket.requestedShares, remainingShares: 0,
         averageFillPrice: ticket.vwap, actualSpendUsd: ticket.costUsd
       };
@@ -491,7 +507,8 @@ test('real PM requires PM_REVALIDATED state, an exact live ticket, and separate 
 test('durable intent is fsynced before one exact FAK adapter call and a full fill settles', async () => {
   let submitted;
   const f = realFixture({ onSubmit: ({ intent, ticket, intentStore }) => {
-    submitted = { intent, ticket, durable: intentStore.get(intent.intentId) };
+    submitted = { intent, ticket, durable: intentStore.get(intent.intentId),
+      durableTail: readFileSync(intentStore.file, 'utf8').trim().split(/\r?\n/).map((line) => JSON.parse(line)).at(-1) };
     return { status: 'FILLED', orderId: 'ORDER-FULL', tradeIds: ['TRADE-FULL'], filledShares: ticket.requestedShares,
       remainingShares: 0, averageFillPrice: ticket.vwap, actualSpendUsd: ticket.costUsd };
   } });
@@ -499,8 +516,14 @@ test('durable intent is fsynced before one exact FAK adapter call and a full fil
     const { canaryId, ticket } = readyRealFlow(f);
     const result = await f.engine.confirmRealPmHedge(canaryId, { ticketId: ticket.ticketId, operatorConfirmed: true });
     assert.equal(result.ok, true);
+    assert.equal(f.calls.prepare, 1);
     assert.equal(f.calls.submit, 1);
     assert.equal(submitted.durable.status, 'SUBMITTING');
+    assert.equal(submitted.durableTail.status, 'SUBMITTING');
+    assert.equal(submitted.durableTail.preSubmitOrderHash, submitted.intent.preSubmitOrderHash);
+    assert.equal(submitted.durable.preSubmitOrderHash, submitted.intent.preSubmitOrderHash);
+    assert.deepEqual(submitted.durable.signedOrder, submitted.intent.signedOrder);
+    assert.deepEqual(submitted.durable.orderHashPayload, submitted.intent.orderHashPayload);
     assert.equal(submitted.intent.orderType, 'FAK');
     assert.equal(submitted.ticket.tokenId, ticket.tokenId);
     assert.equal(submitted.ticket.requestedShares, ticket.requestedShares);
@@ -512,6 +535,20 @@ test('durable intent is fsynced before one exact FAK adapter call and a full fil
     assert.equal(f.engine.status().current.realOrders, 1);
     assert.ok(f.events.some((event) => event.type === 'REAL_PM_INTENT_CREATED'));
     assert.ok(f.events.some((event) => event.type === 'REAL_PM_RESULT'));
+  } finally { f.cleanup(); }
+});
+
+test('signed order payload is omitted from public status and ordinary evidence', async () => {
+  const f = realFixture();
+  try {
+    const { canaryId, ticket } = readyRealFlow(f);
+    await f.engine.confirmRealPmHedge(canaryId, { ticketId: ticket.ticketId, operatorConfirmed: true });
+    const statusJson = JSON.stringify(f.engine.status());
+    const eventsJson = JSON.stringify(f.events.filter((event) => event.type.startsWith('REAL_PM_')));
+    assert.equal(statusJson.includes('signedOrder'), false);
+    assert.equal(statusJson.includes('0xsigned'), false);
+    assert.equal(eventsJson.includes('signedOrder'), false);
+    assert.equal(eventsJson.includes('0xsigned'), false);
   } finally { f.cleanup(); }
 });
 
@@ -570,7 +607,7 @@ test('timeout with an order id reconciles once and never blindly resubmits', asy
   } finally { f.cleanup(); }
 });
 
-test('timeout without an order id stays unresolved and restart blocks another attempt', async () => {
+test('timeout always retains the pre-submit hash; restart reconciles it without another submit', async () => {
   const f = realFixture({ submitResult: { status: 'UNKNOWN', reason: 'TIMEOUT', orderId: null, filledShares: 0, actualSpendUsd: null } });
   try {
     const { canaryId, ticket } = readyRealFlow(f);
@@ -579,12 +616,16 @@ test('timeout without an order id stays unresolved and restart blocks another at
     assert.equal(f.calls.submit, 1);
     assert.equal(f.calls.reconcile, 1);
     assert.equal(f.intentStore.unresolved().length, 1);
+    assert.match(f.intentStore.unresolved()[0].orderId, /^0x[0-9a-f]{64}$/);
     const restartedStore = new CanaryIntentStore({ file: f.intentStore.file });
     assert.equal(restartedStore.unresolved().length, 1);
     const restarted = realFixture({ intentStore: restartedStore });
     try {
       assert.equal(restarted.engine.status().realPmHedge.blocker, 'UNRESOLVED_DURABLE_INTENT');
       assert.equal(restarted.engine.preflight({ shadowId: 'SHADOW-1', displayedOdds: 2.2 }).error, 'UNRESOLVED_DURABLE_INTENT');
+      const recovery = await restarted.engine.reconcileUnresolvedIntents();
+      assert.equal(recovery.checked, 1);
+      assert.equal(restarted.calls.reconcile, 1);
       assert.equal(restarted.calls.submit, 0);
     } finally { restarted.cleanup(); }
   } finally { f.cleanup(); }

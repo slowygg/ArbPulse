@@ -1,3 +1,5 @@
+import { hashTypedData } from 'viem';
+
 export class PolymarketTrader {
   constructor({
     privateKey = '',
@@ -8,7 +10,10 @@ export class PolymarketTrader {
     apiPassphrase = '',
     clientFactory = defaultClientFactory,
     signerFactory = defaultSignerFactory,
-    balanceAllowanceFetcher = defaultBalanceAllowanceFetcher
+    balanceAllowanceFetcher = defaultBalanceAllowanceFetcher,
+    marketOrderPreparer = defaultMarketOrderPreparer,
+    signedOrderPoster = defaultSignedOrderPoster,
+    orderHasher = hashTypedData
   } = {}) {
     this.privateKey = privateKey;
     this.wallet = wallet;
@@ -19,10 +24,15 @@ export class PolymarketTrader {
     this.clientFactory = clientFactory;
     this.signerFactory = signerFactory;
     this.balanceAllowanceFetcher = balanceAllowanceFetcher;
+    this.marketOrderPreparer = marketOrderPreparer;
+    this.signedOrderPoster = signedOrderPoster;
+    this.orderHasher = orderHasher;
     this.clientPromise = null;
+    this.signer = null;
     this.initialized = false;
     this.lastError = null;
     this.lastOrderAt = null;
+    this.orderIdentityViolation = null;
   }
 
   isConfigured() {
@@ -33,25 +43,31 @@ export class PolymarketTrader {
     if (!this.privateKey) throw new Error('Polymarket trading key is not configured.');
     if (this.accountType === 'magic' && !this.wallet) throw new Error('Magic/Google accounts require the public Polymarket profile wallet address.');
     if (!this.clientPromise) {
-      const options = { signer: await this.signerFactory(this.privateKey) };
-      if (this.wallet) options.wallet = this.wallet;
-      if (this.credentials) options.credentials = this.credentials;
-      this.clientPromise = this.clientFactory(options)
-        .then((client) => {
-          this.initialized = true;
-          this.lastError = null;
-          return client;
-        })
-        .catch((error) => {
-          this.clientPromise = null;
-          this.lastError = safeError(error);
-          throw error;
-        });
+      this.clientPromise = (async () => {
+        this.signer = await this.signerFactory(this.privateKey);
+        const options = { signer: this.signer };
+        if (this.wallet) options.wallet = this.wallet;
+        if (this.credentials) options.credentials = this.credentials;
+        const client = await this.clientFactory(options);
+        this.initialized = true;
+        this.lastError = null;
+        return client;
+      })().catch((error) => {
+        this.clientPromise = null;
+        this.signer = null;
+        this.lastError = safeError(error);
+        throw error;
+      });
     }
     return this.clientPromise;
   }
 
   async placeMarketBuy({ tokenId, amountUsdc, maxPrice }) {
+    const prepared = await this.prepareMarketBuy({ tokenId, amountUsdc, maxPrice });
+    return this.submitPreparedMarketBuy(prepared);
+  }
+
+  async prepareMarketBuy({ tokenId, amountUsdc, maxPrice }) {
     const amount = Number(amountUsdc);
     const price = Number(maxPrice);
     if (!tokenId || !Number.isFinite(amount) || amount <= 0 || !Number.isFinite(price) || price <= 0 || price >= 1) {
@@ -59,7 +75,7 @@ export class PolymarketTrader {
     }
     try {
       const client = await this.getClient();
-      const response = await client.placeMarketOrder({
+      const prepared = await this.marketOrderPreparer(client, this.signer, {
         assetId: String(tokenId),
         side: 'BUY',
         amount: amount.toFixed(6),
@@ -67,13 +83,84 @@ export class PolymarketTrader {
         maxPrice: price.toFixed(6),
         orderType: 'FAK'
       });
-      this.lastOrderAt = Date.now();
-      this.lastError = response?.ok === false ? (response.message ?? response.code ?? 'Order rejected.') : null;
-      return response;
+      const signedOrder = sanitizeSignedOrder(prepared?.signedOrder);
+      const orderHashPayload = jsonSafe(extractOrderHashPayload(prepared?.signingPayload));
+      if (String(signedOrder?.tokenId ?? '') !== String(tokenId)
+        || String(signedOrder?.side ?? '').toUpperCase() !== 'BUY'
+        || String(signedOrder?.orderType ?? '').toUpperCase() !== 'FAK'
+        || String(signedOrder?.maker ?? '').toLowerCase() !== String(client.account?.wallet ?? '').toLowerCase()
+        || String(signedOrder?.signer ?? '').toLowerCase() !== String(client.account?.signer ?? '').toLowerCase()
+        || Number(orderHashPayload.domain.chainId) !== Number(client.environment?.chainId)) {
+        throw new Error('POLYMARKET_SIGNED_ORDER_REQUEST_IDENTITY_MISMATCH');
+      }
+      assertSignedOrderMatchesPayload(signedOrder, orderHashPayload.message);
+      const preSubmitOrderHash = this.orderHasher(orderHashPayload);
+      if (!/^0x[0-9a-f]{64}$/i.test(String(preSubmitOrderHash))) throw new Error('INVALID_POLYMARKET_PRE_SUBMIT_ORDER_HASH');
+      return {
+        signedOrder,
+        orderHashPayload,
+        preSubmitOrderHash,
+        protocolVersion: String(orderHashPayload.domain.version),
+        chainId: Number(orderHashPayload.domain.chainId),
+        exchange: orderHashPayload.domain.verifyingContract,
+        maker: signedOrder.maker,
+        funder: client.account.wallet,
+        signer: signedOrder.signer,
+        tokenId: String(signedOrder.tokenId),
+        makerAmount: String(signedOrder.makerAmount),
+        takerAmount: String(signedOrder.takerAmount),
+        salt: String(signedOrder.salt),
+        timestamp: String(signedOrder.timestamp),
+        signatureType: signedOrder.signatureType,
+        signature: signedOrder.signature,
+        orderType: signedOrder.orderType,
+        maxPrice: price,
+        maxSpendUsd: amount
+      };
     } catch (error) {
       this.lastError = safeError(error);
       throw error;
     }
+  }
+
+  async submitPreparedMarketBuy(prepared) {
+    if (this.orderIdentityViolation) throw new Error('POLYMARKET_ORDER_IDENTITY_VIOLATION_LATCHED');
+    const signedOrder = sanitizeSignedOrder(prepared?.signedOrder);
+    const orderHashPayload = jsonSafe(prepared?.orderHashPayload);
+    const expectedHash = String(prepared?.preSubmitOrderHash ?? '');
+    if (!signedOrder || !orderHashPayload || !/^0x[0-9a-f]{64}$/i.test(expectedHash)) throw new Error('INVALID_PREPARED_POLYMARKET_ORDER');
+    assertSignedOrderMatchesPayload(signedOrder, orderHashPayload.message);
+    const recomputedHash = this.orderHasher(orderHashPayload);
+    if (recomputedHash.toLowerCase() !== expectedHash.toLowerCase()) {
+      this.latchIdentityViolation('PRE_SUBMIT_ORDER_HASH_CHANGED');
+      throw new Error('POLYMARKET_ORDER_IDENTITY_VIOLATION');
+    }
+    try {
+      const client = await this.getClient();
+      const response = await this.signedOrderPoster(client, signedOrder);
+      const responseOrderId = String(response?.orderId ?? response?.orderID ?? '');
+      if (response?.ok !== false && !responseOrderId) {
+        this.latchIdentityViolation('CLOB_RESPONSE_ORDER_ID_MISSING');
+        return { ...response, ok: false, status: 'VIOLATION', code: 'CLOB_RESPONSE_ORDER_ID_MISSING', expectedOrderId: expectedHash };
+      }
+      if (responseOrderId && responseOrderId.toLowerCase() !== expectedHash.toLowerCase()) {
+        this.latchIdentityViolation('CLOB_RESPONSE_ORDER_ID_MISMATCH');
+        return { ...response, ok: false, status: 'VIOLATION', code: 'CLOB_RESPONSE_ORDER_ID_MISMATCH', expectedOrderId: expectedHash };
+      }
+      this.lastOrderAt = Date.now();
+      this.lastError = response?.ok === false ? (response.message ?? response.code ?? 'Order rejected.') : null;
+      return { ...response, orderId: responseOrderId || expectedHash };
+    } catch (error) {
+      this.lastError = safeError(error);
+      const submissionError = error instanceof Error ? error : new Error(safeError(error));
+      submissionError.preSubmitOrderHash = expectedHash;
+      throw submissionError;
+    }
+  }
+
+  latchIdentityViolation(reason) {
+    this.orderIdentityViolation = { reason, at: Date.now() };
+    this.lastError = reason;
   }
 
   getCapabilities() {
@@ -83,8 +170,9 @@ export class PolymarketTrader {
       orderLookup: true,
       tradeLookup: true,
       clientOrderId: false,
-      reconciliationWithoutOrderId: false,
-      blocker: 'SDK_MARKET_ORDER_HAS_NO_PRE_SUBMIT_CLIENT_ORDER_ID'
+      preSubmitOrderHash: true,
+      reconciliationWithoutOrderId: this.orderIdentityViolation === null,
+      blocker: this.orderIdentityViolation?.reason ?? null
     };
   }
 
@@ -160,6 +248,70 @@ async function defaultBalanceAllowanceFetcher(client) {
     import('@polymarket/client')
   ]);
   return fetchBalanceAllowance(client, { assetType: AssetType.COLLATERAL });
+}
+
+async function defaultMarketOrderPreparer(client, signer, request) {
+  const { prepareMarketOrder } = await import('@polymarket/client/actions');
+  const workflow = await prepareMarketOrder(client, request);
+  let step = await workflow.next();
+  let signingPayload = null;
+  while (!step.done) {
+    if (step.value?.kind !== 'signOrder' || !step.value?.payload) throw new Error('UNEXPECTED_POLYMARKET_ORDER_WORKFLOW');
+    signingPayload = step.value.payload;
+    step = await workflow.next(await signer.signTypedData(signingPayload));
+  }
+  if (!signingPayload || !step.value) throw new Error('POLYMARKET_SIGNED_ORDER_UNAVAILABLE');
+  return { signedOrder: step.value, signingPayload };
+}
+
+async function defaultSignedOrderPoster(client, signedOrder) {
+  return client.postOrder(signedOrder);
+}
+
+function extractOrderHashPayload(payload) {
+  const orderType = payload?.types?.Order;
+  if (!payload?.domain || !Array.isArray(orderType)) throw new Error('POLYMARKET_ORDER_TYPED_DATA_UNAVAILABLE');
+  const message = payload.primaryType === 'Order'
+    ? payload.message
+    : payload.primaryType === 'TypedDataSign' ? payload.message?.contents : null;
+  if (!message) throw new Error('UNSUPPORTED_POLYMARKET_ORDER_SIGNATURE_PAYLOAD');
+  return { domain: payload.domain, types: { Order: orderType }, primaryType: 'Order', message };
+}
+
+function sanitizeSignedOrder(order) {
+  if (!order || typeof order !== 'object') return null;
+  const fields = ['builder', 'expiration', 'maker', 'makerAmount', 'metadata', 'orderType', 'salt', 'side',
+    'signatureType', 'signer', 'takerAmount', 'timestamp', 'tokenId', 'signature', 'postOnly'];
+  return Object.fromEntries(fields.filter((key) => order[key] !== undefined).map((key) => [key, jsonSafe(order[key])]));
+}
+
+function assertSignedOrderMatchesPayload(order, message) {
+  if (!order || !message) throw new Error('POLYMARKET_ORDER_IDENTITY_UNAVAILABLE');
+  const pairs = [
+    ['salt', order.salt, message.salt], ['maker', order.maker, message.maker], ['signer', order.signer, message.signer],
+    ['tokenId', order.tokenId, message.tokenId], ['makerAmount', order.makerAmount, message.makerAmount],
+    ['takerAmount', order.takerAmount, message.takerAmount], ['side', sideCode(order.side), message.side],
+    ['signatureType', order.signatureType, message.signatureType], ['timestamp', order.timestamp, message.timestamp],
+    ['metadata', order.metadata, message.metadata], ['builder', order.builder, message.builder]
+  ];
+  for (const [name, actual, expected] of pairs) {
+    const left = String(actual ?? '').toLowerCase();
+    const right = String(expected ?? '').toLowerCase();
+    if (!left || left !== right) throw new Error(`POLYMARKET_SIGNED_ORDER_${name.toUpperCase()}_MISMATCH`);
+  }
+}
+
+function sideCode(value) {
+  if (value === 0 || value === '0' || String(value).toUpperCase() === 'BUY') return 0;
+  if (value === 1 || value === '1' || String(value).toUpperCase() === 'SELL') return 1;
+  return value;
+}
+
+function jsonSafe(value) {
+  if (typeof value === 'bigint') return value.toString();
+  if (Array.isArray(value)) return value.map(jsonSafe);
+  if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, jsonSafe(item)]));
+  return value;
 }
 
 function parseBaseUnits(value) {

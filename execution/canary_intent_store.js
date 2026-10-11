@@ -58,7 +58,7 @@ export class CanaryIntentStore {
     if (!intent?.intentId || !intent?.canaryId || !intent?.ticketId) throw new Error('INVALID_CANARY_INTENT');
     const existing = this.find(intent.canaryId, intent.ticketId);
     if (existing) return { created: false, intent: existing };
-    const row = { ...clone(intent), status: 'INTENT_CREATED', recordedAt: this.now(), sequence: 1 };
+    const row = { ...clone(intent), status: intent.status ?? 'INTENT_CREATED', recordedAt: this.now(), sequence: 1 };
     return { created: true, intent: this.append(row) };
   }
 
