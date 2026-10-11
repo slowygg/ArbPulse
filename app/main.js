@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { authorizeOperatorRequest, requiresOperatorAuthorization } from './operator_auth.js';
 import { createReadStream, existsSync, readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { extname, resolve, sep } from 'node:path';
@@ -523,6 +524,17 @@ const server = createServer(async (request, response) => {
   try {
     const url = new URL(request.url, `http://${request.headers.host ?? 'localhost'}`);
     if (url.pathname.startsWith('/api/')) {
+      if (requiresOperatorAuthorization(request.method, url.pathname, settings)) {
+        const authorization = authorizeOperatorRequest(request, {
+          token: process.env.ARBPULSE_OPERATOR_AUTH_TOKEN,
+          port: settings.port
+        });
+        if (!authorization.ok) {
+          if (authorization.challenge) response.setHeader('WWW-Authenticate', authorization.challenge);
+          json(response, authorization.status, { error: authorization.error });
+          return;
+        }
+      }
       await handleApi(request, response, url);
       return;
     }
@@ -616,6 +628,7 @@ async function handleApi(request, response, url) {
     else if (action === 'simulate-pm') result = assistedCanary.simulatePmExecution(canaryId, payload.outcome);
     else if (action === 'confirm-real-pm') result = await assistedCanary.confirmRealPmHedge(canaryId, {
       ticketId: payload.ticketId,
+      confirmationDigest: payload.confirmationDigest,
       operatorConfirmed: payload.operatorConfirmed === true
     });
     else result = assistedCanary.reconcileSettlement(canaryId, payload.note);
@@ -952,7 +965,7 @@ function scheduleFxRefresh() {
   timer.unref();
 }
 scheduleFxRefresh();
-server.listen(settings.port, () => console.log(`ArbPulse running on http://localhost:${settings.port} (${settings.paperMode ? 'PAPER MODE' : 'READ ONLY'})`));
+server.listen(settings.port, '127.0.0.1', () => console.log(`ArbPulse running on http://127.0.0.1:${settings.port} (${settings.paperMode ? 'PAPER MODE' : 'READ ONLY'})`));
 let evidenceShutdownStarted = false;
 async function closeEvidenceJournal(reason) {
   if (evidenceShutdownStarted) return;

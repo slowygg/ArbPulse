@@ -36,7 +36,7 @@ let renderedStatuses = '';
 let funnelRefreshTimer = null;
 
 async function api(path, options = {}) {
-  const response = await fetch(path, { signal: AbortSignal.timeout(30_000), ...options, headers: { 'Content-Type': 'application/json', ...options.headers } });
+  const response = await fetch(path, { signal: AbortSignal.timeout(30_000), credentials: 'same-origin', ...options, headers: { 'Content-Type': 'application/json', ...(options.method === 'POST' ? { 'X-ArbPulse-Operator-Action': '1' } : {}), ...options.headers } });
   const body = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(body.message ?? body.error ?? 'Request failed');
   return body;
@@ -205,10 +205,10 @@ function bindAssistedCanaryActions(shadowId, canary, planId) {
     const current = canary.current;
     const ticket = current?.pmTicket;
     if (!current || !ticket) return showToast('No exact PM ticket is available.', true);
-    const summary = `Submit one real Polymarket FAK hedge?\n\n${ticket.outcome}\n${ticket.requestedShares} shares\nMax price ${ticket.maxPrice}\nMax spend ${ticket.maxSpendUsd ?? ticket.costUsd} USDC\nTicket ${ticket.ticketId}`;
+    const summary = `Submit one real Polymarket FAK hedge?\n\nBookmaker: ${current.acceptedBookmaker?.stakeRub} RUB @ ${current.acceptedBookmaker?.odds}\nPM: ${ticket.outcome}, ${ticket.requestedShares} shares\nMax price: ${ticket.maxPrice}\nMax spend: ${ticket.maxSpendUsd ?? ticket.costUsd} USDC\nPM cost: ${ticket.costRub} RUB\nFees: ${ticket.feesRub} RUB\nTotal capital: ${ticket.totalCapitalRub} RUB\nGuaranteed profit: ${ticket.guaranteedProfitRub} RUB\nExecutable ROI: ${ticket.executableRoiPct}%\nTicket: ${ticket.ticketId}`;
     if (!window.confirm(summary)) return;
     try {
-      await api(`/api/canary/${encodeURIComponent(current.canaryId)}/confirm-real-pm`, { method: 'POST', body: JSON.stringify({ ticketId: ticket.ticketId, operatorConfirmed: true }) });
+      await api(`/api/canary/${encodeURIComponent(current.canaryId)}/confirm-real-pm`, { method: 'POST', body: JSON.stringify({ ticketId: ticket.ticketId, confirmationDigest: ticket.confirmationDigest, operatorConfirmed: true }) });
       await refreshPreparation();
     }
     catch (error) { showToast(error.message, true); await refreshPreparation(); }

@@ -123,7 +123,7 @@ export class PolymarketTrader {
     }
   }
 
-  async submitPreparedMarketBuy(prepared) {
+  async submitPreparedMarketBuy(prepared, { beforePost } = {}) {
     if (this.orderIdentityViolation) throw new Error('POLYMARKET_ORDER_IDENTITY_VIOLATION_LATCHED');
     const signedOrder = sanitizeSignedOrder(prepared?.signedOrder);
     const orderHashPayload = jsonSafe(prepared?.orderHashPayload);
@@ -135,8 +135,18 @@ export class PolymarketTrader {
       this.latchIdentityViolation('PRE_SUBMIT_ORDER_HASH_CHANGED');
       throw new Error('POLYMARKET_ORDER_IDENTITY_VIOLATION');
     }
+    let postAttempted = false;
     try {
       const client = await this.getClient();
+      if (beforePost) {
+        const check = beforePost();
+        if (check?.pass !== true) {
+          const error = new Error(check?.reason ?? 'PRE_SUBMIT_GUARD_FAILED');
+          error.postAttempted = false;
+          throw error;
+        }
+      }
+      postAttempted = true;
       const response = await this.signedOrderPoster(client, signedOrder);
       const responseOrderId = String(response?.orderId ?? response?.orderID ?? '');
       if (response?.ok !== false && !responseOrderId) {
@@ -153,6 +163,9 @@ export class PolymarketTrader {
     } catch (error) {
       this.lastError = safeError(error);
       const submissionError = error instanceof Error ? error : new Error(safeError(error));
+      // Never trust a transport-provided flag after invoking the poster.
+      // A false no-submit assertion could otherwise authorize unsafe recovery.
+      submissionError.postAttempted = postAttempted;
       submissionError.preSubmitOrderHash = expectedHash;
       throw submissionError;
     }

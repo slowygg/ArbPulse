@@ -229,7 +229,7 @@ test('assisted canary keeps PAPER simulation and separately confirms an exact re
   assert.match(actions, /simulate-pm/);
   assert.match(actions, /window\.confirm\(summary\)/);
   assert.match(actions, /confirm-real-pm/);
-  assert.match(actions, /ticketId: ticket\.ticketId, operatorConfirmed: true/);
+  assert.match(actions, /ticketId: ticket\.ticketId, confirmationDigest: ticket\.confirmationDigest, operatorConfirmed: true/);
   assert.doesNotMatch(actions, /placeMarket|POLYMARKET_PRIVATE_KEY|privateKey/);
 });
 
@@ -241,5 +241,6 @@ test('real PM route delegates only an exact ticket plus explicit operator confir
   assert.match(route, /confirm-real-pm/);
   assert.match(route, /confirmRealPmHedge/);
   assert.match(route, /ticketId: payload\.ticketId/);
+  assert.match(route, /confirmationDigest: payload\.confirmationDigest/);
   assert.match(route, /operatorConfirmed: payload\.operatorConfirmed === true/);
 });

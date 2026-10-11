@@ -86,7 +86,7 @@ export class RealPolymarketCanaryAdapter {
     }
   }
 
-  async submit({ intent, ticket } = {}) {
+  async submit({ intent, ticket, beforePost } = {}) {
     const capabilities = this.capabilities();
     if (!capabilities.submissionSupported) return unknown(capabilities.blocker, this.now());
     const amountUsdc = finite(ticket?.maxSpendUsd ?? ticket?.costUsd);
@@ -94,6 +94,9 @@ export class RealPolymarketCanaryAdapter {
     const maxPrice = finite(ticket?.maxPrice);
     if (!ticket?.tokenId || !(amountUsdc > 0) || !(requestedShares > 0) || !(maxPrice > 0 && maxPrice < 1)) {
       return { status: 'REJECTED', reason: 'INVALID_PM_TICKET', orderId: null, tradeIds: [], filledShares: 0, remainingShares: requestedShares ?? 0, averageFillPrice: null, actualSpendUsd: 0, at: this.now() };
+    }
+    if (typeof beforePost !== 'function') {
+      return { status: 'NOT_SUBMITTED', reason: 'PRE_SUBMIT_GUARD_REQUIRED', postAttempted: false, at: this.now() };
     }
     try {
       if (!intent?.signedOrder || !intent?.orderHashPayload || !intent?.preSubmitOrderHash) {
@@ -103,7 +106,7 @@ export class RealPolymarketCanaryAdapter {
         signedOrder: clone(intent.signedOrder),
         orderHashPayload: clone(intent.orderHashPayload),
         preSubmitOrderHash: intent.preSubmitOrderHash
-      });
+      }, { beforePost });
       if (String(response?.status ?? '').toUpperCase() === 'VIOLATION') {
         return violation(response?.code ?? 'CLOB_RESPONSE_ORDER_ID_MISMATCH', this.now(), intent.preSubmitOrderHash);
       }
@@ -120,6 +123,9 @@ export class RealPolymarketCanaryAdapter {
         responseStatus: response.status ?? null
       };
     } catch (error) {
+      if (error?.postAttempted === false) {
+        return { status: 'NOT_SUBMITTED', reason: String(error?.message ?? 'PRE_SUBMIT_GUARD_FAILED').slice(0, 300), postAttempted: false, at: this.now() };
+      }
       return unknown(String(error?.message ?? error ?? 'POLYMARKET_SUBMIT_FAILED').slice(0, 300), this.now(),
         error?.preSubmitOrderHash ?? intent?.preSubmitOrderHash ?? null);
     }

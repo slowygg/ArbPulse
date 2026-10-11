@@ -240,3 +240,43 @@ test('ambiguous POST transport failure invokes the poster once and keeps pre-sub
   await assert.rejects(trader.submitPreparedMarketBuy(signed), (error) => error.preSubmitOrderHash === hashTypedData(prepared.orderHashPayload));
   assert.equal(posts, 1);
 });
+
+test('a poster cannot falsely label an attempted POST as known no-submit', async () => {
+  const prepared = preparedFixture();
+  let posts = 0;
+  const trader = new PolymarketTrader({
+    privateKey: 'test-private-key', signerFactory: () => ({}), clientFactory: async () => orderClient(prepared),
+    marketOrderPreparer: async () => prepared,
+    signedOrderPoster: async () => {
+      posts++;
+      throw Object.assign(new Error('ambiguous timeout'), { postAttempted: false });
+    }
+  });
+  const signed = await trader.prepareMarketBuy({ tokenId: '42', amountUsdc: 12, maxPrice: 0.5 });
+  await assert.rejects(trader.submitPreparedMarketBuy(signed, { beforePost: () => ({ pass: true }) }),
+    (error) => error.postAttempted === true && error.preSubmitOrderHash === signed.preSubmitOrderHash);
+  assert.equal(posts, 1);
+});
+
+test('the last deadline guard runs after client acquisition and immediately before the sole POST', async () => {
+  const prepared = preparedFixture();
+  let clock = 1_000;
+  let posts = 0;
+  const trader = new PolymarketTrader({
+    privateKey: 'test-private-key', signerFactory: () => ({}), clientFactory: async () => orderClient(prepared),
+    marketOrderPreparer: async () => prepared,
+    signedOrderPoster: async () => { posts++; return { ok: true, orderId: hashTypedData(prepared.orderHashPayload) }; }
+  });
+  const signed = await trader.prepareMarketBuy({ tokenId: '42', amountUsdc: 12, maxPrice: 0.5 });
+  trader.getClient = async () => { clock = 1_001; return orderClient(prepared); };
+  await assert.rejects(trader.submitPreparedMarketBuy(signed, {
+    beforePost: () => clock < 1_001 ? { pass: true } : { pass: false, reason: 'TICKET_EXPIRED' }
+  }), (error) => error.message === 'TICKET_EXPIRED' && error.postAttempted === false);
+  assert.equal(posts, 0);
+
+  clock = 1_000;
+  trader.getClient = async () => orderClient(prepared);
+  const result = await trader.submitPreparedMarketBuy(signed, { beforePost: () => ({ pass: true }) });
+  assert.equal(result.orderId, hashTypedData(prepared.orderHashPayload));
+  assert.equal(posts, 1);
+});

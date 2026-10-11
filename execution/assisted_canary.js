@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { calculateArbitrage, calculateFixedBookmakerHedge } from '../arbitrage/calculator.js';
 import { calculateVwap } from '../arbitrage/vwap.js';
 
@@ -75,6 +76,17 @@ function sameHedgeIdentity(left, right) {
     'polymarketEventId', 'polymarketMarketId', 'polymarketTokenId', 'polymarketOutcome']
     .every((key) => String(left?.[key] ?? '') === String(right?.[key] ?? ''));
 }
+
+function ticketConfirmationDigest(canaryId, acceptedBookmaker, ticket) {
+  const fields = [canaryId, ticket?.ticketId, ticket?.expiresAt, ticket?.tokenId, ticket?.outcome,
+    ticket?.polymarketBookVersion, ticket?.requestedShares, ticket?.maxPrice, ticket?.maxSpendUsd,
+    ticket?.costRub, ticket?.feesRub, ticket?.totalCapitalRub, ticket?.guaranteedProfitRub,
+    ticket?.executableRoiPct, acceptedBookmaker?.stakeRub, acceptedBookmaker?.odds];
+  return createHash('sha256').update(JSON.stringify(fields)).digest('hex');
+}
+
+const sameAmount = (left, right) => Number.isFinite(Number(left)) && Number.isFinite(Number(right))
+  && Math.abs(Number(left) - Number(right)) <= 1e-7;
 
 function planEconomics(snapshot, settings, now) {
   const q = snapshot?.bookmaker ?? {};
@@ -514,6 +526,7 @@ export class AssistedCanaryEngine {
       maxSpendUsd: hedge.polymarketCostUsd,
       paperSimulationOnly: !this.current.realMode
     };
+    ticket.confirmationDigest = ticketConfirmationDigest(this.current.canaryId, this.current.acceptedBookmaker, ticket);
     this.current.timings.ticketCreatedAt = completedAt;
     this.current.timings.pmRevalidatedToTicketMs = completedAt - this.current.timings.pmRevalidatedAt;
     this.current.timings.ticketCreationLatencyMs = completedAt - startedAt;
@@ -534,7 +547,7 @@ export class AssistedCanaryEngine {
     return this.status();
   }
 
-  async confirmRealPmHedge(canaryId, { ticketId, operatorConfirmed = false } = {}) {
+  async confirmRealPmHedge(canaryId, { ticketId, confirmationDigest, operatorConfirmed = false } = {}) {
     if (!this.current || this.current.canaryId !== canaryId) return this.reject('CANARY_NOT_FOUND');
     const existing = this.intentStore?.find?.(canaryId, ticketId);
     if (existing) return this.resolveExistingIntent(existing);
@@ -544,18 +557,21 @@ export class AssistedCanaryEngine {
     if (this.current.state !== 'PM_REVALIDATED') return this.reject('PM_REVALIDATED_REQUIRED');
     if (operatorConfirmed !== true) return this.reject('EXPLICIT_OPERATOR_CONFIRMATION_REQUIRED');
     if (!ticketId || String(ticketId) !== String(this.current.pmTicket?.ticketId ?? '')) return this.reject('PM_TICKET_IDENTITY_MISMATCH');
+    if (!confirmationDigest || confirmationDigest !== this.current.pmTicket?.confirmationDigest) {
+      return this.reject('PM_TICKET_ECONOMICS_CONFIRMATION_REQUIRED');
+    }
     const now = this.now();
     if (now >= Number(this.current.pmTicket.expiresAt)) return this.expose('TICKET_EXPIRED', { bookmaker: this.current.acceptedBookmaker, polymarket: { filledShares: 0 } });
     const status = await this.refreshRealReadiness();
     if (status.realPmHedge.state !== 'READY_FOR_CONFIRMATION') return this.reject(status.realPmHedge.blocker ?? 'POLYMARKET_ACCOUNT_NOT_READY');
-    const finalCheck = this.validateCurrentRealTicket();
+    const finalCheck = this.validateCurrentRealTicket({ expectedCanaryId: canaryId, expectedTicketId: ticketId, expectedConfirmationDigest: confirmationDigest });
     if (!finalCheck.pass) return this.reject(finalCheck.reason, finalCheck.detail ?? null);
 
     const ticket = this.current.pmTicket;
     let prepared;
     try { prepared = await this.realAdapter.prepare({ ticket: clone(ticket) }); }
     catch (error) { return this.reject('POLYMARKET_ORDER_PREPARATION_FAILED', { message: String(error?.message ?? error).slice(0, 300) }); }
-    const postSigningCheck = this.validateCurrentRealTicket();
+    const postSigningCheck = this.validateCurrentRealTicket({ expectedCanaryId: canaryId, expectedTicketId: ticketId, expectedConfirmationDigest: confirmationDigest });
     if (!postSigningCheck.pass) return this.reject(postSigningCheck.reason, postSigningCheck.detail ?? null);
     if (!prepared?.signedOrder || !prepared?.orderHashPayload || !prepared?.preSubmitOrderHash) {
       return this.reject('POLYMARKET_PRE_SUBMIT_IDENTITY_UNAVAILABLE');
@@ -619,10 +635,20 @@ export class AssistedCanaryEngine {
       polymarket: { filledShares: 0 },
       intent: stripSignedOrderMaterial(intent)
     }); }
+    const submitDeadlineCheck = () => this.validateCurrentRealTicket({
+      expectedCanaryId: canaryId,
+      expectedTicketId: ticketId,
+      expectedConfirmationDigest: confirmationDigest,
+      minRemainingMs: ASSISTED_CANARY_LIMITS.minTicketRemainingMs,
+      allowSubmitting: true
+    });
+    const beforeSubmit = submitDeadlineCheck();
+    if (!beforeSubmit.pass) return this.recordKnownNoSubmit(intentId, beforeSubmit.reason);
     this.transition('PM_SUBMITTED', { orderIntent: submitting, evidenceIds: { ...this.current.evidenceIds, realPmIntent: intentEvidence.eventId } });
     this.emit('REAL_PM_SUBMITTING', { ...this.current.evidence, intentId, ticketId });
+    let result = await this.realAdapter.submit({ intent: clone(submitting), ticket: clone(ticket), beforePost: submitDeadlineCheck });
+    if (result.status === 'NOT_SUBMITTED') return this.recordKnownNoSubmit(intentId, result.reason ?? 'PM_SUBMIT_DEADLINE_FAILED');
     this.current.realOrders += 1;
-    let result = await this.realAdapter.submit({ intent: clone(submitting), ticket: clone(ticket) });
     if (result.status === 'UNKNOWN' && !result.reconciliationStatus) {
       const withUnknown = this.intentStore.update(intentId, { status: 'UNKNOWN', orderId: intent.preSubmitOrderHash, result: clone(result) });
       const reconciled = await this.realAdapter.reconcile(withUnknown);
@@ -634,11 +660,26 @@ export class AssistedCanaryEngine {
     return this.applyRealResult(intentId, result);
   }
 
-  validateCurrentRealTicket() {
+  recordKnownNoSubmit(intentId, reason) {
+    try { this.intentStore.update(intentId, { status: 'SIGNED_NOT_SUBMITTED', noSubmitReason: reason }); }
+    catch { return this.expose('DURABLE_INTENT_WRITE_FAILED', { bookmaker: this.current.acceptedBookmaker, polymarket: { filledShares: 0 }, intentId }, 'CANARY_PARTIAL'); }
+    return this.expose(reason, { bookmaker: this.current.acceptedBookmaker, polymarket: { filledShares: 0 }, intentId, postAttempted: false }, 'CANARY_PARTIAL');
+  }
+
+  validateCurrentRealTicket({ expectedCanaryId = null, expectedTicketId = null, expectedConfirmationDigest = null, minRemainingMs = 0, allowSubmitting = false } = {}) {
     const ticket = this.current?.pmTicket;
     const now = this.now();
-    if (!ticket || this.current?.state !== 'PM_REVALIDATED') return { pass: false, reason: 'PM_REVALIDATED_REQUIRED' };
+    if (!ticket || (this.current?.state !== 'PM_REVALIDATED' && !(allowSubmitting && this.current?.state === 'PM_SUBMITTED'))) {
+      return { pass: false, reason: 'PM_REVALIDATED_REQUIRED' };
+    }
+    if (expectedCanaryId !== null && String(this.current.canaryId) !== String(expectedCanaryId)) return { pass: false, reason: 'CANARY_NOT_FOUND' };
+    if (expectedTicketId !== null && String(ticket.ticketId) !== String(expectedTicketId)) return { pass: false, reason: 'PM_TICKET_IDENTITY_MISMATCH' };
+    if (expectedConfirmationDigest !== null && (ticket.confirmationDigest !== expectedConfirmationDigest
+      || ticketConfirmationDigest(this.current.canaryId, this.current.acceptedBookmaker, ticket) !== expectedConfirmationDigest)) {
+      return { pass: false, reason: 'PM_TICKET_ECONOMICS_CHANGED' };
+    }
     if (now >= Number(ticket.expiresAt)) return { pass: false, reason: 'TICKET_EXPIRED' };
+    if (Number(ticket.expiresAt) - now < minRemainingMs) return { pass: false, reason: 'TICKET_VALIDITY_TOO_SHORT' };
     const costRub = finite(ticket.costRub);
     const feesRub = finite(ticket.feesRub);
     const totalCapitalRub = finite(ticket.totalCapitalRub);
@@ -667,6 +708,33 @@ export class AssistedCanaryEngine {
     if (ageMs < 0 || ageMs > ASSISTED_CANARY_LIMITS.maxSourceAgeMs) {
       return { pass: false, reason: 'PM_SOURCE_STALE', detail: { ageMs } };
     }
+    const settings = this.getSettings();
+    const hedge = calculateFixedBookmakerHedge({
+      bookmakerStakeRub: this.current.acceptedBookmaker?.stakeRub,
+      bookmakerOdds: this.current.acceptedBookmaker?.odds,
+      asks: snapshot.polymarket?.asks,
+      usdcRubRate: settings.usdcRubRate,
+      polymarketFeeRate: settings.polymarketFeeRate
+    });
+    if (hedge.state !== 'CALCULATED'
+      || !sameAmount(hedge.polymarketShares, ticket.requestedShares)
+      || !sameAmount(hedge.maxPrice, ticket.maxPrice)
+      || !sameAmount(hedge.polymarketCostUsd, ticket.costUsd)
+      || !sameAmount(hedge.polymarketCostRub, ticket.costRub)
+      || !sameAmount(hedge.feesRub, ticket.feesRub)
+      || !sameAmount(hedge.totalCapitalRequired, ticket.totalCapitalRub)
+      || !sameAmount(hedge.executableGuaranteedProfit, ticket.guaranteedProfitRub)
+      || !sameAmount(hedge.executableGuaranteedRoiPct, ticket.executableRoiPct)) {
+      return { pass: false, reason: 'PM_TICKET_ECONOMICS_CHANGED' };
+    }
+    if (!calculateVwap(snapshot.polymarket.asks, hedge.polymarketShares * ASSISTED_CANARY_LIMITS.depthMultiplier).fillable) {
+      return { pass: false, reason: 'DEPTH_BELOW_2X' };
+    }
+    // Snapshot verification and economics can consume the last milliseconds
+    // of a ticket. This is the final synchronous clock read before POST.
+    const postCheckAt = this.now();
+    if (postCheckAt >= Number(ticket.expiresAt)) return { pass: false, reason: 'TICKET_EXPIRED' };
+    if (Number(ticket.expiresAt) - postCheckAt < minRemainingMs) return { pass: false, reason: 'TICKET_VALIDITY_TOO_SHORT' };
     return { pass: true };
   }
 

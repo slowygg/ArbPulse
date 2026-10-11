@@ -25,6 +25,28 @@ test('production adapter remains blocked without reliable reconciliation after a
   assert.equal(adapter.publicStatus().credentialsReady, false);
 });
 
+test('real adapter requires a last pre-POST guard and treats its rejection as known no-submit', async () => {
+  let posts = 0;
+  const trader = {
+    getCapabilities: () => ({ marketBuyFak: true, balanceAllowance: true, orderLookup: true, tradeLookup: true,
+      preSubmitOrderHash: true, reconciliationWithoutOrderId: true }),
+    submitPreparedMarketBuy: async (_prepared, { beforePost }) => {
+      const check = beforePost();
+      if (!check.pass) throw Object.assign(new Error(check.reason), { postAttempted: false });
+      posts++;
+      return { ok: true, orderId: `0x${'11'.repeat(32)}` };
+    }
+  };
+  const adapter = new RealPolymarketCanaryAdapter({ trader });
+  const intent = { signedOrder: { signature: '0xsigned' }, orderHashPayload: { domain: {} }, preSubmitOrderHash: `0x${'11'.repeat(32)}` };
+  const ticket = { tokenId: 'token-1', requestedShares: 5, maxPrice: 0.5, maxSpendUsd: 2.5 };
+  assert.equal((await adapter.submit({ intent, ticket })).status, 'NOT_SUBMITTED');
+  const blocked = await adapter.submit({ intent, ticket, beforePost: () => ({ pass: false, reason: 'TICKET_EXPIRED' }) });
+  assert.equal(blocked.status, 'NOT_SUBMITTED');
+  assert.equal(blocked.reason, 'TICKET_EXPIRED');
+  assert.equal(posts, 0);
+});
+
 test('adapter readiness exposes booleans only and rejects incomplete tickets', async () => {
   let accountCalls = 0;
   const adapter = new RealPolymarketCanaryAdapter({ trader: {
@@ -75,7 +97,7 @@ test('adapter prepares once and submits the exact durable signed order by pre-su
   const adapter = new RealPolymarketCanaryAdapter({ trader });
   const ticket = { tokenId: 'token-1', requestedShares: 5, maxPrice: 0.5, maxSpendUsd: 2.5 };
   assert.deepEqual(await adapter.prepare({ ticket }), prepared);
-  const result = await adapter.submit({ ticket, intent: prepared });
+  const result = await adapter.submit({ ticket, intent: prepared, beforePost: () => ({ pass: true }) });
   assert.equal(result.status, 'FILLED');
   assert.equal(result.orderId, hash);
   assert.deepEqual(submitted.signedOrder, prepared.signedOrder);
@@ -163,7 +185,7 @@ test('a full-looking HTTP POST response is not accepted without read-only fill c
     lookupOrder: async () => { throw new Error('404 order not found'); },
     lookupOrderTrades: async () => []
   } });
-  const result = await adapter.submit({ intent, ticket: { tokenId: 'token-1', requestedShares: 5, maxPrice: 0.5, maxSpendUsd: 2.5 } });
+  const result = await adapter.submit({ intent, ticket: { tokenId: 'token-1', requestedShares: 5, maxPrice: 0.5, maxSpendUsd: 2.5 }, beforePost: () => ({ pass: true }) });
   assert.equal(posts, 1);
   assert.equal(result.status, 'UNKNOWN');
   assert.equal(result.reconciliationStatus, 'NOT_FOUND');

@@ -66,7 +66,8 @@ function fixture(overrides = {}) {
 function realFixture(overrides = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'arbpulse-real-canary-'));
   const intentStore = overrides.intentStore ?? new CanaryIntentStore({ file: join(directory, 'intents.jsonl') });
-  const calls = { readiness: 0, prepare: 0, submit: 0, reconcile: 0 };
+  const calls = { readiness: 0, prepare: 0, submit: 0, networkPost: 0, reconcile: 0 };
+  let fixtureState;
   const preSubmitOrderHash = `0x${'11'.repeat(32)}`;
   const prepared = {
     preSubmitOrderHash,
@@ -92,8 +93,12 @@ function realFixture(overrides = {}) {
       calls.prepare++;
       return structuredClone(overrides.prepared ?? prepared);
     },
-    submit: async ({ intent, ticket }) => {
+    submit: async ({ intent, ticket, beforePost }) => {
       calls.submit++;
+      overrides.onBeforePost?.(fixtureState);
+      const check = beforePost?.() ?? { pass: false, reason: 'PRE_SUBMIT_GUARD_REQUIRED' };
+      if (!check.pass) return { status: 'NOT_SUBMITTED', reason: check.reason, postAttempted: false };
+      calls.networkPost++;
       if (overrides.onSubmit) return overrides.onSubmit({ intent, ticket, intentStore });
       return overrides.submitResult ?? {
         status: 'FILLED', orderId: preSubmitOrderHash, tradeIds: ['TRADE-1'],
@@ -118,6 +123,7 @@ function realFixture(overrides = {}) {
       realPolymarketCanaryEnabled: true
     }
   });
+  fixtureState = f;
   return { ...f, directory, intentStore, adapter, calls, cleanup: () => rmSync(directory, { recursive: true, force: true }) };
 }
 
@@ -127,6 +133,12 @@ function readyRealFlow(f) {
   assert.equal(f.engine.status().current.state, 'PM_REVALIDATED');
   return { canaryId, ticket: f.engine.status().current.pmTicket };
 }
+
+const confirmedTicket = (ticket) => ({
+  ticketId: ticket.ticketId,
+  confirmationDigest: ticket.confirmationDigest,
+  operatorConfirmed: true
+});
 
 function accept(f, id, overrides = {}) {
   const plan = f.engine.status().current.plan;
@@ -482,7 +494,7 @@ test('credentials, wallet identity, balance, and allowance readiness each block 
     const f = realFixture({ readiness });
     try {
       const { canaryId, ticket } = readyRealFlow(f);
-      const result = await f.engine.confirmRealPmHedge(canaryId, { ticketId: ticket.ticketId, operatorConfirmed: true });
+      const result = await f.engine.confirmRealPmHedge(canaryId, confirmedTicket(ticket));
       assert.equal(result.error, `MISSING_${label}`);
       assert.equal(f.calls.submit, 0);
     } finally { f.cleanup(); }
@@ -498,8 +510,9 @@ test('real PM requires PM_REVALIDATED state, an exact live ticket, and separate 
     const ticket = f.engine.status().current.pmTicket;
     assert.equal((await f.engine.confirmRealPmHedge(canaryId, { ticketId: ticket.ticketId })).error, 'EXPLICIT_OPERATOR_CONFIRMATION_REQUIRED');
     assert.equal((await f.engine.confirmRealPmHedge(canaryId, { ticketId: 'different', operatorConfirmed: true })).error, 'PM_TICKET_IDENTITY_MISMATCH');
+    assert.equal((await f.engine.confirmRealPmHedge(canaryId, { ticketId: ticket.ticketId, operatorConfirmed: true })).error, 'PM_TICKET_ECONOMICS_CONFIRMATION_REQUIRED');
     f.advance(ticket.expiresAt - f.now() + 1);
-    assert.equal((await f.engine.confirmRealPmHedge(canaryId, { ticketId: ticket.ticketId, operatorConfirmed: true })).error, 'TICKET_EXPIRED');
+    assert.equal((await f.engine.confirmRealPmHedge(canaryId, confirmedTicket(ticket))).error, 'TICKET_EXPIRED');
     assert.equal(f.calls.submit, 0);
   } finally { f.cleanup(); }
 });
@@ -514,7 +527,7 @@ test('durable intent is fsynced before one exact FAK adapter call and a full fil
   } });
   try {
     const { canaryId, ticket } = readyRealFlow(f);
-    const result = await f.engine.confirmRealPmHedge(canaryId, { ticketId: ticket.ticketId, operatorConfirmed: true });
+    const result = await f.engine.confirmRealPmHedge(canaryId, confirmedTicket(ticket));
     assert.equal(result.ok, true);
     assert.equal(f.calls.prepare, 1);
     assert.equal(f.calls.submit, 1);
@@ -542,7 +555,7 @@ test('signed order payload is omitted from public status and ordinary evidence',
   const f = realFixture();
   try {
     const { canaryId, ticket } = readyRealFlow(f);
-    await f.engine.confirmRealPmHedge(canaryId, { ticketId: ticket.ticketId, operatorConfirmed: true });
+    await f.engine.confirmRealPmHedge(canaryId, confirmedTicket(ticket));
     const statusJson = JSON.stringify(f.engine.status());
     const eventsJson = JSON.stringify(f.events.filter((event) => event.type.startsWith('REAL_PM_')));
     assert.equal(statusJson.includes('signedOrder'), false);
@@ -557,10 +570,101 @@ test('final pre-submit check blocks a changed PM book identity without creating 
   try {
     const { canaryId, ticket } = readyRealFlow(f);
     f.snapshot.polymarketBookEventId = 'PM-B-CHANGED';
-    const result = await f.engine.confirmRealPmHedge(canaryId, { ticketId: ticket.ticketId, operatorConfirmed: true });
+    const result = await f.engine.confirmRealPmHedge(canaryId, confirmedTicket(ticket));
     assert.equal(result.error, 'PM_TICKET_IDENTITY_CHANGED');
     assert.equal(f.calls.submit, 0);
     assert.equal(f.intentStore.status().records, 0);
+  } finally { f.cleanup(); }
+});
+
+test('real confirmation is bound to the current canary, ticket and exact economics', async () => {
+  const f = realFixture();
+  try {
+    const { canaryId, ticket } = readyRealFlow(f);
+    assert.equal((await f.engine.confirmRealPmHedge('another-canary', confirmedTicket(ticket))).error, 'CANARY_NOT_FOUND');
+    assert.equal((await f.engine.confirmRealPmHedge(canaryId, { ...confirmedTicket(ticket), confirmationDigest: 'forged' })).error,
+      'PM_TICKET_ECONOMICS_CONFIRMATION_REQUIRED');
+    f.engine.current.pmTicket.maxPrice += 0.01;
+    assert.equal((await f.engine.confirmRealPmHedge(canaryId, confirmedTicket(ticket))).error, 'PM_TICKET_ECONOMICS_CHANGED');
+    assert.equal(f.calls.networkPost, 0);
+    assert.equal(f.intentStore.status().records, 0);
+  } finally { f.cleanup(); }
+});
+
+test('ticket expiry during the durable SUBMITTING fsync prevents any PM POST and survives restart', async () => {
+  const f = realFixture();
+  try {
+    const { canaryId, ticket } = readyRealFlow(f);
+    const update = f.intentStore.update.bind(f.intentStore);
+    f.intentStore.update = (intentId, patch) => {
+      const saved = update(intentId, patch);
+      if (patch.status === 'SUBMITTING') f.advance(ticket.expiresAt - f.now() + 1);
+      return saved;
+    };
+    const result = await f.engine.confirmRealPmHedge(canaryId, confirmedTicket(ticket));
+    assert.equal(result.error, 'TICKET_EXPIRED');
+    assert.equal(f.calls.submit, 0);
+    assert.equal(f.calls.networkPost, 0);
+    assert.equal(f.engine.status().current.realOrders, 0);
+    assert.equal(f.intentStore.find(canaryId, ticket.ticketId).status, 'SIGNED_NOT_SUBMITTED');
+    const reopened = new CanaryIntentStore({ file: f.intentStore.file });
+    assert.equal(reopened.unresolved().length, 1);
+    const restarted = realFixture({ intentStore: reopened });
+    try {
+      assert.equal(restarted.engine.preflight({ shadowId: 'SHADOW-1', displayedOdds: 2.2 }).error, 'UNRESOLVED_DURABLE_INTENT');
+      assert.equal(restarted.calls.networkPost, 0);
+    } finally { restarted.cleanup(); }
+  } finally { f.cleanup(); }
+});
+
+test('insufficient remaining TTL after durable fsync prevents PM POST', async () => {
+  const f = realFixture();
+  try {
+    const { canaryId, ticket } = readyRealFlow(f);
+    const update = f.intentStore.update.bind(f.intentStore);
+    f.intentStore.update = (intentId, patch) => {
+      const saved = update(intentId, patch);
+      if (patch.status === 'SUBMITTING') f.advance(ticket.expiresAt - f.now() - ASSISTED_CANARY_LIMITS.minTicketRemainingMs + 1);
+      return saved;
+    };
+    const result = await f.engine.confirmRealPmHedge(canaryId, confirmedTicket(ticket));
+    assert.equal(result.error, 'TICKET_VALIDITY_TOO_SHORT');
+    assert.equal(f.calls.networkPost, 0);
+    assert.equal(f.intentStore.find(canaryId, ticket.ticketId).status, 'SIGNED_NOT_SUBMITTED');
+  } finally { f.cleanup(); }
+});
+
+test('ticket expiry immediately before the mocked network POST remains a known no-submit', async () => {
+  const f = realFixture({ onBeforePost: (state) => {
+    const expiresAt = state.engine.status().current.pmTicket.expiresAt;
+    state.advance(expiresAt - state.now() + 1);
+  } });
+  try {
+    const { canaryId, ticket } = readyRealFlow(f);
+    const result = await f.engine.confirmRealPmHedge(canaryId, confirmedTicket(ticket));
+    assert.equal(result.error, 'TICKET_EXPIRED');
+    assert.equal(f.calls.submit, 1);
+    assert.equal(f.calls.networkPost, 0);
+    assert.equal(f.engine.status().current.realOrders, 0);
+    assert.equal(f.intentStore.find(canaryId, ticket.ticketId).status, 'SIGNED_NOT_SUBMITTED');
+  } finally { f.cleanup(); }
+});
+
+test('ticket expiry during the final synchronous verification cannot reach POST', async () => {
+  const f = realFixture({ onBeforePost: (state) => {
+    const original = state.engine.verifyAcceptedBookmakerSnapshot;
+    state.engine.verifyAcceptedBookmakerSnapshot = (...args) => {
+      const result = original(...args);
+      state.advance(state.engine.current.pmTicket.expiresAt - state.now() + 1);
+      return result;
+    };
+  } });
+  try {
+    const { canaryId, ticket } = readyRealFlow(f);
+    const result = await f.engine.confirmRealPmHedge(canaryId, confirmedTicket(ticket));
+    assert.equal(result.error, 'TICKET_EXPIRED');
+    assert.equal(f.calls.networkPost, 0);
+    assert.equal(f.intentStore.find(canaryId, ticket.ticketId).status, 'SIGNED_NOT_SUBMITTED');
   } finally { f.cleanup(); }
 });
 
@@ -570,10 +674,10 @@ test('partial fill creates unresolved exposure and duplicate confirmation never 
     averageFillPrice: ticket.vwap, actualSpendUsd: ticket.costUsd / 2 }) });
   try {
     const { canaryId, ticket } = readyRealFlow(f);
-    const first = await f.engine.confirmRealPmHedge(canaryId, { ticketId: ticket.ticketId, operatorConfirmed: true });
+    const first = await f.engine.confirmRealPmHedge(canaryId, confirmedTicket(ticket));
     assert.equal(first.error, 'PM_PARTIAL_FILL');
     assert.equal(f.intentStore.unresolved().length, 1);
-    const duplicate = await f.engine.confirmRealPmHedge(canaryId, { ticketId: ticket.ticketId, operatorConfirmed: true });
+    const duplicate = await f.engine.confirmRealPmHedge(canaryId, confirmedTicket(ticket));
     assert.equal(duplicate.duplicate, true);
     assert.equal(duplicate.error, 'PM_PARTIAL');
     assert.equal(f.calls.submit, 1);
@@ -584,9 +688,9 @@ test('rejected FAK is terminal and duplicate confirmation never retries it', asy
   const f = realFixture({ submitResult: { status: 'REJECTED', reason: 'NO_MATCH', orderId: null, tradeIds: [], filledShares: 0, remainingShares: 1, averageFillPrice: null, actualSpendUsd: 0 } });
   try {
     const { canaryId, ticket } = readyRealFlow(f);
-    assert.equal((await f.engine.confirmRealPmHedge(canaryId, { ticketId: ticket.ticketId, operatorConfirmed: true })).error, 'PM_REJECTED');
+    assert.equal((await f.engine.confirmRealPmHedge(canaryId, confirmedTicket(ticket))).error, 'PM_REJECTED');
     assert.equal(f.intentStore.unresolved().length, 0);
-    assert.equal((await f.engine.confirmRealPmHedge(canaryId, { ticketId: ticket.ticketId, operatorConfirmed: true })).duplicate, true);
+    assert.equal((await f.engine.confirmRealPmHedge(canaryId, confirmedTicket(ticket))).duplicate, true);
     assert.equal(f.calls.submit, 1);
   } finally { f.cleanup(); }
 });
@@ -599,7 +703,7 @@ test('timeout with an order id reconciles once and never blindly resubmits', asy
   });
   try {
     const { canaryId, ticket } = readyRealFlow(f);
-    const result = await f.engine.confirmRealPmHedge(canaryId, { ticketId: ticket.ticketId, operatorConfirmed: true });
+    const result = await f.engine.confirmRealPmHedge(canaryId, confirmedTicket(ticket));
     assert.equal(result.ok, true);
     assert.equal(f.calls.submit, 1);
     assert.equal(f.calls.reconcile, 1);
@@ -611,7 +715,7 @@ test('timeout always retains the pre-submit hash; restart reconciles it without 
   const f = realFixture({ submitResult: { status: 'UNKNOWN', reason: 'TIMEOUT', orderId: null, filledShares: 0, actualSpendUsd: null } });
   try {
     const { canaryId, ticket } = readyRealFlow(f);
-    const result = await f.engine.confirmRealPmHedge(canaryId, { ticketId: ticket.ticketId, operatorConfirmed: true });
+    const result = await f.engine.confirmRealPmHedge(canaryId, confirmedTicket(ticket));
     assert.equal(result.error, 'PM_STATUS_UNKNOWN');
     assert.equal(f.calls.submit, 1);
     assert.equal(f.calls.reconcile, 1);
@@ -637,7 +741,7 @@ test('provider fill outside the exact ticket remains unresolved and fail-closed'
     actualSpendUsd: ticket.maxSpendUsd + 0.01 }) });
   try {
     const { canaryId, ticket } = readyRealFlow(f);
-    const result = await f.engine.confirmRealPmHedge(canaryId, { ticketId: ticket.ticketId, operatorConfirmed: true });
+    const result = await f.engine.confirmRealPmHedge(canaryId, confirmedTicket(ticket));
     assert.equal(result.error, 'PM_FILL_OUTSIDE_TICKET');
     assert.equal(f.intentStore.unresolved()[0].status, 'VIOLATION');
     assert.equal(f.calls.submit, 1);
