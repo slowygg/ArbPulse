@@ -1,0 +1,43 @@
+name: Offline demo screenshot
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  screenshot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install browser
+        run: npm exec --yes --package=playwright@1.51.1 -- playwright install --with-deps chromium
+      - name: Capture actual mock-mode interface
+        shell: bash
+        env:
+          ARBPULSE_POLYMARKET_MODE: mock
+          ARBPULSE_PAPER_MODE: 'true'
+          ARBPULSE_LIVE_TRADING_ENABLED: 'false'
+          ARBPULSE_AUTO_EXECUTION: 'false'
+        run: |
+          set -euo pipefail
+          node app/main.js > /tmp/arbpulse.log 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          for i in {1..30}; do
+            if curl --fail --silent http://127.0.0.1:8787/api/health > /dev/null; then break; fi
+            sleep 1
+          done
+          curl --fail --silent http://127.0.0.1:8787/api/health
+          mkdir -p preview
+          npm exec --yes --package=playwright@1.51.1 -- playwright screenshot --browser chromium --viewport-size "1440,1000" --wait-for-timeout 1500 --full-page http://127.0.0.1:8787/ preview/arbpulse.png
+      - uses: actions/upload-artifact@v4
+        with:
+          name: arbpulse-offline-preview
+          path: preview/arbpulse.png
+          if-no-files-found: error
+          retention-days: 30
