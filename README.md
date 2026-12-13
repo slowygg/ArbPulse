@@ -1,41 +1,60 @@
-# ArbPulse — первый рабочий прототип
+# ArbPulse
 
-Локальный LIVE-терминал для поиска вилок между букмекерским источником и Polymarket. Это безопасный **paper-mode** каркас: BetBoom остаётся mock-источником, а Polymarket по умолчанию подключается к публичным Gamma/CLOB market data. Реальные ордера не используются.
+Local research terminal for studying market-data normalization, opportunity detection and simulated execution across heterogeneous sources. **Paper-mode prototype; no real orders.**
 
-## Запуск
+[Русская документация](README.ru.md) · [Architecture](docs/ARCHITECTURE.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Release notes](CHANGELOG.md)
 
-Требуется Node.js 22.5+ (используется встроенный `node:sqlite`).
+## Scope
 
+- Mock bookmaker connector and public Polymarket Gamma/CLOB market-data connector (no account credentials required).
+- Event and market normalization, matching, quote freshness checks, VWAP and fee-aware calculations.
+- WebSocket updates, SQLite persistence, opportunity lifecycle tracking and simulated execution plans.
+- Local web interface with configurable paper risk limits and simulated P&L.
+
+The bookmaker feed is simulated. This prototype does not demonstrate live cross-source profitability, and simulated results do not predict real outcomes. It is not a production trading system.
+
+## Quick start (offline demo)
+
+Requirements: Node.js 22.5+ (Node.js 24 LTS recommended), npm.
+
+PowerShell:
 ```powershell
 Copy-Item .env.example .env
-node app/main.js
+$env:ARBPULSE_POLYMARKET_MODE = 'mock'
+npm start
 ```
 
-Откройте `http://localhost:8787`. Проверки:
-
-```powershell
-node --test
-Invoke-RestMethod http://localhost:8787/api/health
+macOS / Linux:
+```sh
+cp .env.example .env
+ARBPULSE_POLYMARKET_MODE=mock npm start
 ```
 
-Если Node установлен вместе с npm, также работают `npm start` и `npm test`.
+Open http://localhost:8787 on the same machine. The mock configuration requires no API credentials or external market feed.
 
-## Что реализовано
+```sh
+npm test
+```
 
-- универсальные `BookmakerConnector` и `PolymarketMarketDataConnector`; Polymarket по умолчанию использует публичные Gamma/CLOB market data без ключей;
-- нормализация команд, событий и рынков перед сопоставлением;
-- расчёт теоретического и исполнимого edge с VWAP, лимитами, округлением, комиссиями, ликвидностью и свежестью;
-- официальный Polymarket market WebSocket с `PING/PONG`, полными `book`-снимками и применением `price_change` к локальному стакану;
-- real-time обновления интерфейса через WebSocket (`/ws/opportunities`);
-- SQLite-хранилище возможностей и execution-планов;
-- жизненный цикл возможностей `NEW → ACTIVE / UPDATED → DISAPPEARED` с lifetime, peak/average edge, максимальным исполнимым объёмом и временем в состоянии `EXECUTABLE`;
-- двухфазный `prepare → confirm` с TTL 500 мс, повторной проверкой и симуляцией partial fill;
-- терминальный интерфейс, фильтры, настройка банка, рисковые лимиты и история paper P&L.
+The optional public market-data mode uses network requests. Keep the server on a trusted local machine; do not expose it directly to the internet. Real orders are outside this release's scope.
 
-## Важная оговорка о валюте
+## Project layout
 
-Расчёт делает выплаты сопоставимыми в RUB: один Polymarket share выплачивает 1 USDC и конвертируется по настраиваемому курсу `ARBPULSE_USDC_RUB_RATE`. В production этот курс и комиссии должны поступать из фактических платёжных контуров; не следует использовать mock-значения для реального исполнения.
+| Directory | Purpose |
+| --- | --- |
+| app/ | HTTP API, WebSocket server and application bootstrap |
+| connectors/ | Market-data interfaces and source implementations |
+| normalization/, matching/ | Event and market identity |
+| arbitrage/ | Calculation, rounding and VWAP |
+| opportunities/, execution/ | Lifecycle and paper execution |
+| storage/ | SQLite persistence |
+| web/ | Browser interface |
+| test/ | Node.js test suite |
 
-## Границы прототипа
+## Current limitations
 
-Polymarket Trading, букмекерские API-учётные данные и браузерная/Telegram-нотификация намеренно не включены. `LIVE_TRADING_ENABLED` по умолчанию выключен, а backend не принимает или хранит секреты. Для офлайн-демо задайте `ARBPULSE_POLYMARKET_MODE=mock`; только этот режим использует mock-стаканы.
+The bookmaker source is mock-only, source identity matching is limited, and the USDC/RUB rate is a configurable assumption. Real fees, settlement rules, execution and access restrictions are not modeled exhaustively. No performance or profitability claims are made.
+
+## License
+
+MIT; see [LICENSE](LICENSE). Third-party data and services remain subject to their own terms.
